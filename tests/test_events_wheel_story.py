@@ -1918,3 +1918,11 @@ def test_wheel_finds_the_language_manager_loaded_after_it() -> None:
     assert cog.lang_manager is None
     assert cog._t(1, "title", user="x").startswith("title|")
     assert cog.lang_manager is lang
+
+
+def test_language_manager_cog_loads_before_the_cogs_that_read_it() -> None:
+    from bot import cog_load_order
+
+    order = cog_load_order(["wheel.py", "events.py", "language_manager.py", "userdata.py"])
+    assert order[0] == "language_manager.py"
+    assert order[1:] == ["events.py", "userdata.py", "wheel.py"]
