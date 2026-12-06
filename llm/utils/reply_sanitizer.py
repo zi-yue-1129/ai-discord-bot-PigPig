@@ -51,6 +51,8 @@ _SYSTEM_HEADER = re.compile(r"\[System:[^\]\n]*\]\s*")
 
 _STRAY_TAG = re.compile(r"</?(?:som|eom)>")
 _BLANK_RUN = re.compile(r"\n{3,}")
+# Dots and ellipses in ASCII and CJK forms, with any whitespace between them.
+_FILLER_ONLY = re.compile(r"[\s.…⋯‥。．]*[.…⋯‥。．][\s.…⋯‥。．]*")
 
 
 def _drop_thinking(text: str) -> str:
@@ -131,6 +133,18 @@ def strip_tool_text(text: str, tool_names: Iterable[str], partial: bool = False)
     if partial:
         text = _OPEN_GROUP_AT_END.sub("", text)
     return text
+
+
+def is_filler_only(text: str) -> bool:
+    """Tells whether a reply holds nothing but dots, such as "..." or "……".
+
+    Args:
+        text: Reply text, without the ``<som>``/``<eom>`` markers.
+
+    Returns:
+        True when the text has at least one dot and no other visible character.
+    """
+    return _FILLER_ONLY.fullmatch(text) is not None
 
 
 def sanitize_reply(raw: str, tool_names: Iterable[str] = ()) -> str:
