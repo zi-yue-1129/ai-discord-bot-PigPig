@@ -210,6 +210,7 @@ async def test_process_video_samples_frames():
     mock_cfg_obj = MagicMock()
     mock_cfg_obj.video.max_frames = 3
     mock_cfg_obj.video.min_interval_sec = 0.0
+    mock_cfg_obj.video.max_dimension = 1024
 
     with patch.dict(sys.modules, {"decord": mock_decord}), \
          patch("llm.utils.attachment_processor.attachment_config", mock_cfg_obj):
@@ -217,6 +218,54 @@ async def test_process_video_samples_frames():
 
     assert len(parts) == 3
     assert all(p["type"] == "image_url" for p in parts)
+
+
+def _video_frame_sizes(frame_height: int, frame_width: int, max_dimension: int) -> list[tuple[int, int]]:
+    """Runs _process_video on two fake frames and returns the (width, height) of each encoded part."""
+    from llm.utils.attachment_processor import _process_video
+
+    fake_frames = np.zeros((2, frame_height, frame_width, 3), dtype=np.uint8)
+    mock_vr = MagicMock()
+    mock_vr.__len__ = MagicMock(return_value=30)
+    mock_vr.get_avg_fps.return_value = 30.0
+    mock_vr.get_batch.return_value = MagicMock(asnumpy=MagicMock(return_value=fake_frames))
+    mock_decord = MagicMock()
+    mock_decord.VideoReader.return_value = mock_vr
+    mock_decord.cpu.return_value = None
+    mock_cfg_obj = MagicMock()
+    mock_cfg_obj.video.max_frames = 2
+    mock_cfg_obj.video.min_interval_sec = 0.0
+    mock_cfg_obj.video.max_dimension = max_dimension
+
+    with patch.dict(sys.modules, {"decord": mock_decord}), \
+         patch("llm.utils.attachment_processor.attachment_config", mock_cfg_obj):
+        parts = asyncio.run(_process_video(b"fake_video", "test.mp4"))
+
+    sizes = []
+    for part in parts:
+        encoded = part["image_url"]["url"].split("base64,", 1)[1]
+        sizes.append(Image.open(io.BytesIO(base64.b64decode(encoded))).size)
+    return sizes
+
+
+def test_process_video_shrinks_large_frames_to_the_longest_side():
+    """A 1080p frame is scaled so its longest side is 1024, keeping the aspect ratio."""
+    assert _video_frame_sizes(1080, 1920, 1024) == [(1024, 576), (1024, 576)]
+
+
+def test_process_video_shrinks_tall_frames_too():
+    """The longest side is the height for a portrait frame."""
+    assert _video_frame_sizes(1920, 1080, 1024) == [(576, 1024), (576, 1024)]
+
+
+def test_process_video_keeps_frames_that_already_fit():
+    """Frames within the limit are not resized or upscaled."""
+    assert _video_frame_sizes(240, 320, 1024) == [(320, 240), (320, 240)]
+
+
+def test_process_video_uses_the_configured_dimension():
+    """The limit comes from the video config, not a constant."""
+    assert _video_frame_sizes(1080, 1920, 512) == [(512, 288), (512, 288)]
 
 
 # --- per-type enabled flag tests ---

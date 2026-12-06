@@ -232,10 +232,11 @@ def _decode_video(data: bytes, cfg: object) -> list[Image.Image]:
 
     Args:
         data: Raw video file bytes.
-        cfg: ``_AttachmentVideoConfig`` instance with frame-sampling parameters.
+        cfg: ``_AttachmentVideoConfig`` instance with frame-sampling parameters and the longest
+            side allowed for a frame.
 
     Returns:
-        List of RGB PIL Images, one per sampled frame.
+        List of RGB PIL Images, one per sampled frame, each scaled down to fit ``cfg.max_dimension``.
     """
     from decord import VideoReader, cpu
 
@@ -255,7 +256,10 @@ def _decode_video(data: bytes, cfg: object) -> list[Image.Image]:
 
         frames = vr.get_batch(indices).asnumpy()
 
-    return [Image.fromarray(frame.astype("uint8")).convert("RGB") for frame in frames]
+    return [
+        _resize_if_needed(Image.fromarray(frame.astype("uint8")).convert("RGB"), cfg.max_dimension)
+        for frame in frames
+    ]
 
 
 async def _process_video(data: bytes, filename: str) -> list[dict]:

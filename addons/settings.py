@@ -642,6 +642,7 @@ class _AttachmentVideoConfig:
         self.enabled: bool = bool(data.get("enabled", True))
         self.max_frames: int = int(data.get("max_frames", 16))
         self.min_interval_sec: float = float(data.get("min_interval_sec", 2.0))
+        self.max_dimension: int = int(data.get("max_dimension", 1024))
 
 
 class _AttachmentEmbedsConfig:
