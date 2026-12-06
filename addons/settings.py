@@ -637,12 +637,24 @@ class _AttachmentPdfConfig:
         self.notify_truncated: bool = bool(data.get("notify_truncated", True))
 
 
+_DEFAULT_DETAIL_KEYWORDS = [
+    "字", "文字", "寫什麼", "寫了什麼", "看清楚", "細節", "仔細", "放大", "表格", "數字", "車牌", "網址",
+    "text", "read", "detail", "zoom", "small", "number", "table", "subtitle", "caption", "ocr",
+]
+
+
 class _AttachmentVideoConfig:
     def __init__(self, data: dict) -> None:
         self.enabled: bool = bool(data.get("enabled", True))
         self.max_frames: int = int(data.get("max_frames", 16))
         self.min_interval_sec: float = float(data.get("min_interval_sec", 2.0))
         self.max_dimension: int = int(data.get("max_dimension", 1024))
+        self.token_budget: int = int(data.get("token_budget", 10000))
+        self.detail_max_dimension: int = int(data.get("detail_max_dimension", 1536))
+        self.detail_token_budget: int = int(data.get("detail_token_budget", 24000))
+        self.detail_keywords: list[str] = [str(k) for k in data.get("detail_keywords", _DEFAULT_DETAIL_KEYWORDS)]
+        self.candidate_multiplier: float = max(1.0, float(data.get("candidate_multiplier", 1.5)))
+        self.similarity_threshold: float = float(data.get("similarity_threshold", 0.02))
 
 
 class _AttachmentEmbedsConfig:
@@ -660,6 +672,7 @@ class AttachmentConfig:
         cfg = data.get("attachments", {})
         self.enabled: bool = bool(cfg.get("enabled", True))
         self.max_download_bytes: int = int(cfg.get("max_download_bytes", 52428800))
+        self.history_min_scale: float = min(1.0, max(0.1, float(cfg.get("history_min_scale", 0.6))))
         self.image = _AttachmentImageConfig(cfg.get("image", {}))
         self.pdf = _AttachmentPdfConfig(cfg.get("pdf", {}))
         self.video = _AttachmentVideoConfig(cfg.get("video", {}))

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 import aiohttp
+import numpy as np
 from PIL import Image
 
 from addons.settings import attachment_config
@@ -101,6 +102,25 @@ def _resize_if_needed(img: Image.Image, max_dim: int) -> Image.Image:
         scale = max_dim / max(w, h)
         img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
     return img
+
+
+def shrink_content_part(part: dict, factor: float) -> dict:
+    """Return *part* with its picture scaled by *factor*; other parts and factors of 1 or more are unchanged.
+
+    Used for older pictures in the chat history. Parts that cannot be decoded are returned as they are.
+    """
+    if factor >= 1.0 or part.get("type") != "image_url":
+        return part
+    url = (part.get("image_url") or {}).get("url", "")
+    if not url.startswith("data:image/") or "base64," not in url:
+        return part
+    try:
+        img = Image.open(io.BytesIO(base64.b64decode(url.split("base64,", 1)[1]))).convert("RGB")
+        w, h = img.size
+        small = img.resize((max(1, int(w * factor)), max(1, int(h * factor))), Image.LANCZOS)
+    except Exception:
+        return part
+    return _pil_to_content_part(small)
 
 
 def _decode_image(data: bytes, max_dimension: int) -> Image.Image:
@@ -227,18 +247,84 @@ async def _process_pdf(data: bytes, filename: str) -> list[dict]:
     return parts
 
 
-def _decode_video(data: bytes, cfg: object) -> list[Image.Image]:
+# One image token covers about 32x32 pixels (a 1024x576 frame is about 576 tokens).
+_PIXELS_PER_TOKEN = 1024
+_DEDUP_GRID = 16
+_DECODE_CHUNK = 8
+
+
+def _wants_detail(hint: str | None, keywords: list[str]) -> bool:
+    """Whether the text sent with the video asks about fine detail such as small text."""
+    if not isinstance(hint, str) or not hint:
+        return False
+    lowered = hint.lower()
+    return any(k.lower() in lowered for k in keywords if k)
+
+
+def _frame_signature(img: Image.Image) -> "np.ndarray":
+    """Tiny grayscale copy of a frame, used to tell near-identical frames apart."""
+    small = img.convert("L").resize((_DEDUP_GRID, _DEDUP_GRID), Image.BILINEAR)
+    return np.asarray(small, dtype=np.float32) / 255.0
+
+
+def _drop_similar_frames(frames: list[Image.Image], threshold: float) -> list[Image.Image]:
+    """Drop frames that barely differ from the last frame kept. The first frame is always kept."""
+    kept: list[Image.Image] = []
+    last_sig = None
+    for img in frames:
+        sig = _frame_signature(img)
+        if last_sig is None or float(np.abs(sig - last_sig).mean()) >= threshold:
+            kept.append(img)
+            last_sig = sig
+    return kept
+
+
+def _spread(items: list, count: int) -> list:
+    """Pick *count* items spread evenly over *items* (all of them when it is short enough)."""
+    if len(items) <= count:
+        return list(items)
+    step = len(items) / count
+    return [items[int(i * step)] for i in range(count)]
+
+
+def _fit_token_budget(frames: list[Image.Image], max_dim: int, token_budget: int) -> list[Image.Image]:
+    """Scale all frames by one factor so that they cost at most *token_budget* tokens together.
+
+    The longest side never exceeds *max_dim*; frames are only ever made smaller.
+    """
+    if not frames:
+        return frames
+    sized = [_resize_if_needed(img, max_dim) for img in frames]
+    cost = sum(img.width * img.height for img in sized) / _PIXELS_PER_TOKEN
+    if token_budget > 0 and cost > token_budget:
+        factor = (token_budget / cost) ** 0.5
+        sized = [
+            img.resize((max(1, int(img.width * factor)), max(1, int(img.height * factor))), Image.LANCZOS)
+            for img in sized
+        ]
+    return sized
+
+
+def _decode_video(data: bytes, cfg: object, hint: str | None = None) -> list[Image.Image]:
     """Synchronously decode video key frames; intended for thread-pool execution.
+
+    Frames are sampled evenly (a few more than ``max_frames``), near-identical ones are dropped
+    so that still scenes do not use up the frame count, and the rest are scaled to fit the token
+    budget. When *hint* asks about fine detail the larger ``detail_*`` limits are used.
 
     Args:
         data: Raw video file bytes.
-        cfg: ``_AttachmentVideoConfig`` instance with frame-sampling parameters and the longest
-            side allowed for a frame.
+        cfg: ``_AttachmentVideoConfig`` instance with the sampling and size limits.
+        hint: Text sent together with the video, used to choose the level of detail.
 
     Returns:
-        List of RGB PIL Images, one per sampled frame, each scaled down to fit ``cfg.max_dimension``.
+        List of RGB PIL Images, at most ``cfg.max_frames`` of them.
     """
     from decord import VideoReader, cpu
+
+    detail = _wants_detail(hint, cfg.detail_keywords)
+    max_dim = cfg.detail_max_dimension if detail else cfg.max_dimension
+    token_budget = cfg.detail_token_budget if detail else cfg.token_budget
 
     with io.BytesIO(data) as f:
         vr = VideoReader(f, ctx=cpu(0))
@@ -247,37 +333,35 @@ def _decode_video(data: bytes, cfg: object) -> list[Image.Image]:
 
         min_frame_gap = max(1, int(cfg.min_interval_sec * fps))
         candidates = list(range(0, total_frames, min_frame_gap))
+        wanted = max(cfg.max_frames, int(cfg.max_frames * cfg.candidate_multiplier))
+        indices = _spread(candidates, wanted)
 
-        if len(candidates) > cfg.max_frames:
-            step = len(candidates) / cfg.max_frames
-            indices = [candidates[int(i * step)] for i in range(cfg.max_frames)]
-        else:
-            indices = candidates
+        frames: list[Image.Image] = []
+        for start in range(0, len(indices), _DECODE_CHUNK):
+            batch = vr.get_batch(indices[start:start + _DECODE_CHUNK]).asnumpy()
+            frames.extend(
+                _resize_if_needed(Image.fromarray(frame.astype("uint8")).convert("RGB"), max_dim)
+                for frame in batch
+            )
 
-        frames = vr.get_batch(indices).asnumpy()
-
-    return [
-        _resize_if_needed(Image.fromarray(frame.astype("uint8")).convert("RGB"), cfg.max_dimension)
-        for frame in frames
-    ]
+    frames = _drop_similar_frames(frames, cfg.similarity_threshold)
+    frames = _spread(frames, cfg.max_frames)
+    return _fit_token_budget(frames, max_dim, token_budget)
 
 
-async def _process_video(data: bytes, filename: str) -> list[dict]:
+async def _process_video(data: bytes, filename: str, hint: str | None = None) -> list[dict]:
     """Sample key frames from a video and encode each as a content part.
-
-    Frames are sampled at least ``min_interval_sec`` seconds apart.  If the
-    resulting candidate count exceeds ``max_frames`` the candidates are
-    uniformly subsampled.
 
     Args:
         data: Raw video file bytes.
         filename: Original filename (used in log context).
+        hint: Text sent together with the video; asks for finer frames when it mentions details.
 
     Returns:
         List of ``image_url`` content parts, one per sampled frame.
     """
     cfg = attachment_config.video
-    pil_frames = await asyncio.to_thread(_decode_video, data, cfg)
+    pil_frames = await asyncio.to_thread(_decode_video, data, cfg, hint)
     return [_pil_to_content_part(img) for img in pil_frames]
 
 
@@ -324,7 +408,7 @@ ATTACHMENT_KINDS: tuple[AttachmentKind, ...] = (
         name="video",
         handles=lambda content_type: content_type.startswith("video/"),
         settings=lambda: attachment_config.video,
-        process=lambda data, filename: _process_video(data, filename),
+        process=lambda data, filename, hint=None: _process_video(data, filename, hint),
         describe=lambda settings: f"videos (up to {settings.max_frames} still frames, no sound)",
     ),
 )
@@ -342,7 +426,7 @@ def describe_supported_attachments() -> list[str]:
     return [kind.describe(kind.settings()) for kind in ATTACHMENT_KINDS if kind.settings().enabled]
 
 
-async def process_attachment(attachment: "discord.Attachment") -> list[dict]:
+async def process_attachment(attachment: "discord.Attachment", hint: str | None = None) -> list[dict]:
     """Convert a Discord Attachment to a list of LangChain content_parts.
 
     Dispatches to type-specific processors based on ``attachment.content_type``.
@@ -353,6 +437,7 @@ async def process_attachment(attachment: "discord.Attachment") -> list[dict]:
     Args:
         attachment: A ``discord.Attachment`` (or compatible mock) with
             ``content_type``, ``filename``, and ``url`` attributes.
+        hint: Text of the message the attachment came with. Only videos use it, to pick the detail level.
 
     Returns:
         List of dicts, each a LangChain content_part with ``"type"`` either
@@ -379,6 +464,8 @@ async def process_attachment(attachment: "discord.Attachment") -> list[dict]:
         for kind in ATTACHMENT_KINDS:
             if kind.handles(content_type) and kind.settings().enabled:
                 data = await _download(attachment.url)
+                if kind.name == "video":
+                    return await kind.process(data, filename, hint)
                 return await kind.process(data, filename)
 
         return [{"type": "text", "text": f"[Attachment: {filename} (unsupported type: {content_type})]"}]

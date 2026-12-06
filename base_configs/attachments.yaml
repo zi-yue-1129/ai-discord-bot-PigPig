@@ -2,6 +2,7 @@
 attachments:
   enabled: true
   max_download_bytes: 52428800  # 50 MB
+  history_min_scale: 0.6  # in the chat history the oldest picture is this fraction of the newest one's size; 1 turns it off
 
   image:
     enabled: true
@@ -22,6 +23,12 @@ attachments:
     max_frames: 16
     min_interval_sec: 2.0
     max_dimension: 1024  # longest side of each sampled frame, in pixels
+    token_budget: 10000  # all frames together; frames shrink further if they would cost more
+    detail_max_dimension: 1536  # used when the message asks about small text or details
+    detail_token_budget: 24000
+    detail_keywords: [字, 文字, 寫什麼, 寫了什麼, 看清楚, 細節, 仔細, 放大, 表格, 數字, 車牌, 網址, text, read, detail, zoom, small, number, table, subtitle, caption, ocr]
+    candidate_multiplier: 1.5  # sample this many times max_frames, then drop near-identical frames
+    similarity_threshold: 0.02  # mean grayscale difference (0-1) below which a frame counts as a repeat
 
   embeds:
     enabled: true
