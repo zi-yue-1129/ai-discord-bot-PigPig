@@ -21,6 +21,7 @@ attachments:
     enabled: true
     max_frames: 16
     min_interval_sec: 2.0
+    max_dimension: 1024  # longest side of each sampled frame, in pixels
 
   embeds:
     enabled: true
