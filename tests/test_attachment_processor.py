@@ -210,7 +210,7 @@ def _run_video(frame_height, frame_width, n_frames, hint=None, distinct=True, **
     mock_decord.VideoReader.return_value = mock_vr
     mock_decord.cpu.return_value = None
     cfg = MagicMock()
-    cfg.video = _AttachmentVideoConfig({"min_interval_sec": 1.0, **video_cfg})
+    cfg.video = _AttachmentVideoConfig({"min_interval_sec": 1.0, "early_frame_scale": 1.0, **video_cfg})
 
     with patch.dict(sys.modules, {"decord": mock_decord}), \
          patch("llm.utils.attachment_processor.attachment_config", cfg):
@@ -308,3 +308,11 @@ async def test_video_disabled_returns_text_placeholder():
     assert parts[0]["type"] == "text"
     assert "clip.mp4" in parts[0]["text"]
     assert "unsupported" in parts[0]["text"]
+
+
+def test_process_video_compresses_earlier_frames_more():
+    """The first frame is the smallest and each later frame is larger, up to the full size."""
+    sizes = _run_video(1080, 1920, 5, max_frames=5, early_frame_scale=0.5)
+    widths = [w for w, _ in sizes]
+    assert widths == sorted(widths) and len(set(widths)) == 5
+    assert widths[0] == 512 and widths[-1] == 1024

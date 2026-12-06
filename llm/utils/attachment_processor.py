@@ -268,22 +268,37 @@ def _spread(items: list, count: int) -> list:
     return [items[int(i * step)] for i in range(count)]
 
 
-def _fit_token_budget(frames: list[Image.Image], max_dim: int, token_budget: int) -> list[Image.Image]:
-    """Scale all frames by one factor so that they cost at most *token_budget* tokens together.
+def _fit_token_budget(
+    frames: list[Image.Image], max_dim: int, token_budget: int, early_scale: float = 1.0
+) -> list[Image.Image]:
+    """Scale the frames so that they cost at most *token_budget* tokens together.
 
-    The longest side never exceeds *max_dim*; frames are only ever made smaller.
+    Earlier frames are compressed harder: the first frame gets *early_scale* times the size
+    of the last one, with the sizes in between rising evenly. When the total still costs more
+    than the budget, all frames are scaled down by one more factor. The longest side never
+    exceeds *max_dim*; frames are only ever made smaller.
     """
     if not frames:
         return frames
+    count = len(frames)
+    scales = [
+        1.0 if count == 1 else early_scale + (1.0 - early_scale) * i / (count - 1)
+        for i in range(count)
+    ]
     sized = [_resize_if_needed(img, max_dim) for img in frames]
+    sized = [_scale_image(img, k) for img, k in zip(sized, scales)]
     cost = sum(img.width * img.height for img in sized) / _PIXELS_PER_TOKEN
     if token_budget > 0 and cost > token_budget:
         factor = (token_budget / cost) ** 0.5
-        sized = [
-            img.resize((max(1, int(img.width * factor)), max(1, int(img.height * factor))), Image.LANCZOS)
-            for img in sized
-        ]
+        sized = [_scale_image(img, factor) for img in sized]
     return sized
+
+
+def _scale_image(img: Image.Image, factor: float) -> Image.Image:
+    """Resize *img* by *factor* (a no-op for 1.0 or more)."""
+    if factor >= 1.0:
+        return img
+    return img.resize((max(1, int(img.width * factor)), max(1, int(img.height * factor))), Image.LANCZOS)
 
 
 def _decode_video(data: bytes, cfg: object, hint: str | None = None) -> list[Image.Image]:
@@ -291,7 +306,7 @@ def _decode_video(data: bytes, cfg: object, hint: str | None = None) -> list[Ima
 
     Frames are sampled evenly (a few more than ``max_frames``), near-identical ones are dropped
     so that still scenes do not use up the frame count, and the rest are scaled to fit the token
-    budget. When *hint* asks about fine detail the larger ``detail_*`` limits are used.
+    budget, earlier frames smaller than later ones. When *hint* asks about fine detail the larger ``detail_*`` limits are used.
 
     Args:
         data: Raw video file bytes.
@@ -327,7 +342,7 @@ def _decode_video(data: bytes, cfg: object, hint: str | None = None) -> list[Ima
 
     frames = _drop_similar_frames(frames, cfg.similarity_threshold)
     frames = _spread(frames, cfg.max_frames)
-    return _fit_token_budget(frames, max_dim, token_budget)
+    return _fit_token_budget(frames, max_dim, token_budget, cfg.early_frame_scale)
 
 
 async def _process_video(data: bytes, filename: str, hint: str | None = None) -> list[dict]:
