@@ -17,7 +17,7 @@ import discord
 import opencc
 
 from function import func
-from llm.utils.reply_sanitizer import sanitize_reply, strip_tool_text
+from llm.utils.reply_sanitizer import is_filler_only, sanitize_reply, strip_tool_text
 from llm.utils.repetition_guard import MAX_REPLY_CHARS, RepetitionGuard
 
 
@@ -363,6 +363,12 @@ async def _process_token_stream(
             _logger.info('Update message skipped - converted content is empty')
             pending_content = ''
             return
+
+        # A reply that is only dots so far is not posted: the placeholder stays until real
+        # text arrives. The whole reply is judged, so a continuation block may end in dots.
+        if is_filler_only(strip_tool_text(display_content, tool_names)):
+            pending_content = ''
+            return
         
         # Check if message exceeds Discord limit
         if len(converted) > _HARD_LIMIT:
@@ -632,6 +638,8 @@ async def _process_token_stream(
                 _logger.warning("Model output without <som>/<eom> markers. Applying fallback with cleanup.")
 
             fallback_text = sanitize_reply(message_result, tool_names=tool_names)
+            if is_filler_only(fallback_text):
+                fallback_text = ''
             if not fallback_text:
                 _logger.warning(
                     "Model output had nothing postable after sanitising; nothing is sent from it. "
@@ -649,7 +657,11 @@ async def _process_token_stream(
 
         # Check if we have any content after all processing
         # Allow either text content OR tool calls (or both)
-        has_text_content = bool(strip_tool_text(display_content, tool_names).strip() or fallback_text.strip())
+        visible_text = strip_tool_text(display_content, tool_names).strip()
+        if is_filler_only(visible_text):
+            _logger.warning(f"Model reply was only dots; not posted: {visible_text[:_RAW_LOG_CHARS]!r}")
+            visible_text = ''
+        has_text_content = bool(visible_text or fallback_text.strip())
         has_tool_calls = len(tool_call_chunks) > 0
         
         if not has_text_content and not has_tool_calls:
@@ -684,6 +696,7 @@ async def _process_token_stream(
             
             # Whatever the block held was hidden (only tool text), so the fallback stands alone.
             current_block = ''
+            display_content = ''
             pending_content = fallback
             await update_message(final=True)
             message_result = fallback
