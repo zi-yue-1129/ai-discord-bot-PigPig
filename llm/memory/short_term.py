@@ -98,7 +98,7 @@ class ShortTermMemoryProvider:
                                 self._attachment_cache[att.id] = res
                                 attachment_results_by_msg.setdefault(msg.id, []).extend(res)
                             else:
-                                attachment_tasks.append(process_attachment(att))
+                                attachment_tasks.append(process_attachment(att, hint=getattr(msg, "content", None)))
                                 task_mapping.append((msg.id, att.id))
 
             if attachment_tasks:

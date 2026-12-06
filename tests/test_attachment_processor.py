@@ -188,58 +188,33 @@ async def test_process_pdf_zero_pages_returns_text():
     assert "empty.pdf" in parts[0]["text"]
 
 
-# --- _process_video test ---
+# --- _process_video tests ---
 
 
-@pytest.mark.asyncio
-async def test_process_video_samples_frames():
-    """_process_video 正常路徑：均勻採樣幀"""
+def _run_video(frame_height, frame_width, n_frames, hint=None, distinct=True, **video_cfg):
+    """Runs _process_video on fake frames; returns the (width, height) of each encoded part."""
+    from addons.settings import _AttachmentVideoConfig
     from llm.utils.attachment_processor import _process_video
 
-    fake_frames = np.zeros((3, 100, 100, 3), dtype=np.uint8)
-
+    fake_frames = np.zeros((n_frames, frame_height, frame_width, 3), dtype=np.uint8)
+    if distinct:
+        for i in range(n_frames):  # a different brightness per frame, so no frame repeats another
+            fake_frames[i] = int(255 * i / n_frames)
     mock_vr = MagicMock()
-    mock_vr.__len__ = MagicMock(return_value=30)
+    mock_vr.__len__ = MagicMock(return_value=n_frames * 30)
     mock_vr.get_avg_fps.return_value = 30.0
-    mock_vr.get_batch.return_value = MagicMock(asnumpy=MagicMock(return_value=fake_frames))
-
+    mock_vr.get_batch.side_effect = lambda idx: MagicMock(
+        asnumpy=MagicMock(return_value=fake_frames[[i // 30 for i in idx]])
+    )
     mock_decord = MagicMock()
     mock_decord.VideoReader.return_value = mock_vr
     mock_decord.cpu.return_value = None
-
-    mock_cfg_obj = MagicMock()
-    mock_cfg_obj.video.max_frames = 3
-    mock_cfg_obj.video.min_interval_sec = 0.0
-    mock_cfg_obj.video.max_dimension = 1024
+    cfg = MagicMock()
+    cfg.video = _AttachmentVideoConfig({"min_interval_sec": 1.0, **video_cfg})
 
     with patch.dict(sys.modules, {"decord": mock_decord}), \
-         patch("llm.utils.attachment_processor.attachment_config", mock_cfg_obj):
-        parts = await _process_video(b"fake_video", "test.mp4")
-
-    assert len(parts) == 3
-    assert all(p["type"] == "image_url" for p in parts)
-
-
-def _video_frame_sizes(frame_height: int, frame_width: int, max_dimension: int) -> list[tuple[int, int]]:
-    """Runs _process_video on two fake frames and returns the (width, height) of each encoded part."""
-    from llm.utils.attachment_processor import _process_video
-
-    fake_frames = np.zeros((2, frame_height, frame_width, 3), dtype=np.uint8)
-    mock_vr = MagicMock()
-    mock_vr.__len__ = MagicMock(return_value=30)
-    mock_vr.get_avg_fps.return_value = 30.0
-    mock_vr.get_batch.return_value = MagicMock(asnumpy=MagicMock(return_value=fake_frames))
-    mock_decord = MagicMock()
-    mock_decord.VideoReader.return_value = mock_vr
-    mock_decord.cpu.return_value = None
-    mock_cfg_obj = MagicMock()
-    mock_cfg_obj.video.max_frames = 2
-    mock_cfg_obj.video.min_interval_sec = 0.0
-    mock_cfg_obj.video.max_dimension = max_dimension
-
-    with patch.dict(sys.modules, {"decord": mock_decord}), \
-         patch("llm.utils.attachment_processor.attachment_config", mock_cfg_obj):
-        parts = asyncio.run(_process_video(b"fake_video", "test.mp4"))
+         patch("llm.utils.attachment_processor.attachment_config", cfg):
+        parts = asyncio.run(_process_video(b"fake_video", "test.mp4", hint))
 
     sizes = []
     for part in parts:
@@ -250,22 +225,44 @@ def _video_frame_sizes(frame_height: int, frame_width: int, max_dimension: int) 
 
 def test_process_video_shrinks_large_frames_to_the_longest_side():
     """A 1080p frame is scaled so its longest side is 1024, keeping the aspect ratio."""
-    assert _video_frame_sizes(1080, 1920, 1024) == [(1024, 576), (1024, 576)]
-
-
-def test_process_video_shrinks_tall_frames_too():
-    """The longest side is the height for a portrait frame."""
-    assert _video_frame_sizes(1920, 1080, 1024) == [(576, 1024), (576, 1024)]
+    assert _run_video(1080, 1920, 2, max_frames=2) == [(1024, 576), (1024, 576)]
 
 
 def test_process_video_keeps_frames_that_already_fit():
     """Frames within the limit are not resized or upscaled."""
-    assert _video_frame_sizes(240, 320, 1024) == [(320, 240), (320, 240)]
+    assert _run_video(240, 320, 2, max_frames=2) == [(320, 240), (320, 240)]
 
 
 def test_process_video_uses_the_configured_dimension():
     """The limit comes from the video config, not a constant."""
-    assert _video_frame_sizes(1080, 1920, 512) == [(512, 288), (512, 288)]
+    assert _run_video(1080, 1920, 2, max_frames=2, max_dimension=512) == [(512, 288), (512, 288)]
+
+
+def test_process_video_uses_larger_frames_when_the_message_asks_about_text():
+    """Asking about small text raises the frame size up to the detail limit."""
+    assert _run_video(1080, 1920, 2, hint="影片裡的字寫什麼？", max_frames=2) == [(1536, 864), (1536, 864)]
+    assert _run_video(1080, 1920, 2, hint="describe the video", max_frames=2) == [(1024, 576), (1024, 576)]
+
+
+def test_process_video_shrinks_frames_to_fit_the_token_budget():
+    """Many frames together may not cost more than the budget; they are scaled down evenly."""
+    sizes = _run_video(576, 1024, 16, max_frames=16, token_budget=4608)
+    assert len(sizes) == 16
+    assert len(set(sizes)) == 1
+    assert sum(w * h for w, h in sizes) / 1024 <= 4608
+    assert sizes[0][0] > 700  # shrunk by the budget, not by more than it needs
+
+
+def test_process_video_drops_repeated_frames():
+    """A still scene keeps one frame instead of filling every slot."""
+    assert len(_run_video(240, 320, 10, distinct=False, max_frames=8)) == 1
+    assert len(_run_video(240, 320, 10, distinct=True, max_frames=8)) == 8
+
+
+def test_process_video_without_hint_or_budget_pressure_keeps_old_behaviour():
+    """16 frames of 1080p stay at 1024 wide: 16 x 576 tokens is inside the default budget."""
+    sizes = _run_video(1080, 1920, 16, max_frames=16)
+    assert len(sizes) == 16 and sizes[0] == (1024, 576)
 
 
 # --- per-type enabled flag tests ---

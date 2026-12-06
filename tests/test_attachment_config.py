@@ -21,6 +21,8 @@ def test_attachment_config_defaults():
     assert cfg.video.max_frames == 16
     assert cfg.video.min_interval_sec == 2.0
     assert cfg.video.max_dimension == 1024
+    assert cfg.video.token_budget == 10000
+    assert cfg.video.detail_max_dimension == 1536
     assert cfg.embeds.enabled is True
     assert cfg.embeds.include_images is True
 

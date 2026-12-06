@@ -85,7 +85,7 @@ def test_successful_attachment_result_is_cached(monkeypatch: pytest.MonkeyPatch)
     """A successfully processed attachment is not processed again on the next call."""
     calls: List[int] = []
 
-    async def fake_process(att: Any) -> list:
+    async def fake_process(att: Any, hint: Any = None) -> list:
         calls.append(att.id)
         return [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]
 
@@ -105,7 +105,7 @@ def test_failed_attachment_result_is_not_cached(monkeypatch: pytest.MonkeyPatch)
     """A transient processing failure must be retried on the next call, not cached."""
     calls: List[int] = []
 
-    async def flaky_process(att: Any) -> list:
+    async def flaky_process(att: Any, hint: Any = None) -> list:
         calls.append(att.id)
         if len(calls) == 1:
             # Mirrors the fallback part process_attachment returns when processing raises.
@@ -127,7 +127,7 @@ def test_cache_evicts_least_recently_used(monkeypatch: pytest.MonkeyPatch) -> No
     """When capacity is exceeded, the least recently used attachment is evicted."""
     calls: List[int] = []
 
-    async def fake_process(att: Any) -> list:
+    async def fake_process(att: Any, hint: Any = None) -> list:
         calls.append(att.id)
         return [{"type": "text", "text": f"att-{att.id}"}]
 
