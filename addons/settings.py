@@ -672,6 +672,7 @@ class AttachmentConfig:
         cfg = data.get("attachments", {})
         self.enabled: bool = bool(cfg.get("enabled", True))
         self.max_download_bytes: int = int(cfg.get("max_download_bytes", 52428800))
+        self.history_min_scale: float = min(1.0, max(0.1, float(cfg.get("history_min_scale", 0.6))))
         self.image = _AttachmentImageConfig(cfg.get("image", {}))
         self.pdf = _AttachmentPdfConfig(cfg.get("pdf", {}))
         self.video = _AttachmentVideoConfig(cfg.get("video", {}))

@@ -65,7 +65,7 @@ class ShortTermMemoryProvider:
         The returned order is oldest -> newest.
         """
         try:
-            from llm.utils.attachment_processor import is_processing_failure, process_attachment
+            from llm.utils.attachment_processor import is_processing_failure, process_attachment, shrink_content_part
             from llm.utils.embed_processor import process_embed
             from addons.settings import attachment_config as _att_cfg
 
@@ -118,6 +118,17 @@ class ShortTermMemoryProvider:
                         # Fallback or log error could go here if process_attachment didn't handle it
                         pass
 
+            # Older pictures are compressed harder than newer ones. All pictures of one
+            # message (for example the frames of one video) get the same factor.
+            with_pictures = [m for m in history if attachment_results_by_msg.get(m.id)]
+            picture_scale: dict = {}
+            for rank, m in enumerate(with_pictures):
+                if len(with_pictures) == 1:
+                    picture_scale[m.id] = 1.0
+                else:
+                    low = _att_cfg.history_min_scale
+                    picture_scale[m.id] = low + (1.0 - low) * rank / (len(with_pictures) - 1)
+
             result: List[BaseMessage] = []
             for msg in history:
                 content_parts = []
@@ -167,7 +178,8 @@ class ShortTermMemoryProvider:
                 content_parts.append({"type": "text", "text": f"[{content_prefix}] {body}{suffix}"})
 
                 if _att_cfg.enabled and msg.id in attachment_results_by_msg:
-                    content_parts.extend(attachment_results_by_msg[msg.id])
+                    factor = picture_scale.get(msg.id, 1.0)
+                    content_parts.extend(shrink_content_part(p, factor) for p in attachment_results_by_msg[msg.id])
 
                 if msg.embeds and _att_cfg.embeds.enabled:
                     for embed in msg.embeds:

@@ -104,6 +104,25 @@ def _resize_if_needed(img: Image.Image, max_dim: int) -> Image.Image:
     return img
 
 
+def shrink_content_part(part: dict, factor: float) -> dict:
+    """Return *part* with its picture scaled by *factor*; other parts and factors of 1 or more are unchanged.
+
+    Used for older pictures in the chat history. Parts that cannot be decoded are returned as they are.
+    """
+    if factor >= 1.0 or part.get("type") != "image_url":
+        return part
+    url = (part.get("image_url") or {}).get("url", "")
+    if not url.startswith("data:image/") or "base64," not in url:
+        return part
+    try:
+        img = Image.open(io.BytesIO(base64.b64decode(url.split("base64,", 1)[1]))).convert("RGB")
+        w, h = img.size
+        small = img.resize((max(1, int(w * factor)), max(1, int(h * factor))), Image.LANCZOS)
+    except Exception:
+        return part
+    return _pil_to_content_part(small)
+
+
 def _decode_image(data: bytes, max_dimension: int) -> Image.Image:
     """Synchronously decode and resize an image; intended for thread-pool execution.
 

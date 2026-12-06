@@ -146,3 +146,57 @@ def test_negative_max_cache_size_raises() -> None:
     """A negative cache size is rejected at construction time."""
     with pytest.raises(ValueError, match="max_cache_size"):
         _make_provider(max_cache_size=-1)
+
+
+def _jpeg_part(width: int, height: int) -> dict:
+    """An image_url part holding a real JPEG of the given size."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), (120, 10, 10)).save(buf, format="JPEG")
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}}
+
+
+def _part_size(part: dict) -> tuple:
+    import base64
+    import io
+
+    from PIL import Image
+
+    return Image.open(io.BytesIO(base64.b64decode(part["image_url"]["url"].split("base64,", 1)[1]))).size
+
+
+def test_older_pictures_are_compressed_more_than_newer_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pictures of one message share a size; the oldest message's pictures are the smallest."""
+    async def fake_process(att: Any, hint: Any = None) -> list:
+        return [_jpeg_part(1000, 500), _jpeg_part(1000, 500)]
+
+    monkeypatch.setattr(attachment_processor, "process_attachment", fake_process)
+    monkeypatch.setattr(attachment_config, "history_min_scale", 0.5)
+    provider = _make_provider()
+    message = SimpleNamespace(channel=StubChannel([_make_message(1, [10]), _make_message(2, [11]), _make_message(3, [12])]))
+
+    result = asyncio.run(provider.get(message))
+    sizes = [[_part_size(p) for p in m.content if p["type"] == "image_url"] for m in result]
+
+    assert sizes[0] == [(500, 250), (500, 250)]
+    assert sizes[1] == [(750, 375), (750, 375)]
+    assert sizes[2] == [(1000, 500), (1000, 500)]
+
+
+def test_history_compression_can_be_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A history_min_scale of 1 leaves every picture at its processed size."""
+    async def fake_process(att: Any, hint: Any = None) -> list:
+        return [_jpeg_part(1000, 500)]
+
+    monkeypatch.setattr(attachment_processor, "process_attachment", fake_process)
+    monkeypatch.setattr(attachment_config, "history_min_scale", 1.0)
+    provider = _make_provider()
+    message = SimpleNamespace(channel=StubChannel([_make_message(1, [10]), _make_message(2, [11])]))
+
+    result = asyncio.run(provider.get(message))
+
+    assert [_part_size(m.content[1]) for m in result] == [(1000, 500), (1000, 500)]
