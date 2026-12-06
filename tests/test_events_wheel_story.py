@@ -1908,3 +1908,21 @@ async def test_a_press_on_a_button_of_a_lost_event_removes_the_dead_buttons(stor
 
     assert interaction.followups[0]["content"] == "event_gone|"
     assert interaction.edits == [{"view": None}]
+
+
+def test_wheel_finds_the_language_manager_loaded_after_it() -> None:
+    lang = FakeLang()
+    bot = SimpleNamespace(get_cog=lambda name: lang if name == "LanguageManager" else None)
+    cog = WheelCog(bot)  # cog_load ran before LanguageManager existed: lang_manager is still None
+
+    assert cog.lang_manager is None
+    assert cog._t(1, "title", user="x").startswith("title|")
+    assert cog.lang_manager is lang
+
+
+def test_language_manager_cog_loads_before_the_cogs_that_read_it() -> None:
+    from bot import cog_load_order
+
+    order = cog_load_order(["wheel.py", "events.py", "language_manager.py", "userdata.py"])
+    assert order[0] == "language_manager.py"
+    assert order[1:] == ["events.py", "userdata.py", "wheel.py"]

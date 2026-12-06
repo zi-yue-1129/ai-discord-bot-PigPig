@@ -77,6 +77,19 @@ from addons.tokens import tokens
 DEFAULT_ALLOWED_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=True)
 
 
+# Cogs that other cogs look up in their cog_load; they must be loaded first.
+FIRST_COGS = ("language_manager.py",)
+
+
+def cog_load_order(modules):
+    """Sorts the cog files so FIRST_COGS load first and the rest in a stable order.
+
+    ``os.listdir`` order is arbitrary. A cog that read ``LanguageManager`` in ``cog_load`` before
+    it was loaded kept ``None`` and showed bare translation keys such as "title".
+    """
+    return sorted(modules, key=lambda name: (name not in FIRST_COGS, name))
+
+
 class PigPig(commands.Bot):
     """Main Discord bot class with music, messaging, and logging features.
     
@@ -533,7 +546,7 @@ class PigPig(commands.Bot):
         self.loop_watchdog = start_loop_watchdog(asyncio.get_running_loop(), Path(ROOT_DIR))
 
         # Loading all the modules in `cogs` folder
-        for module in os.listdir(ROOT_DIR + '/cogs'):
+        for module in cog_load_order(os.listdir(ROOT_DIR + '/cogs')):
             # Filter conditions:
             # 1. Must be a .py file
             # 2. Exclude __init__.py (package initialization file)
