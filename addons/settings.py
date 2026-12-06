@@ -654,7 +654,6 @@ class _AttachmentVideoConfig:
         self.detail_token_budget: int = int(data.get("detail_token_budget", 24000))
         self.detail_keywords: list[str] = [str(k) for k in data.get("detail_keywords", _DEFAULT_DETAIL_KEYWORDS)]
         self.candidate_multiplier: float = max(1.0, float(data.get("candidate_multiplier", 1.5)))
-        self.early_frame_scale: float = min(1.0, max(0.1, float(data.get("early_frame_scale", 0.6))))
         self.similarity_threshold: float = float(data.get("similarity_threshold", 0.02))
 
 

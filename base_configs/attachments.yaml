@@ -27,7 +27,6 @@ attachments:
     detail_token_budget: 24000
     detail_keywords: [字, 文字, 寫什麼, 寫了什麼, 看清楚, 細節, 仔細, 放大, 表格, 數字, 車牌, 網址, text, read, detail, zoom, small, number, table, subtitle, caption, ocr]
     candidate_multiplier: 1.5  # sample this many times max_frames, then drop near-identical frames
-    early_frame_scale: 0.6  # size of the first frame relative to the last; earlier frames are compressed more
     similarity_threshold: 0.02  # mean grayscale difference (0-1) below which a frame counts as a repeat
 
   embeds:
