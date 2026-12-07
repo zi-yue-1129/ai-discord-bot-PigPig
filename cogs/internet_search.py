@@ -318,7 +318,8 @@ class InternetSearchCog(commands.Cog):
             if text:
                 return text
         except Exception as e:
-            self.logger.warning(f"DuckDuckGo fallback failed: {type(e).__name__}: {e}")
+            # Execution continues with the Google scraping fallback; the failure is logged in full.
+            self.logger.error(f"DuckDuckGo fallback failed: {type(e).__name__}: {e}", exc_info=True)
         text = await self._legacy_google_search(ctx, query, message_to_edit)
         if not text or not text.strip():
             raise RuntimeError("No search source returned any result")
@@ -348,9 +349,18 @@ class InternetSearchCog(commands.Cog):
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"}
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
             async with session.post("https://html.duckduckgo.com/html/", data={"q": query}) as resp:
-                resp.raise_for_status()
                 html = await resp.text()
+                self._check_duckduckgo_response(resp.status, html)
         return self._parse_duckduckgo_html(html)
+
+    @staticmethod
+    def _check_duckduckgo_response(status: int, html: str) -> None:
+        """Raises when DuckDuckGo answered with an error or its bot-detection (anomaly) page.
+
+        DuckDuckGo answers a flagged client with HTTP 202 and a challenge page that holds no results.
+        """
+        if status != 200:
+            raise RuntimeError(f"DuckDuckGo returned HTTP {status} ({len(html)} chars, anomaly page: {'anomaly' in html.lower()})")
 
     def _extract_sources_from_grounding(self, response):
         """Extract source URLs and titles from Gemini grounding metadata."""
@@ -419,19 +429,40 @@ class InternetSearchCog(commands.Cog):
             time.sleep(random.uniform(1.5, 3.5))
             html = driver.page_source
 
-        soup = BeautifulSoup(html, 'html.parser')
-        search_results = soup.select('.g')
-        search_results_with_links = []
-        for result in search_results[:8]:
-            title = result.select_one('h3').text if result.select_one('h3') else 'No Title'
-            snippet = result.select_one('.VwiC3b').text if result.select_one('.VwiC3b') else 'No Snippet'
-            link = result.select_one('a')['href'] if result.select_one('a') else 'No Link'
-            search_results_with_links.append(f"{title}\n{snippet}\n{link}")
+        return self._parse_google_html(html)
 
-        search = "\n\n".join(search_results_with_links)
+    @staticmethod
+    def _parse_google_html(html: str, limit: int = 8) -> str:
+        """Turns a Google result page into ``title / snippet / link`` blocks.
+
+        Raises:
+            RuntimeError: When Google served a CAPTCHA or the page holds no recognisable results.
+        """
         if "Our systems have detected unusual traffic" in html:
             raise RuntimeError("Google blocked the request (CAPTCHA triggered)")
-        return search
+        soup = BeautifulSoup(html, "html.parser")
+        # ``div.tF2Cxc`` is the current result container; ``.g`` is the legacy one.
+        results = soup.select("div.tF2Cxc") or soup.select(".g")
+        blocks = []
+        for result in results:
+            title_tag = result.select_one("h3")
+            anchor = result.select_one("a[href]")
+            if not title_tag or not anchor:
+                continue
+            snippet = result.select_one(".VwiC3b")
+            cite = result.select_one("cite")
+            cite_text = cite.get_text(" ", strip=True).split(" ›")[0] if cite else ""
+            link = anchor["href"]
+            if cite_text.startswith("http"):
+                link = cite_text
+            elif link.startswith("/"):
+                link = f"https://www.google.com{link}"
+            blocks.append(f"{title_tag.get_text(strip=True)}\n{snippet.get_text(strip=True) if snippet else ''}\n{link}")
+            if len(blocks) >= limit:
+                break
+        if not blocks:
+            raise RuntimeError(f"Google page had no recognisable results ({len(html)} chars); selectors may be outdated")
+        return "\n\n".join(blocks)
 
     @staticmethod
     def get_chrome_options():
