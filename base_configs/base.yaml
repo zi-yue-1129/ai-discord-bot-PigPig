@@ -27,6 +27,9 @@ rate_limits:
   ask_others:          # asking another member to accept a reminder or a memory someone set for them (pings them)
     max_requests: 3
     per_seconds: 3600
+  memory_image:        # images described for long-term memory, per server (see config/memory.yaml)
+    max_requests: 30
+    per_seconds: 3600
 
 # Reminders (/remind and the AI's set_reminder).
 reminders:

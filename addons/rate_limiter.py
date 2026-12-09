@@ -20,6 +20,8 @@ DEFAULT_LIMITS: Dict[str, Dict[str, float]] = {
     "image": {"max_requests": 20, "per_seconds": 86400},
     # Questions the AI posts to another member on someone's behalf (a reminder or a memory for them);
     # each pings that member.
+    # Images described for the bot's long-term memory, counted per server (keyed by the server id).
+    "memory_image": {"max_requests": 30, "per_seconds": 3600},
     "ask_others": {"max_requests": 3, "per_seconds": 3600},
 }
 
