@@ -222,6 +222,7 @@
     "Percent of unprompted replies that are just an emoji reaction (0 turns it off)": "自発的な返信のうち絵文字リアクションだけにする割合（0 でオフ）",
     "Rank by messages, daily streak or game points": "メッセージ数・連続発言日数・ゲームポイントで順位付け",
     "Game points": "ゲームポイント",
+    "Quiz points": "クイズポイント",
     "Play a game with the server": "サーバーのみんなでゲーム",
     "A quiz about things that happened on this server": "このサーバーで起きたことのクイズ",
     "Stop the game running in this channel": "このチャンネルで進行中のゲームを停止",

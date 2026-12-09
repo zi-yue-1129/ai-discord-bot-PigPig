@@ -71,7 +71,8 @@ CREATE TABLE IF NOT EXISTS game_scores (
     user_id INTEGER NOT NULL,
     game TEXT NOT NULL,
     points INTEGER NOT NULL,
-    played_at REAL NOT NULL
+    played_at REAL NOT NULL,
+    public INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_game_scores_guild_time ON game_scores (guild_id, played_at);
 CREATE TABLE IF NOT EXISTS achievement_checked (
@@ -115,6 +116,8 @@ CREATE TABLE IF NOT EXISTS birthday_declines (
 
 # Columns added after a table first shipped: (table, column, definition).
 _ADDED_COLUMNS = [
+    # 0 for a game played where not everyone could read: it stays out of public rankings.
+    ("game_scores", "public", "INTEGER NOT NULL DEFAULT 1"),
     # 0 for entries written before the bot skipped members who already had the role: those
     # members may have had it all along, so it is not taken back from them.
     ("birthday_roles", "given_by_bot", "INTEGER NOT NULL DEFAULT 0"),
@@ -704,22 +707,34 @@ class CommunityStore:
             ]
 
     # ------------------------------------------------------------ games
-    def add_game_scores(self, guild_id: int, game: str, points: Dict[int, int], played_at: float) -> None:
+    def add_game_scores(
+        self, guild_id: int, game: str, points: Dict[int, int], played_at: float, public: bool = True,
+    ) -> None:
         """Records one finished game's points per player (players with 0 points are kept out)."""
         with self._session() as connection:
             connection.executemany(
-                "INSERT INTO game_scores (guild_id, user_id, game, points, played_at) VALUES (?, ?, ?, ?, ?)",
-                [(guild_id, user_id, game, value, played_at) for user_id, value in points.items() if value > 0],
+                "INSERT INTO game_scores (guild_id, user_id, game, points, played_at, public) VALUES (?, ?, ?, ?, ?, ?)",
+                [(guild_id, user_id, game, value, played_at, int(public)) for user_id, value in points.items() if value > 0],
             )
 
-    def game_points(self, guild_id: int, since: float = 0, until: float = float("inf")) -> List[Tuple[int, int]]:
-        """Returns each player's game points in a time range, as ``(user_id, points)``, most first."""
+    def game_points(
+        self, guild_id: int, since: float = 0, until: float = float("inf"), game: Optional[str] = None,
+        public_only: bool = False,
+    ) -> List[Tuple[int, int]]:
+        """Returns each player's game points in a time range, as ``(user_id, points)``, most first.
+
+        ``game`` limits the count to one game; ``public_only`` leaves out games played in channels
+        that not everyone could read.
+        """
+        query = "SELECT user_id, SUM(points) AS total FROM game_scores WHERE guild_id = ? AND played_at >= ? AND played_at < ?"
+        args: list = [guild_id, since, until if until != float("inf") else 1e18]
+        if game is not None:
+            query += " AND game = ?"
+            args.append(game)
+        if public_only:
+            query += " AND public = 1"
         with self._session() as connection:
-            return connection.execute(
-                "SELECT user_id, SUM(points) AS total FROM game_scores WHERE guild_id = ? AND played_at >= ? AND played_at < ? "
-                "GROUP BY user_id ORDER BY total DESC, user_id",
-                (guild_id, since, until if until != float("inf") else 1e18),
-            ).fetchall()
+            return connection.execute(query + " GROUP BY user_id ORDER BY total DESC, user_id", args).fetchall()
 
     # ------------------------------------------------------------ birthday roles
     def add_birthday_role(self, guild_id: int, user_id: int, role_id: int, remove_at: float) -> None:
