@@ -224,7 +224,7 @@
     "Game points": "ゲームポイント",
     "Play a game with the server": "サーバーのみんなでゲーム",
     "A quiz about things that happened on this server": "このサーバーで起きたことのクイズ",
-    "Stop the quiz running in this channel": "このチャンネルで進行中のクイズを停止",
+    "Stop the game running in this channel": "このチャンネルで進行中のゲームを停止",
     "How many questions (3-30)": "問題数（3-30）",
     "Only use memories from the last this many days": "直近この日数の記憶だけを使う",
     "Only use memories from this channel": "このチャンネルの記憶だけを使う",

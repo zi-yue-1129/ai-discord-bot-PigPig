@@ -138,7 +138,7 @@ def _hold_chain(games: GamesCog, monkeypatch: pytest.MonkeyPatch) -> tuple:
     finish = asyncio.Event()
     played: list = []
 
-    async def run_chain(channel: Any, guild: Any, chain: Any, host_id: Any = None) -> Any:
+    async def run_chain(channel: Any, guild: Any, chain: Any, host_id: Any = None, **options: Any) -> Any:
         played.append(host_id)
         await finish.wait()
 

@@ -36,7 +36,7 @@
         "song_music_playing": "這個伺服器正在放音樂（或佇列裡還有歌），等放完再來吧。",
         "song_other_game": "這個伺服器已經有一局猜歌在進行了。",
         "song_not_enough": "這個伺服器至少要用 /play 放過 {count} 首歌，才能玩猜歌。",
-        "song_preparing": "🎧 {user} 在 {channel} 開了猜歌，共 {rounds} 首！在這裡打歌名（或歌手），最先答對的人贏得這一題。",
+        "song_preparing": "🎧 {user} 在 {channel} 開了猜歌，共 {rounds} 首！打歌名（或歌手），最先答對的人贏得這一題。",
         "song_round_title": "🎵 第 {number}/{total} 首",
         "song_round": "仔細聽……你有 {seconds} 秒。",
         "song_answer": "答案是 **[{title}]({url})**",
@@ -59,7 +59,7 @@
         "question_countdown": "⏳ {time}截止",
         "stop_button": "⏹ 停止",
         "stop_not_allowed": "只有這場問答的主持人或管理員可以停止遊戲。",
-        "stop_none": "這個頻道目前沒有進行中的問答遊戲。",
+        "stop_none": "這個頻道目前沒有進行中的遊戲。",
         "stop_requested": "正在結束問答遊戲。",
         "stopped_title": "⏹ {user} 已停止問答遊戲",
         "round_stopped": "這題提前結束，不計分。",
@@ -74,6 +74,18 @@
         "perm_create_public_threads": "建立公開討論串",
         "thread_no_permission": "這次就在這裡玩。若要使用問答討論串，我需要以下權限：{permissions}。",
         "thread_failed": "無法開啟問答討論串，這次就在這裡玩。",
-        "forbidden_midgame": "我失去了進行問答遊戲所需的權限，這場遊戲已結束。"
+        "forbidden_midgame": "我失去了進行問答遊戲所需的權限，這場遊戲已結束。",
+        "stop_not_allowed_game": "只有這場{game}的主持人或管理員可以停止遊戲。",
+        "stop_requested_game": "正在結束{game}。",
+        "stopped_title_game": "⏹ {user} 已停止{game}",
+        "thread_name_game": "🎮 {game} · {user}",
+        "thread_intro_chain": "在這裡接龍：每次傳一個詞，開頭要是上一個詞的最後一個字。主持人或管理員可以按「停止」或使用 /game stop 結束遊戲。",
+        "thread_intro_guess_song": "在這裡打歌名（或歌手），最先答對的人贏得這一題。主持人或管理員可以按「停止」或使用 /game stop 結束遊戲。",
+        "thread_no_permission_game": "這次就在這裡玩。若要使用{game}討論串，我需要以下權限：{permissions}。",
+        "thread_failed_game": "無法開啟{game}討論串，這次就在這裡玩。",
+        "forbidden_midgame_game": "我失去了進行{game}所需的權限，這場遊戲已結束。",
+        "missing_permissions_game": "我需要以下權限才能在這裡開始{game}：{permissions}。",
+        "name_chain": "文字接龍",
+        "name_guess_song": "猜歌"
     }
 }

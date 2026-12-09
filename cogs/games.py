@@ -33,7 +33,7 @@ from .games_lib.chain import (
     last_char,
     normalise_word,
 )
-from .games_lib.discord_quiz import THREAD_TYPES, QuizAgainView, QuizGameMixin
+from .games_lib.discord_quiz import THREAD_TYPES, QuizAgainView, QuizGameMixin, StopView
 from .games_lib.discord_quiz import QuizView as QuizView
 from .games_lib.quiz import ANSWER_SECONDS, MAX_MODEL_CALLS, MAX_QUIZ_ROUNDS, QuizScoreboard, QuizSession
 from .games_lib import song_guess
@@ -159,6 +159,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
         self.limits: GameLimits = getattr(bot, "game_limits", None) or GameLimits()
         bot.game_limits = self.limits
         self._tasks: Set[asyncio.Task] = set()
+        # The running game of each channel (and of its thread): not only quizzes, every game has a session.
         self._quizzes: Dict[int, QuizSession] = {}
         self._quiz_replays: Set[QuizAgainView] = set()
         self._chains: Dict[int, "ChainGame"] = {}
@@ -259,13 +260,10 @@ class GamesCog(QuizGameMixin, commands.Cog):
         if game == "guess_song":
             return await self._song_problem(guild, channel, host)
         problem = self._busy_at(guild.id, channel, host.id)
+        if problem is None:
+            problem = self._game_permission_problem(guild, channel, game)
         if problem is None and game == "quiz":
-            in_thread = isinstance(channel, discord.Thread) or getattr(channel, "type", None) in THREAD_TYPES
-            send = "send_messages_in_threads" if in_thread else "send_messages"
-            missing = self._missing_quiz_permissions(guild, channel, ("view_channel", send, "embed_links"))
-            if missing:
-                problem = self._t(guild.id, "missing_permissions", permissions=missing)[:2000]
-            elif self._memory_store() is None or getattr(self.bot, "orchestrator", None) is None:
+            if self._memory_store() is None or getattr(self.bot, "orchestrator", None) is None:
                 problem = self._t(guild.id, "unavailable")
         return problem, []
 
@@ -377,12 +375,12 @@ class GamesCog(QuizGameMixin, commands.Cog):
 
         days = max(1, min(int(days), 3650)) if days else None
         started = False
-        quiz_session = QuizSession(host.id) if game == "quiz" else None
+        game_session = QuizSession(host.id, game=game)
 
         def release() -> None:
             self.limits.running.discard(channel.id)
             self.limits.hosts.discard(host.id)
-            if quiz_session is not None and self._quizzes.get(channel.id) is quiz_session:
+            if self._quizzes.get(channel.id) is game_session:
                 self._quizzes.pop(channel.id)
             if game == "guess_song":
                 self.limits.song_guilds.discard(guild.id)
@@ -409,13 +407,11 @@ class GamesCog(QuizGameMixin, commands.Cog):
 
         # Claimed before the task starts, so a second request right after this one is refused.
         self._claim_at(channel.id, host.id)
-        if quiz_session is not None:
-            self._quizzes[channel.id] = quiz_session
+        self._quizzes[channel.id] = game_session
         if game == "guess_song":
             self.limits.song_guilds.add(guild.id)
         task = asyncio.create_task(session())
-        if quiz_session is not None:
-            quiz_session.task = task
+        game_session.task = task
         self._tasks.add(task)
         task.add_done_callback(finished)
         return None
@@ -447,9 +443,9 @@ class GamesCog(QuizGameMixin, commands.Cog):
             guild, channel, host, _clamp_rounds("quiz", rounds), days, this_channel, interaction.response.send_message,
         )
 
-    @game.command(name="stop", description="Stop the quiz running in this channel")
+    @game.command(name="stop", description="Stop the game running in this channel")
     async def stop(self, interaction: discord.Interaction) -> None:
-        """Stop a quiz from its origin channel or its playing thread."""
+        """Stop a game from its origin channel or its playing thread."""
         session = self._quizzes.get(interaction.channel_id)
         await self._request_quiz_stop(interaction, session, confirm=True)
 
@@ -511,26 +507,41 @@ class GamesCog(QuizGameMixin, commands.Cog):
             return None
         return word
 
-    async def _wait_for_move(self, game: "ChainGame", seconds: float) -> bool:
+    async def _wait_for_move(self, game: "ChainGame", seconds: float, stop: Optional[asyncio.Event] = None) -> bool:
+        """Waits for a move; False when time ran out or the game was stopped first."""
         game.moved.clear()
+        waiters = [asyncio.ensure_future(game.moved.wait())]
+        if stop is not None:
+            waiters.append(asyncio.ensure_future(stop.wait()))
         try:
-            await asyncio.wait_for(game.moved.wait(), timeout=seconds)
-            return True
-        except asyncio.TimeoutError:
-            return False
+            await asyncio.wait(waiters, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        return game.moved.is_set()
 
-    async def run_chain(self, channel: Any, guild: discord.Guild, chain: WordChain, host_id: Optional[int] = None) -> WordChain:
-        """Runs a word chain in ``channel`` until nobody continues, then records the points."""
+    async def run_chain(
+        self, channel: Any, guild: discord.Guild, chain: WordChain, host_id: Optional[int] = None, *,
+        session: Optional[QuizSession] = None, replay: Optional[QuizAgainView] = None,
+    ) -> WordChain:
+        """Runs a word chain in ``channel`` until nobody continues (or it is stopped), then records the points."""
         game = ChainGame(chain)
         self._chains[channel.id] = game
         quiet = discord.AllowedMentions.none()
         started = self._now()
+        stop = session.stopped if session is not None else None
+        view = StopView(self, guild.id, session) if session is not None else None
+        first: Any = None
         try:
-            await channel.send(self._t(guild.id, "chain_first", word=chain.first_word), allowed_mentions=quiet)
+            extra = {"view": view} if view is not None else {}
+            first = await channel.send(self._t(guild.id, "chain_first", word=chain.first_word), allowed_mentions=quiet, **extra)
             half = self.chain_idle_seconds / 2
-            while self._now() - started < self.chain_max_seconds:
-                if await self._wait_for_move(game, half):
+            while self._now() - started < self.chain_max_seconds and not (stop is not None and stop.is_set()):
+                if await self._wait_for_move(game, half, stop):
                     continue
+                if stop is not None and stop.is_set():
+                    break
                 if chain.last_player != BOT_PLAYER:
                     seen = len(chain.words)
                     try:
@@ -538,24 +549,48 @@ class GamesCog(QuizGameMixin, commands.Cog):
                     except QuotaExhausted:
                         await channel.send(self._t(guild.id, "chain_out_of_quota"), allowed_mentions=quiet)
                         break
+                    if stop is not None and stop.is_set():
+                        break
                     if len(chain.words) != seen:
                         continue  # someone played while the bot was thinking
                     if word is not None and chain.play(word, BOT_PLAYER) is None:
                         await channel.send(self._t(guild.id, "chain_bot_move", word=word), allowed_mentions=quiet)
                         continue
-                if await self._wait_for_move(game, half):
+                if await self._wait_for_move(game, half, stop):
                     continue
                 break
         finally:
             self._chains.pop(channel.id, None)
+            if view is not None:
+                view.stop()
+                await self._remove_view(first)
         self.store.add_game_scores(guild.id, "chain", chain.points(), self._now())
-        await channel.send(embed=self.chain_result_embed(guild.id, chain), allowed_mentions=quiet)
+        stopped_by = session.stopped_by if session is not None else None
+        embed = self.chain_result_embed(guild.id, chain, stopped_by)
+        if replay is not None:
+            await self._post_final(channel, embed, replay)
+        else:
+            await channel.send(embed=embed, allowed_mentions=quiet)
         return chain
 
-    def chain_result_embed(self, guild_id: int, chain: WordChain) -> discord.Embed:
+    async def _remove_view(self, message: Any) -> None:
+        """Takes the Stop button off a game message when it can still be edited."""
+        if message is None:
+            return
+        try:
+            await message.edit(view=None)
+        except discord.HTTPException:
+            # The game is over anyway; a stale button only answers that nothing is running.
+            self.logger.exception("Could not remove the stop button", exc_info=True)
+
+    def chain_result_embed(self, guild_id: int, chain: WordChain, stopped_by: Optional[int] = None) -> discord.Embed:
         played = len(chain.words) - 1
+        title = (
+            self._game_text(guild_id, "stopped_title", "chain", user=f"<@{stopped_by}>")
+            if stopped_by is not None else self._t(guild_id, "chain_over_title")
+        )
         embed = discord.Embed(
-            title=self._t(guild_id, "chain_over_title"),
+            title=title,
             description=self._t(guild_id, "chain_over", count=played, last=chain.last_word),
         )
         if played:
@@ -584,32 +619,48 @@ class GamesCog(QuizGameMixin, commands.Cog):
     @game.command(name="chain", description="Word chain: start each word with the last character of the one before")
     @app_commands.describe(homophones="Also accept a character with the same pronunciation (Chinese)")
     async def chain(self, interaction: discord.Interaction, homophones: bool = False) -> None:
-        guild, channel = interaction.guild, interaction.channel
-        busy = self._busy(interaction)
-        if busy:
-            await interaction.response.send_message(busy, ephemeral=True)
+        guild, channel, host = interaction.guild, interaction.channel, interaction.user
+        problem, _ = await self._start_problem("chain", guild, channel, host)
+        if problem is None and self._unloaded:
+            problem = self._t(guild.id, "unavailable")
+        if problem is not None:
+            await interaction.response.send_message(problem, ephemeral=True)
             return
         self._claim(interaction)
+        self._quizzes[channel.id] = QuizSession(host.id, game="chain", task=_current_task())
         await self._play_chain(guild, channel, interaction.user, homophones, interaction.response.send_message)
 
-    async def _play_chain(self, guild: Any, channel: Any, host: Any, homophones: bool, announce: Callable[[str], Awaitable[Any]]) -> None:
+    async def _play_chain(self, guild: Any, channel: Any, host: Any, homophones: bool, announce: Callable[..., Awaitable[Any]]) -> None:
         """Runs a claimed word chain from its rules (``announce``) to the end, then frees the channel."""
         use_homophones = homophones and homophones_available()
+        playing = channel
+        session: Optional[QuizSession] = None
         try:
+            session = self._quizzes[channel.id]
             key = "chain_rules_homophones" if use_homophones else "chain_rules"
             text = self._t(guild.id, key, user=host.mention, seconds=int(self.chain_idle_seconds))
             if homophones and not use_homophones:
                 text += "\n" + self._t(guild.id, "chain_no_homophones")
             await announce(text)
-            await self.run_chain(channel, guild, WordChain(self.starter_word(guild.id), homophones=use_homophones), host.id)
+            playing = await self._enter_game_channel(guild, channel, host, session)
+            replay = QuizAgainView(self, guild, channel, 5, None, False, game="chain", homophones=homophones)
+            await self.run_chain(
+                playing, guild, WordChain(self.starter_word(guild.id), homophones=use_homophones), host.id,
+                session=session, replay=replay,
+            )
+        except discord.Forbidden:
+            self.logger.exception("Discord refused a word chain operation", exc_info=True)
+            await self._notify_quiz_forbidden(guild.id, channel, host, "chain")
         except Exception as error:
             self.logger.error("games: the word chain failed", exc_info=True)
             await func.report_error(error, "games: word chain")
             try:
-                await channel.send(self._t(guild.id, "failed"))
+                await playing.send(self._t(guild.id, "failed"))
             except discord.HTTPException:
                 pass
         finally:
+            if session is not None:
+                self._leave_game_channel(channel, session)
             self._release_at(channel.id, host.id)
 
     # ------------------------------------------------------------ guess the song
@@ -634,15 +685,24 @@ class GamesCog(QuizGameMixin, commands.Cog):
         random.shuffle(pool)
         return pool
 
-    async def _wait_solved(self, guess_round: "GuessRound", seconds: float) -> bool:
+    async def _wait_solved(self, guess_round: "GuessRound", seconds: float, stop: Optional[asyncio.Event] = None) -> bool:
+        """Waits for a right guess; False when time ran out or the game was stopped first."""
+        waiters = [asyncio.ensure_future(guess_round.solved.wait())]
+        if stop is not None:
+            waiters.append(asyncio.ensure_future(stop.wait()))
         try:
-            await asyncio.wait_for(guess_round.solved.wait(), timeout=max(0.0, seconds))
-            return True
-        except asyncio.TimeoutError:
-            return False
+            await asyncio.wait(waiters, timeout=max(0.0, seconds), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        return guess_round.solved.is_set()
 
-    async def play_round(self, channel: Any, guild: discord.Guild, voice_client: Any, music: Any, song: dict) -> "GuessRound":
-        """Plays one clip and takes guesses until someone is right or time is up."""
+    async def play_round(
+        self, channel: Any, guild: discord.Guild, voice_client: Any, music: Any, song: dict,
+        stop: Optional[asyncio.Event] = None,
+    ) -> "GuessRound":
+        """Plays one clip and takes guesses until someone is right, time is up or the game is stopped."""
         start = song_guess.clip_start(song.get("duration"))
         volume = music.state_manager.get_state(guild.id).volume
         source = music.audio_manager.create_audio_source(song, volume=volume, start_offset=start)
@@ -661,9 +721,10 @@ class GamesCog(QuizGameMixin, commands.Cog):
         voice_client.play(source)
         self._guesses[channel.id] = guess_round
         try:
-            if not await self._wait_solved(guess_round, self.clip_seconds):
+            if not await self._wait_solved(guess_round, self.clip_seconds, stop):
                 stop_clip()
-                await self._wait_solved(guess_round, self.guess_seconds - self.clip_seconds)
+                if stop is None or not stop.is_set():
+                    await self._wait_solved(guess_round, self.guess_seconds - self.clip_seconds, stop)
         finally:
             self._guesses.pop(channel.id, None)
             stop_clip()
@@ -675,13 +736,18 @@ class GamesCog(QuizGameMixin, commands.Cog):
         playing = voice_client is not None and (voice_client.is_playing() or voice_client.is_paused())
         return playing or not music.queue_manager.is_queue_empty(guild_id)
 
-    def song_answer_embed(self, guild_id: int, number: int, total: int, song: dict, guess_round: "GuessRound", scoreboard: QuizScoreboard) -> discord.Embed:
+    def song_answer_embed(
+        self, guild_id: int, number: int, total: int, song: dict, guess_round: "GuessRound", scoreboard: QuizScoreboard,
+        *, interrupted: bool = False,
+    ) -> discord.Embed:
         name = song_guess.answer_name(song.get("title") or "")
         embed = discord.Embed(
             title=self._t(guild_id, "song_round_title", number=number, total=total),
             description=self._t(guild_id, "song_answer", title=name[:200], url=song.get("url") or ""),
         )
-        if guess_round.winner is not None:
+        if interrupted:
+            result = self._t(guild_id, "round_stopped")
+        elif guess_round.winner is not None:
             user_id, elapsed = guess_round.winner
             result = self._t(guild_id, "song_winner", user=f"<@{user_id}>", seconds=f"{elapsed:.1f}")
         else:
@@ -695,15 +761,17 @@ class GamesCog(QuizGameMixin, commands.Cog):
         return embed
 
     async def run_song_game(
-        self, channel: Any, guild: discord.Guild, voice_client: Any, music: Any, pool: List[tuple], rounds: int, user: Any
+        self, channel: Any, guild: discord.Guild, voice_client: Any, music: Any, pool: List[tuple], rounds: int, user: Any,
+        *, session: Optional[QuizSession] = None, replay: Optional[QuizAgainView] = None,
     ) -> QuizScoreboard:
-        """Plays up to ``rounds`` clips from ``pool`` and records the points."""
+        """Plays up to ``rounds`` clips from ``pool`` (until stopped) and records the points."""
         scoreboard = QuizScoreboard()
         quiet = discord.AllowedMentions.none()
         context = PlaybackContext(guild=guild, channel=channel, user=user)
+        stop = session.stopped if session is not None else None
         number = 0
         for video_id, _ in pool[: rounds * 2]:  # a few songs may not be playable any more
-            if number >= rounds:
+            if number >= rounds or (stop is not None and stop.is_set()):
                 break
             if self._music_busy(voice_client, music, guild.id):
                 await channel.send(self._t(guild.id, "song_interrupted"), allowed_mentions=quiet)
@@ -712,32 +780,50 @@ class GamesCog(QuizGameMixin, commands.Cog):
             if not song:
                 continue
             number += 1
-            await channel.send(
+            view = StopView(self, guild.id, session) if session is not None else None
+            extra = {"view": view} if view is not None else {}
+            round_message = await channel.send(
                 embed=discord.Embed(
                     title=self._t(guild.id, "song_round_title", number=number, total=rounds),
                     description=self._t(guild.id, "song_round", seconds=int(self.guess_seconds)),
                 ),
                 allowed_mentions=quiet,
+                **extra,
             )
             try:
-                guess_round = await self.play_round(channel, guild, voice_client, music, song)
+                guess_round = await self.play_round(channel, guild, voice_client, music, song, stop)
             except discord.ClientException:  # someone started music right before the clip
                 await channel.send(self._t(guild.id, "song_interrupted"), allowed_mentions=quiet)
                 break
+            finally:
+                if view is not None:
+                    view.stop()
+                    await self._remove_view(round_message)
+            interrupted = stop is not None and stop.is_set() and guess_round.winner is None
             if guess_round.winner is not None:
                 user_id, elapsed = guess_round.winner
                 scoreboard.add({user_id: song_guess.points_for(elapsed)})
             await channel.send(
-                embed=self.song_answer_embed(guild.id, number, rounds, song, guess_round, scoreboard), allowed_mentions=quiet
+                embed=self.song_answer_embed(guild.id, number, rounds, song, guess_round, scoreboard, interrupted=interrupted),
+                allowed_mentions=quiet,
             )
+            if stop is not None and stop.is_set():
+                break
             if number < rounds:
-                await asyncio.sleep(self.pause_seconds)
+                await _pause(stop, self.pause_seconds)
         self.store.add_game_scores(guild.id, "guess_song", scoreboard.totals, self._now())
+        stopped_by = session.stopped_by if session is not None else None
         final = discord.Embed(
-            title=self._t(guild.id, "final_title"),
+            title=(
+                self._game_text(guild.id, "stopped_title", "guess_song", user=f"<@{stopped_by}>")
+                if stopped_by is not None else self._t(guild.id, "final_title")
+            ),
             description=self.standings_text(scoreboard) or self._t(guild.id, "final_none"),
         )
-        await channel.send(embed=final, allowed_mentions=quiet)
+        if replay is not None and number:
+            await self._post_final(channel, final, replay)
+        else:
+            await channel.send(embed=final, allowed_mentions=quiet)
         return scoreboard
 
     @game.command(name="guess_song", description="Guess the song from a short clip of what this server listened to")
@@ -753,6 +839,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
             return
         self._claim(interaction)
         self.limits.song_guilds.add(guild.id)
+        self._quizzes[channel.id] = QuizSession(interaction.user.id, game="guess_song", task=_current_task())
         await self._play_song_game(guild, channel, interaction.user, pool, rounds, interaction.response.send_message)
 
     async def _song_problem(self, guild: Any, channel: Any, host: Any) -> Tuple[Optional[str], list]:
@@ -785,7 +872,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
             problem = "song_not_enough"
         if problem:
             return self._t(guild.id, problem, count=MIN_SONGS)
-        return self._busy_at(guild.id, channel, host.id)
+        return self._busy_at(guild.id, channel, host.id) or self._game_permission_problem(guild, channel, "guess_song")
 
     async def _play_song_game(
         self, guild: Any, channel: Any, host: Any, pool: list, rounds: int, announce: Callable[[str], Awaitable[Any]]
@@ -795,25 +882,39 @@ class GamesCog(QuizGameMixin, commands.Cog):
         voice = host.voice
         voice_client = guild.voice_client
         joined = False
+        playing = channel
+        session: Optional[QuizSession] = None
         # The music player's idle timer would disconnect the borrowed connection mid-game.
         timer_paused = voice_client is not None and await self._pause_disconnect_timer(music, guild.id)
         try:
+            session = self._quizzes[channel.id]
             await announce(self._t(guild.id, "song_preparing", user=host.mention, rounds=rounds, channel=voice.channel.mention))
+            playing = await self._enter_game_channel(guild, channel, host, session)
+            replay = QuizAgainView(self, guild, channel, rounds, None, False, game="guess_song")
             if voice_client is None:
                 voice_client = await voice.channel.connect()
                 joined = True
             elif voice_client.channel != voice.channel:
                 await voice_client.move_to(voice.channel)
-            await self.run_song_game(channel, guild, voice_client, music, pool, min(rounds, len(pool)), host)
+            await self.run_song_game(
+                playing, guild, voice_client, music, pool, min(rounds, len(pool)), host, session=session, replay=replay,
+            )
+        except discord.Forbidden:
+            self.logger.exception("Discord refused a guess the song operation", exc_info=True)
+            await self._notify_quiz_forbidden(guild.id, channel, host, "guess_song")
         except Exception as error:
             self.logger.error("games: guess the song failed", exc_info=True)
             await func.report_error(error, "games: guess the song")
             try:
-                await channel.send(self._t(guild.id, "failed"))
+                await playing.send(self._t(guild.id, "failed"))
             except discord.HTTPException:
                 pass
         finally:
-            await self._finish_song_game_at(guild, channel, host, voice_client, music, joined, timer_paused)
+            try:
+                await self._finish_song_game_at(guild, channel, host, voice_client, music, joined, timer_paused)
+            finally:
+                if session is not None:
+                    self._leave_game_channel(channel, session)
 
     @staticmethod
     async def _pause_disconnect_timer(music: Any, guild_id: int) -> bool:
@@ -865,6 +966,17 @@ class GamesCog(QuizGameMixin, commands.Cog):
 def _clamp_rounds(game: str, rounds: int) -> int:
     """Keep rounds within the requested game's allowed range."""
     return max(3, min(int(rounds), MAX_QUIZ_ROUNDS if game == "quiz" else MAX_OTHER_ROUNDS))
+
+
+async def _pause(stop: Optional[asyncio.Event], seconds: float) -> None:
+    """Sleeps between rounds, or less when the game is stopped."""
+    if stop is None:
+        await asyncio.sleep(seconds)
+    elif not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            return  # the pause elapsed normally
 
 
 def _current_task() -> Optional[asyncio.Task]:
