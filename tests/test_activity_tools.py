@@ -347,7 +347,7 @@ async def test_unload_releases_the_quiz_and_cancels_its_writer(
         """Return one eligible memory."""
         return [SimpleNamespace(content="This memory mentions apples.", metadata={"channel_id": str(channel.id)})]
 
-    async def write(*args: Any, avoid: Sequence[str] = ()) -> str:
+    async def write(*args: Any, avoid: Sequence[str] = (), **_: Any) -> str:
         """Hold the model call until the quiz cancels it."""
         started.set()
         try:
@@ -382,12 +382,12 @@ async def test_play_again_is_single_use_and_charges_the_new_host(games: GamesCog
     async def sample(guild_id: str, limit: int, channel_id: str, since: float) -> list[Any]:
         """Capture replay filters and return a single question candidate."""
         samples.append((limit, channel_id, since))
-        return [SimpleNamespace(content="This memory mentions apples.", metadata={"channel_id": str(channel.id)})]
+        return [SimpleNamespace(content="This memory mentions apples, bananas, cherries and dates.", metadata={"channel_id": str(channel.id)})]
 
-    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = ()) -> str:
-        """Charge the quiz host and return a grounded answer."""
+    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = (), **_: Any) -> str:
+        """Charge the quiz host and return a grounded answer with real wrong options."""
         charge()
-        return '{"question":"Which fruit?", "options":["apples","b","c","d"], "answer":0}'
+        return '{"question":"哪一種水果？", "options":["apples","bananas","cherries","dates"], "answer":0}'
 
     games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=sample))
     monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
@@ -460,7 +460,7 @@ async def test_round_two_game_regressions(games: GamesCog, monkeypatch: pytest.M
     members[HOST_ID] = now_host
     hosts: list = []
 
-    async def play_chain(guild: Any, channel: Any, host: Any, homophones: bool, announce: Any) -> None:
+    async def play_chain(guild: Any, channel: Any, host: Any, homophones: bool, announce: Any, into: Any = None) -> None:
         hosts.append(host)
 
     monkeypatch.setattr(games, "_play_chain", play_chain)
