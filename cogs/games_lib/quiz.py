@@ -15,6 +15,10 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Dict, List, Mapping, Optional, Sequence
 
+import math
+import random
+
+from addons.logging import get_logger
 from llm.memory.privacy import fragment_user_ids
 
 OPTION_COUNT = 4
@@ -33,7 +37,66 @@ STREAK_CAP = 3
 
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 _SPACES_RE = re.compile(r"\s+")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
+_NUMBER_RE = re.compile(r"^[\d.,:%/+\-]+$")
+# Questions that ask for a person; only these may have invented wrong options swapped for real members.
+_PERSON_QUESTION_RE = re.compile(r"誰|谁|哪位|哪個人|哪个人|だれ|誰が|どなた|\bwho(?:m|se)?\b", re.IGNORECASE)
 _LOGGER = logging.getLogger(__name__)
+_CONFIG_LOGGER = get_logger(server_id="Bot", source=__name__)
+
+
+class AttemptBudgetExhausted(Exception):
+    """A quiz has used every model attempt it may charge to its host."""
+
+
+@dataclass(frozen=True)
+class QuizLimits:
+    """Owner-set quiz tuning, read from ``community.quiz`` in base.yaml (bad values use the defaults).
+
+    Attributes:
+        similarity_threshold: Questions at least this similar (0-1, character bigrams) to an earlier one are dropped.
+        candidate_ratio: Memories sampled per question wanted (more choice, one model call at most per memory).
+        max_call_ratio: Most model attempts (fallback models included) per question wanted; keeps a 30-question quiz inside the chat quota.
+        background_chars: Most characters of server/channel background shown to the writer per question (0: none).
+    """
+
+    similarity_threshold: float = 0.6
+    candidate_ratio: int = 3
+    max_call_ratio: float = 2.0
+    background_chars: int = 1500
+
+    @classmethod
+    def from_config(cls, config: Optional[Mapping[str, Any]]) -> "QuizLimits":
+        config = config or {}
+        defaults = cls()
+
+        def number(key: str, default: float, low: float, high: float) -> float:
+            value = config.get(key, default)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                _CONFIG_LOGGER.warning(f"quiz setting {key!r} is not a number ({value!r}), using {default}")
+                return default
+            return min(max(float(value), low), high)
+
+        return cls(
+            similarity_threshold=number("similarity_threshold", defaults.similarity_threshold, 0.2, 1.0),
+            candidate_ratio=int(number("candidate_ratio", defaults.candidate_ratio, 1, 10)),
+            max_call_ratio=number("max_call_ratio", defaults.max_call_ratio, 1.0, 5.0),
+            background_chars=int(number("background_chars", defaults.background_chars, 0, 4000)),
+        )
+
+
+def bigrams(text: str) -> set[str]:
+    """Character bigrams of the normalised text (the text itself when it is a single character)."""
+    text = normalise_quiz_text(text)
+    return {text[i:i + 2] for i in range(len(text) - 1)} or ({text} if text else set())
+
+
+def similarity(first: str, second: str) -> float:
+    """Overlap (0-1) of two texts' character bigrams; cheap, language independent, no model call."""
+    a, b = bigrams(first), bigrams(second)
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
 
 
 @dataclass(frozen=True)
@@ -62,12 +125,32 @@ def normalise_quiz_text(text: str) -> str:
     return _SPACES_RE.sub("", str(text)).casefold()
 
 
-def parse_question(reply: str, memory_text: str, metadata: Mapping[str, Any]) -> Optional[QuizQuestion]:
+def parse_question(
+    reply: str,
+    memory_text: str,
+    metadata: Mapping[str, Any],
+    *,
+    names: Optional[Mapping[str, str]] = None,
+    banned: Sequence[str] = (),
+    cjk_language: bool = False,
+    extra_text: str = "",
+) -> Optional[QuizQuestion]:
     """Builds a question from the model's JSON reply; None when it is malformed or not grounded.
 
-    The reply must hold ``question``, ``options`` (4 distinct, non-empty) and ``answer`` (0-3),
-    and the correct option must appear in ``memory_text``.
+    The reply must hold ``question``, ``options`` (4 distinct, non-empty) and ``answer`` (0-3).
+    The correct option must appear in ``memory_text``. Every wrong option must also be real: it
+    appears in the memory, is the name of a real member (``names`` maps normalised -> shown name),
+    or is a number when the answer is one. When the answer is a member's name, a made-up wrong
+    option is replaced by another real member instead of dropping the question.
+
+    Args:
+        names: Real, non-hidden members' names, keyed by ``normalise_quiz_text``.
+        banned: Names (normalised) of hidden members that must appear in neither question nor options.
+        cjk_language: Whether the quiz language is Chinese or Japanese (the question must then contain such text).
+        extra_text: Background the writer was shown besides the memory; wrong options may be copied from it,
+            but the correct option still has to come from ``memory_text``.
     """
+    names = names or {}
     match = _JSON_RE.search(reply or "")
     if not match:
         return None
@@ -87,7 +170,29 @@ def parse_question(reply: str, memory_text: str, metadata: Mapping[str, Any]) ->
         return None
     if not isinstance(answer, int) or isinstance(answer, bool) or not 0 <= answer < OPTION_COUNT:
         return None
-    if normalise_quiz_text(options[answer]) not in normalise_quiz_text(memory_text):
+    memory = normalise_quiz_text(memory_text)
+    known_text = memory + normalise_quiz_text(extra_text)
+    correct = normalise_quiz_text(options[answer])
+    if correct not in memory:
+        return None
+    if cjk_language and not _CJK_RE.search(question):
+        return None
+    numeric = bool(_NUMBER_RE.match(correct))
+    pool = [name for key, name in names.items() if key != correct and key not in {normalise_quiz_text(o) for o in options}]
+    random.shuffle(pool)
+    for index, option in enumerate(options):
+        key = normalise_quiz_text(option)
+        if index == answer or key in known_text or key in names or (numeric and _NUMBER_RE.match(key)):
+            continue
+        if correct in names and pool and _PERSON_QUESTION_RE.search(question):
+            options[index] = pool.pop()
+            continue
+        return None
+    if banned:
+        shown = normalise_quiz_text(question) + "\n" + "\n".join(normalise_quiz_text(o) for o in options)
+        if any(name and name in shown for name in banned):
+            return None
+    if len({normalise_quiz_text(o) for o in options}) != OPTION_COUNT:
         return None
     timestamp = metadata.get("start_timestamp") or metadata.get("timestamp")
     try:
@@ -127,7 +232,8 @@ class QuizRound:
     """Answers to one question: each player's first answer counts.
 
     Attributes:
-        expected: Players who answered earlier questions; once all have answered the round may end early.
+        expected_players: Players expected to answer (those of the last round, else earlier ones, else the
+            people in the thread); once all have answered the round ends and is scored at once.
         closed: Set when the round can end before its deadline.
         awarded: Points given for this round once the scoreboard has recorded it.
     """
@@ -135,7 +241,7 @@ class QuizRound:
     question: QuizQuestion
     started_at: float
     answers: Dict[int, tuple] = field(default_factory=dict)
-    returning_players: frozenset[int] = field(default_factory=frozenset)
+    expected_players: frozenset[int] = field(default_factory=frozenset)
     advance: asyncio.Event = field(default_factory=asyncio.Event)
     awarded: Optional[Dict[int, int]] = None
 
@@ -144,8 +250,8 @@ class QuizRound:
         if self.advance.is_set() or user_id in self.answers:
             return False
         self.answers[user_id] = (option, now - self.started_at)
-        # Late joiners can answer while the round is open, but do not hold up auto-advance.
-        if self.returning_players and self.returning_players.issubset(self.answers):
+        # Late joiners can answer while the round is open, but do not hold up the round.
+        if self.expected_players and self.expected_players.issubset(self.answers):
             self.advance.set()
         return True
 

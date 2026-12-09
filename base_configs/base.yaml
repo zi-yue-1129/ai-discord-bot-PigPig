@@ -67,6 +67,11 @@ community:
     max_mentions: 10          # at most this many people are named in one post
     max_rooms: 3              # voice rooms the bot keeps open per server (0: no "open a voice room" button)
     room_idle_minutes: 5      # a room nobody joined is deleted after this long
+  quiz:                       # /game quiz question writing
+    similarity_threshold: 0.6 # a question this similar (0.2-1, character overlap) to an earlier one is dropped
+    candidate_ratio: 3        # memories sampled per question wanted (more choice, more variety)
+    max_call_ratio: 2.0       # most model attempts per question wanted (1-5, fallback models included); each uses the host's chat quota
+    background_chars: 1500    # server/channel notes and nearby memories shown to the writer per question (0: none)
   # Achievements members unlock from their message stats. Leave this out to use the built-in
   # list; a list here replaces it. Each "when" stat is a minimum and all must be reached:
   # total_messages, streak_days, gap_days (silence before a message), night_ratio (0-1 share

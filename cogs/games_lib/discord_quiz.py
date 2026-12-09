@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import random
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 import discord
 
-from addons.visibility import audience_can_read
+from addons.visibility import audience_can_read, can_read
 from function import func
 from llm.game_writer import QuotaExhausted, write_question
 
 from .quiz import (
+    AttemptBudgetExhausted,
     MAX_MODEL_CALLS,
     MAX_QUIZ_ROUNDS,
     OPTION_COUNT,
@@ -22,16 +25,24 @@ from .quiz import (
     QuizRound,
     QuizScoreboard,
     QuizSession,
+    QuizLimits,
     normalise_quiz_text,
     parse_question,
+    similarity,
     usable_memory,
 )
+from .quiz_background import QuizKnowledge, compose_background
 
 if TYPE_CHECKING:
     from ..games import GamesCog
 
 LETTERS = "ABCD"
-CANDIDATES_PER_QUESTION = 3
+# Names of real members offered to the model as possible wrong options.
+PROMPT_NAME_COUNT = 30
+_QUIZ_LANGUAGES = {
+    "zh_TW": "Traditional Chinese (繁體中文, never Simplified)", "zh_CN": "Simplified Chinese",
+    "ja_JP": "Japanese", "en_US": "English",
+}
 REPLAY_SECONDS = 180
 THREAD_TYPES = (discord.ChannelType.public_thread, discord.ChannelType.private_thread, discord.ChannelType.news_thread)
 QUIZ_CONTROL_PERMISSIONS = ("administrator", "manage_guild", "manage_channels", "manage_threads")
@@ -111,9 +122,12 @@ class QuizAgainView(discord.ui.View):
 
     def __init__(
         self, cog: GamesCog, guild: discord.Guild, origin: Any, rounds: int, days: int | None, this_channel: bool,
-        game: str = "quiz", homophones: bool = False,
+        game: str = "quiz", homophones: bool = False, play_in: Any = None,
     ) -> None:
-        """Remember the origin and options needed to start the next game."""
+        """Remember the origin and options needed to start the next game.
+
+        ``play_in`` is the thread the finished game was played in; the replay goes back there.
+        """
         super().__init__(timeout=REPLAY_SECONDS)
         self.cog = cog
         self.guild = guild
@@ -123,6 +137,7 @@ class QuizAgainView(discord.ui.View):
         self.this_channel = this_channel
         self.game = game
         self.homophones = homophones
+        self.play_in = play_in
         self.message: discord.Message | None = None
         self.pending = False
         self.done = False
@@ -149,7 +164,7 @@ class QuizAgainView(discord.ui.View):
             try:
                 problem = await self.cog.start_game(
                     self.game, self.guild, self.origin, interaction.user, self.rounds,
-                    homophones=self.homophones, days=self.days, this_channel=self.this_channel,
+                    homophones=self.homophones, days=self.days, this_channel=self.this_channel, play_in=self.play_in,
                 )
             except Exception:
                 # Leave the button available when admission itself fails.
@@ -264,12 +279,18 @@ class QuizGameMixin:
         count = min(count, MAX_QUIZ_ROUNDS)
         if store is None or orchestrator is None or count <= 0 or (stopper is not None and stopper.is_set()):
             return
+        limits: QuizLimits = getattr(self, "quiz_limits", None) or QuizLimits()
         memories = await store.sample_memories(
-            str(guild.id), count * CANDIDATES_PER_QUESTION, channel_id=channel_id, since=since,
+            str(guild.id), count * limits.candidate_ratio, channel_id=channel_id, since=since,
         )
         hidden = list(self.store.optouts(guild.id))
+        names, banned = self._quiz_member_names(guild)
+        prompt_names = random.sample(sorted(names.values()), min(PROMPT_NAME_COUNT, len(names)))
+        language, cjk = self._quiz_language(guild.id)
+        # Every model attempt (a fallback model's too) counts against the host's quota, so they are capped.
+        calls_left = math.ceil(count * limits.max_call_ratio)
         contents: set[str] = set()
-        candidates = []
+        candidates: list[Any] = []
         for memory in memories:
             metadata = memory.metadata or {}
             content = normalise_quiz_text(memory.content)
@@ -279,7 +300,21 @@ class QuizGameMixin:
                 contents.add(content)
                 candidates.append(memory)
 
-        charge = self._charge(host_id, guild.id)
+        # Notes may name hidden members, so without a readable opt-out list the writer gets no background.
+        background_chars = limits.background_chars if self._hidden_ids(guild) is not None else 0
+        knowledge = await self._quiz_knowledge(guild, candidates, background_chars)
+        host_charge = self._charge(host_id, guild.id)
+
+        def charge() -> float:
+            """Charge the host for one model attempt (fallback models included) and count it against the budget."""
+            nonlocal calls_left
+            if calls_left <= 0:
+                raise AttemptBudgetExhausted
+            retry_after = host_charge() if host_charge is not None else 0
+            if not retry_after:
+                calls_left -= 1
+            return retry_after
+
         out_of_quota: QuotaExhausted | None = None
         quota_ended = asyncio.Event()
         accepted_questions: dict[str, str] = {}
@@ -287,11 +322,12 @@ class QuizGameMixin:
 
         def writing_allowed() -> bool:
             """Return whether another model attempt may start."""
-            return not quota_ended.is_set() and (stopper is None or not stopper.is_set())
+            return calls_left > 0 and not quota_ended.is_set() and (stopper is None or not stopper.is_set())
 
         async def one(memory: Any) -> QuizQuestion | None:
             """Write and validate a candidate with the bot-wide model limit."""
-            nonlocal out_of_quota
+            nonlocal out_of_quota, calls_left
+            background = compose_background(memory, candidates, knowledge, banned, background_chars)
             while writing_allowed():
                 try:
                     async with self.limits.model_slots:
@@ -299,7 +335,11 @@ class QuizGameMixin:
                             return None
                         reply = await write_question(
                             orchestrator, str(guild.id), memory.content, charge, avoid=tuple(accepted_questions.values()),
+                            language=language, member_names=prompt_names, background=background,
                         )
+                except AttemptBudgetExhausted:
+                    # No attempt left to charge: this candidate and the rest are skipped.
+                    return None
                 except QuotaExhausted as error:
                     retry_after = error.retry_after
                     if retry_after > QUOTA_WAIT_LIMIT_SECONDS:
@@ -310,7 +350,12 @@ class QuizGameMixin:
                     # The slot has been released, and an invalid zero delay must not spin.
                     await _wait_for_either(quota_ended, stopper, retry_after if retry_after > 0 else 0.1)
                 else:
-                    return parse_question(reply, memory.content, memory.metadata or {}) if reply else None
+                    if not reply:
+                        return None
+                    return parse_question(
+                        reply, memory.content, memory.metadata or {}, names=names, banned=banned, cjk_language=cjk,
+                        extra_text=background,
+                    )
             return None
 
         while candidates and len(accepted_questions) < count and writing_allowed():
@@ -326,7 +371,11 @@ class QuizGameMixin:
                         continue
                     text = normalise_quiz_text(question.question)
                     answer = normalise_quiz_text(question.options[question.answer])
-                    if text not in accepted_questions and answer not in answers:
+                    # Near-duplicates (same question reworded) are dropped without another model call.
+                    if (
+                        text not in accepted_questions and answer not in answers
+                        and not any(similarity(text, earlier) >= limits.similarity_threshold for earlier in accepted_questions)
+                    ):
                         accepted_questions[text] = question.question
                         answers.add(answer)
                         yield question
@@ -341,6 +390,72 @@ class QuizGameMixin:
                         self.logger.error("A quiz candidate failed", exception=result, exc_info=True)
         if out_of_quota is not None:
             raise out_of_quota
+
+    async def _quiz_knowledge(self, guild: discord.Guild, candidates: list[Any], limit: int) -> QuizKnowledge:
+        """The server note and the notes of the candidates' channels, for the question writer's background.
+
+        Candidates were already filtered with ``_may_show``, so every channel here may be shown. A
+        missing provider or a failed read means no background; the quiz is still playable.
+        """
+        provider = getattr(getattr(getattr(self.bot, "orchestrator", None), "context_manager", None), "knowledge_provider", None)
+        if provider is None or limit <= 0:
+            return QuizKnowledge()
+        channel_ids = sorted({str((memory.metadata or {}).get("channel_id") or "") for memory in candidates} - {""})
+        try:
+            results = await asyncio.gather(*(provider.get(str(guild.id), channel_id) for channel_id in channel_ids))
+        except Exception:
+            # Background is optional context; log it and write questions from the memories alone.
+            self.logger.exception("Could not read the server and channel notes for the quiz", exc_info=True)
+            return QuizKnowledge()
+        guild_note = next((found.guild_knowledge for found in results if found.guild_knowledge), "")
+        channels = {channel_id: found.channel_knowledge for channel_id, found in zip(channel_ids, results) if found.channel_knowledge}
+        return QuizKnowledge(guild=guild_note or "", channels=channels)
+
+    def _quiz_language(self, guild_id: int) -> tuple[str, bool]:
+        """The language the questions are written in (default Traditional Chinese) and whether it is CJK."""
+        get_lang = getattr(getattr(self, "lang_manager", None), "get_server_lang", None)
+        try:
+            code = get_lang(str(guild_id)) if get_lang else "zh_TW"
+        except Exception:
+            self.logger.exception("Could not read the server language", exc_info=True)
+            code = "zh_TW"
+        code = code if code in _QUIZ_LANGUAGES else "zh_TW"
+        return _QUIZ_LANGUAGES[code], code != "en_US"
+
+    def _hidden_ids(self, guild: discord.Guild) -> set[int] | None:
+        """Opted-out member IDs read without creating the database; None (treat everyone as hidden) on failure."""
+        try:
+            hidden = self.store.read_optouts(int(guild.id))
+            return {int(user_id) for user_id in hidden}
+        except Exception:
+            self.logger.exception("Could not read the leaderboard opt-outs", exc_info=True)
+            return None
+
+    def _quiz_member_names(self, guild: discord.Guild) -> tuple[dict[str, str], list[str]]:
+        """Real, visible members' names (normalised -> shown) and hidden members' names that must not appear.
+
+        Without a readable opt-out list no names are offered at all.
+        """
+        hidden = self._hidden_ids(guild)
+        if hidden is None:
+            return {}, []
+        names: dict[str, str] = {}
+        banned: list[str] = []
+        for member in getattr(guild, "members", None) or []:
+            labels = {
+                str(label) for label in (
+                    getattr(member, "display_name", None), getattr(member, "global_name", None), getattr(member, "name", None),
+                ) if label
+            }
+            if member.id in hidden:
+                banned.extend(normalise_quiz_text(label) for label in labels if len(label) >= 2)
+                banned.extend((f"<@{member.id}>", f"<@!{member.id}>"))
+            elif not getattr(member, "bot", False):
+                display = str(getattr(member, "display_name", None) or next(iter(labels), ""))
+                # Short names match too many memories by accident.
+                if len(display) >= 2:
+                    names[normalise_quiz_text(display)] = display[:40]
+        return names, banned
 
     @staticmethod
     def _may_show(guild: discord.Guild, channel_id: Any, here: int | None) -> bool:
@@ -396,10 +511,41 @@ class QuizGameMixin:
         source = self.source_text(guild.id, question)
         if source:
             embed.add_field(name=self._t(guild.id, "source"), value=source[:1024], inline=False)
+        votes = self.votes_text(guild, quiz_round, interrupted)
+        if votes:
+            embed.add_field(name=self._t(guild.id, "votes"), value=votes, inline=False)
         standings = self.standings_text(scoreboard)
         if standings:
             embed.add_field(name=self._t(guild.id, "standings"), value=standings, inline=False)
         return embed
+
+    def votes_text(self, guild: discord.Guild, quiz_round: QuizRound, interrupted: bool = False) -> str:
+        """Who picked each option; opted-out members (or everyone, when the list cannot be read) are only counted."""
+        if interrupted or not quiz_round.answers:
+            return ""
+        hidden = self._hidden_ids(guild)
+        lines = []
+        for index in range(OPTION_COUNT):
+            people = sorted(user for user, (option, _) in quiz_round.answers.items() if option == index)
+            if not people:
+                continue
+            shown = [f"<@{user}>" for user in people if hidden is not None and user not in hidden]
+            anonymous = len(people) - len(shown)
+            if anonymous:
+                shown.append(self._t(guild.id, "votes_anonymous", count=anonymous))
+            lines.append(f"{'✅' if index == quiz_round.question.answer else '▫️'} **{LETTERS[index]}.** " + " ".join(shown))
+        return "\n".join(lines)[:1024]
+
+    def _initial_players(self, guild: discord.Guild, channel: Any, session: QuizSession | None) -> frozenset[int]:
+        """People expected in the first round: the host and the humans in the game thread (two or more, else nobody)."""
+        if session is None or not (isinstance(channel, discord.Thread) or getattr(channel, "type", None) in THREAD_TYPES):
+            return frozenset()
+        players = {session.host_id}
+        for member in getattr(channel, "members", None) or []:
+            known = guild.get_member(member.id) if hasattr(guild, "get_member") else None
+            if known is not None and not known.bot:
+                players.add(member.id)
+        return frozenset(players) if len(players) >= 2 else frozenset()
 
     def source_text(self, guild_id: int, question: QuizQuestion) -> str:
         """Format the source channel, date, and link when present."""
@@ -445,6 +591,8 @@ class QuizGameMixin:
         origin_id = channel.id if here is None else here
         scoreboard = QuizScoreboard()
         participants: set[int] = set()
+        last_answerers: set[int] = set()
+        first_round_players = self._initial_players(guild, channel, session)
         quiet = discord.AllowedMentions.none()
         try:
             while (question := await feed.next(stop)) is not None:
@@ -455,7 +603,9 @@ class QuizGameMixin:
                     feed.target -= 1
                     continue
                 number = feed.played + 1
-                quiz_round = QuizRound(question=question, started_at=self._now(), returning_players=frozenset(participants))
+                # Whoever played the last round is awaited; the first round awaits the people in the thread.
+                expected = last_answerers or participants or first_round_players
+                quiz_round = QuizRound(question=question, started_at=self._now(), expected_players=frozenset(expected))
                 view = QuizView(self, guild.id, quiz_round, session)
                 try:
                     message = await channel.send(
@@ -474,6 +624,7 @@ class QuizGameMixin:
                 else:
                     scoreboard.record(quiz_round)
                     participants.update(quiz_round.answers)
+                    last_answerers = set(quiz_round.answers)
                 await message.edit(
                     embed=self.answer_embed(guild, number, feed.target, quiz_round, scoreboard, interrupted=interrupted),
                     view=None, allowed_mentions=quiet,
@@ -629,16 +780,84 @@ class QuizGameMixin:
         await origin.send(note[:2000], allowed_mentions=discord.AllowedMentions.none())
         return origin
 
-    async def _enter_game_channel(self, guild: discord.Guild, channel: Any, host: discord.Member, session: QuizSession) -> Any:
+    async def _reuse_thread(
+        self, guild: discord.Guild, origin: Any, thread: Any, host: discord.Member, session: QuizSession,
+    ) -> Any | None:
+        """Reserve the thread a finished game was played in so a replay continues there.
+
+        An archived thread is reopened (this needs ``manage_threads``). When the thread cannot be
+        used (deleted, locked, busy, unreadable for the host, or the bot cannot post or reopen it)
+        the origin is told why and None is returned, so the caller opens a new thread instead.
+        """
+        if thread is None or thread.id == origin.id or session.stopped.is_set():
+            return None
+        problem = None
+        thread_id = thread.id
+        find = getattr(guild, "get_channel_or_thread", None)
+        if find is not None:
+            # The saved object may be stale: use the current one, and treat a deleted thread as gone.
+            thread = find(thread_id)
+        if thread is None:
+            problem = "deleted"
+        elif not (isinstance(thread, discord.Thread) or getattr(thread, "type", None) in THREAD_TYPES):
+            problem = "not a thread"
+        elif thread.id in self.limits.running:
+            problem = "busy"
+        elif not can_read(thread, host):
+            problem = "host cannot read it"
+        elif self._missing_quiz_permissions(guild, thread, ("view_channel", "send_messages_in_threads", "embed_links")):
+            problem = "missing bot permissions"
+        elif getattr(thread, "locked", False) and not self._can_manage_thread(guild, thread):
+            problem = "locked"
+        if problem is None:
+            # Reserved before anything is awaited, so a second replay cannot take it too.
+            self.limits.running.add(thread.id)
+            self._quizzes[thread.id] = session
+            session.thread_id = thread.id
+            if getattr(thread, "archived", False):
+                try:
+                    await thread.edit(archived=False)
+                except discord.HTTPException:
+                    # Without manage_threads the bot cannot reopen it; play somewhere else.
+                    self.logger.exception("Could not reopen the game thread", exc_info=True)
+                    self.limits.running.discard(thread.id)
+                    if self._quizzes.get(thread.id) is session:
+                        del self._quizzes[thread.id]
+                    session.thread_id = None
+                    problem = "cannot reopen"
+        if problem is None:
+            return thread
+        self.logger.warning("A game replay cannot reuse its thread: %s", problem)
+        await origin.send(
+            self._t(guild.id, "replay_thread_unavailable")[:2000], allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return None
+
+    def _can_manage_thread(self, guild: discord.Guild, thread: Any) -> bool:
+        """Whether the bot may edit a locked thread."""
+        member = getattr(guild, "me", None)
+        try:
+            return member is not None and bool(thread.permissions_for(member).manage_threads)
+        except Exception:
+            # An unknown permission set cannot be relied on.
+            self.logger.exception("Could not check the bot's thread permissions", exc_info=True)
+            return False
+
+    async def _enter_game_channel(
+        self, guild: discord.Guild, channel: Any, host: discord.Member, session: QuizSession, into: Any = None,
+    ) -> Any:
         """Move a game into its own thread (when it can open one) and return where it plays.
 
         The thread is reserved and recorded on ``session`` before anything is posted in it, so
-        ``_leave_game_channel`` frees it even when that post fails.
+        ``_leave_game_channel`` frees it even when that post fails. ``into`` is a thread already
+        reserved by ``_reuse_thread``; the game plays there and no new thread is opened.
         """
         playing = channel
-        if not session.stopped.is_set():
+        if into is not None:
+            playing = into
+        elif not session.stopped.is_set():
             playing = await self._quiz_channel(guild, channel, host, session.game)
-        if playing.id != channel.id:
+        if playing.id != channel.id and into is None:
             self.limits.running.add(playing.id)
             self._quizzes[playing.id] = session
             session.thread_id = playing.id
@@ -672,7 +891,7 @@ class QuizGameMixin:
 
     async def _play_quiz(
         self, guild: discord.Guild, channel: Any, host: discord.Member, rounds: int, days: int | None,
-        this_channel: bool, announce: Callable[..., Awaitable[Any]],
+        this_channel: bool, announce: Callable[..., Awaitable[Any]], into: Any = None,
     ) -> None:
         """Run an admitted quiz and release both channel claims when it ends."""
         quiet = discord.AllowedMentions.none()
@@ -681,13 +900,15 @@ class QuizGameMixin:
         try:
             session = self._quizzes[channel.id]
             await announce(self._t(guild.id, "preparing", user=host.mention, rounds=rounds), allowed_mentions=quiet)
-            playing = await self._enter_game_channel(guild, channel, host, session)
+            playing = await self._enter_game_channel(guild, channel, host, session, into)
             since = self._now() - days * 86400 if days else None
             stream = self.question_stream(
                 guild, rounds, str(channel.id) if this_channel else None, since, here=channel.id, host_id=host.id,
                 stopper=session.stopped,
             )
-            replay = QuizAgainView(self, guild, channel, rounds, days, this_channel)
+            replay = QuizAgainView(
+                self, guild, channel, rounds, days, this_channel, play_in=playing if playing.id != channel.id else None,
+            )
             await self.run_quiz(
                 playing, guild, QuestionFeed(stream, target=rounds), here=channel.id, session=session, replay=replay,
             )

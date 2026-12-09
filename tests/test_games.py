@@ -17,7 +17,7 @@ from cogs.games_lib.quiz import BASE_POINTS, STREAK_CAP, STREAK_POINTS, QuizQues
 
 ROOT = Path(__file__).resolve().parents[1]
 GUILD_ID = 42
-MEMORY = "小明在 #美食 推薦了一家叫做「豬豬拉麵」的店，大家約好週五晚上一起去吃。"
+MEMORY = "小明在 #美食 推薦了一家叫做「豬豬拉麵」的店，也聊到牛牛火鍋、雞雞咖哩和羊羊壽司，大家約好週五晚上一起去吃。"
 META = {"channel_id": "500", "start_timestamp": 1761400000.5, "jump_url": "https://discord.com/channels/42/500/1", "author_ids": ["7"]}
 
 
@@ -46,7 +46,7 @@ def test_a_grounded_question_keeps_its_source() -> None:
 @pytest.mark.parametrize(
     "reply",
     [
-        _reply(answer=1),  # the marked answer is not in the memory: made up
+        _reply(options=["豬豬拉麵", "牛牛火鍋", "雞雞咖哩", "虛構小館"], answer=3),  # the marked answer is not in the memory: made up
         _reply(options=["豬豬拉麵", "牛牛火鍋", "雞雞咖哩"]),
         _reply(options=["豬豬拉麵", "豬豬 拉麵", "雞雞咖哩", "羊羊壽司"]),  # duplicates
         _reply(options=["豬豬拉麵", "", "雞雞咖哩", "羊羊壽司"]),
@@ -202,11 +202,11 @@ async def test_questions_come_from_usable_memories_only(cog: GamesCog, monkeypat
     seen: list = []
 
     async def fake_write(
-        orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None, avoid: Sequence[str] = (),
+        orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None, avoid: Sequence[str] = (), **_: Any,
     ) -> str:
         seen.append(memory_text)
         answer = memory_text.partition("（")[2].rstrip("）") or "豬豬拉麵"
-        return _reply(question=f"記憶中的詞是什麼？{answer}", options=[answer, "牛牛火鍋", "雞雞咖哩", "羊羊壽司"])
+        return _reply(question=f"{answer}是什麼？", options=[answer, "牛牛火鍋", "雞雞咖哩", "羊羊壽司"])
 
     monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", fake_write)
 
@@ -509,7 +509,7 @@ async def test_question_writing_is_bounded_across_the_bot(cog: GamesCog, monkeyp
     in_flight, peak = 0, 0
 
     async def slow_write(
-        orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None, avoid: Sequence[str] = (),
+        orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None, avoid: Sequence[str] = (), **_: Any,
     ) -> str:
         nonlocal in_flight, peak
         in_flight += 1
@@ -1053,25 +1053,25 @@ async def test_question_stream_yields_before_the_batch_finishes_and_deduplicates
         _memory(f"{prefix} {suffix}") for suffix in ("first", "slow", "same-answer", " FIRST ", "unique")
     ]
 
-    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = ()) -> str:
+    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = (), **_: Any) -> str:
         """Return competing duplicate questions and hold one reply on a barrier."""
         seen.append(memory.strip())
         tag = memory.split()[-1]
         histories[tag] = tuple(avoid)
         if tag == "slow":
             await release.wait()
-        question = {"slow": " FIRST ", "same-answer": "different"}.get(tag, tag)
+        question = "題目" + {"slow": " FIRST ", "same-answer": "different"}.get(tag, tag)
         answer = "beta" if tag in ("slow", "unique") else "alpha"
-        return _reply(question=question, options=[answer, "c", "d", "e"])
+        return _reply(question=question, options=[answer, "server", "memory", "mentioning"])
 
     monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
     async with aclosing(cog.question_stream(FakeGuild(), 3)) as stream:
-        assert (await asyncio.wait_for(anext(stream), timeout=1)).question == "first"
+        assert (await asyncio.wait_for(anext(stream), timeout=1)).question == "題目first"
         release.set()
-        assert [question.question async for question in stream] == ["unique"]
+        assert [question.question async for question in stream] == ["題目unique"]
     assert len(seen) == 4
     assert histories["first"] == ()
-    assert histories["unique"] == ("first",)
+    assert histories["unique"] == ("題目first",)
 
 
 @pytest.mark.asyncio
@@ -1249,7 +1249,7 @@ async def test_quiz_thread_reservation_and_creation_fallback(
     interaction.guild.me = SimpleNamespace(id=1)
     interaction.user.display_name = "<@10>" + "a" * 100
 
-    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = ()) -> str:
+    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = (), **_: Any) -> str:
         """Verify the playing channel is reserved before generation begins."""
         assert cog.limits.running == ({500, 600} if mode == "thread" else {500})
         return _reply()
