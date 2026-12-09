@@ -9,6 +9,7 @@ message) and are announced only when a server admin picks a mode with
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -109,9 +110,12 @@ class LeaderboardCog(commands.Cog):
     def _label(self, guild_id: int, achievement: Achievement) -> str:
         return f"{achievement.emoji} **{self.achievement_name(guild_id, achievement)}**"
 
-    def _ranked_members(self, guild: discord.Guild, rows: Sequence[Tuple[Any, int]]) -> List[Tuple[Any, int]]:
+    def _ranked_members(
+        self, guild: discord.Guild, rows: Sequence[Tuple[Any, int]], hidden: Optional[set] = None,
+    ) -> List[Tuple[Any, int]]:
         """Keeps rows of current, human, not opted-out members, as ``(member, value)``."""
-        hidden = self.store.optouts(guild.id)
+        if hidden is None:
+            hidden = self.store.optouts(guild.id)
         ranked = []
         for user_id, value in rows:
             try:
@@ -129,6 +133,15 @@ class LeaderboardCog(commands.Cog):
         if kind == "streak":
             storage = self._stats_storage()
             rows = await storage.get_guild_rankings(str(guild.id), "streak") if storage else None
+        elif kind == "quiz":
+            # Read the opt-outs first and read-only: an unreadable list means no ranking at all.
+            try:
+                hidden = self.store.read_optouts(guild.id)
+            except sqlite3.Error:
+                self.logger.warning("leaderboard: could not read opt-outs, skipping the quiz ranking", exc_info=True)
+                return None
+            rows = self.store.game_points(guild.id, self._period_start(guild.id, period), game="quiz", public_only=True)
+            return self._ranked_members(guild, rows, hidden)
         elif kind == "games":
             rows = self.store.game_points(guild.id, self._period_start(guild.id, period))
         elif period == "all":
@@ -227,6 +240,7 @@ class LeaderboardCog(commands.Cog):
             app_commands.Choice(name="Messages", value="messages"),
             app_commands.Choice(name="Daily streak", value="streak"),
             app_commands.Choice(name="Game points", value="games"),
+            app_commands.Choice(name="Quiz points", value="quiz"),
         ],
     )
     async def top(self, interaction: discord.Interaction, period: str = "week", kind: str = "messages") -> None:
@@ -246,6 +260,8 @@ class LeaderboardCog(commands.Cog):
             title, unit = self._r(guild_id, "title_streak"), "value_streak"
         elif kind == "games":
             title, unit = self._r(guild_id, f"title_games_{period}"), "value_points"
+        elif kind == "quiz":
+            title, unit = self._r(guild_id, f"title_quiz_{period}"), "value_points"
         else:
             title, unit = self._r(guild_id, f"title_{period}"), "value_messages"
         if not ranked:

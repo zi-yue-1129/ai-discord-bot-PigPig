@@ -66,6 +66,8 @@
         "stopped_title": "⏹ {user} 已停止問答遊戲",
         "round_stopped": "這題提前結束，不計分。",
         "again_button": "再玩一次",
+        "correct_rate": "{answered} 人作答，{count} 人答對（答對率 {rate}%）。",
+        "mvp_line": "👑 MVP：{user}（{points} 分，答對 {correct} 題，最長連對 {streak}）",
         "thread_name": "🧠 伺服器問答 · {user}",
         "thread_intro": "點選 A–D 按鈕作答。主持人或管理員可以按「停止」或使用 /game stop 結束遊戲。",
         "missing_permissions": "我需要以下權限才能在這裡開始問答遊戲：{permissions}。",

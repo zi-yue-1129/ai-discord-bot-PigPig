@@ -27,6 +27,9 @@ QUOTA_WAIT_LIMIT_SECONDS = 60
 # Points for a correct answer: the base plus a bonus that shrinks to 0 at the deadline.
 BASE_POINTS = 500
 SPEED_POINTS = 500
+# Each earlier consecutive correct answer adds this much, up to STREAK_CAP answers' worth.
+STREAK_POINTS = 100
+STREAK_CAP = 3
 
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 _SPACES_RE = re.compile(r"\s+")
@@ -114,15 +117,27 @@ def points_for(elapsed: float, seconds: float = ANSWER_SECONDS) -> int:
     return BASE_POINTS + round(SPEED_POINTS * left)
 
 
+def streak_bonus(streak: int) -> int:
+    """Extra points for a correct answer after ``streak`` consecutive correct ones."""
+    return STREAK_POINTS * min(max(streak, 0), STREAK_CAP)
+
+
 @dataclass
 class QuizRound:
-    """Answers to one question: each player's first answer counts."""
+    """Answers to one question: each player's first answer counts.
+
+    Attributes:
+        expected: Players who answered earlier questions; once all have answered the round may end early.
+        closed: Set when the round can end before its deadline.
+        awarded: Points given for this round once the scoreboard has recorded it.
+    """
 
     question: QuizQuestion
     started_at: float
     answers: Dict[int, tuple] = field(default_factory=dict)
     returning_players: frozenset[int] = field(default_factory=frozenset)
     advance: asyncio.Event = field(default_factory=asyncio.Event)
+    awarded: Optional[Dict[int, int]] = None
 
     def answer(self, user_id: int, option: int, now: float) -> bool:
         """Record a player's first answer while the round is open."""
@@ -134,27 +149,63 @@ class QuizRound:
             self.advance.set()
         return True
 
-    def points(self) -> Dict[int, int]:
-        """Points earned this round, for the players who answered correctly."""
+    def points(self, streaks: Optional[Mapping[int, int]] = None) -> Dict[int, int]:
+        """Points earned this round, for the players who answered correctly.
+
+        ``streaks`` holds each player's consecutive correct answers before this round.
+        """
+        streaks = streaks or {}
         return {
-            user_id: points_for(elapsed)
+            user_id: points_for(elapsed) + streak_bonus(streaks.get(user_id, 0))
             for user_id, (option, elapsed) in self.answers.items()
             if option == self.question.answer
         }
 
+    def accuracy(self) -> Optional[int]:
+        """Percentage of the players who answered that were right; None when nobody answered."""
+        if not self.answers:
+            return None
+        right = sum(1 for option, _ in self.answers.values() if option == self.question.answer)
+        return round(100 * right / len(self.answers))
+
 
 @dataclass
 class QuizScoreboard:
-    """Running totals across a game."""
+    """Running totals, streaks and accuracy across a game."""
 
     totals: Dict[int, int] = field(default_factory=dict)
+    streaks: Dict[int, int] = field(default_factory=dict)
+    best_streaks: Dict[int, int] = field(default_factory=dict)
+    correct: Dict[int, int] = field(default_factory=dict)
+    players: set = field(default_factory=set)
 
     def add(self, points: Mapping[int, int]) -> None:
         for user_id, value in points.items():
             self.totals[user_id] = self.totals.get(user_id, 0) + value
 
+    def record(self, quiz_round: QuizRound) -> Dict[int, int]:
+        """Scores a finished round with streak bonuses and updates every player's streak."""
+        points = quiz_round.points(self.streaks)
+        quiz_round.awarded = points
+        self.add(points)
+        self.players.update(quiz_round.answers)
+        for user_id in self.players:
+            if user_id in points:
+                streak = self.streaks.get(user_id, 0) + 1
+                self.streaks[user_id] = streak
+                self.best_streaks[user_id] = max(self.best_streaks.get(user_id, 0), streak)
+                self.correct[user_id] = self.correct.get(user_id, 0) + 1
+            else:
+                self.streaks[user_id] = 0
+        return points
+
     def standings(self, limit: int = 5) -> List[tuple]:
         return sorted(self.totals.items(), key=lambda item: (-item[1], item[0]))[:limit]
+
+    def mvp(self) -> Optional[int]:
+        """The player with the most points (lowest ID on a tie), if anyone scored."""
+        top = self.standings(1)
+        return top[0][0] if top else None
 
 
 @dataclass

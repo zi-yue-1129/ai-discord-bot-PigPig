@@ -222,6 +222,7 @@
     "Percent of unprompted replies that are just an emoji reaction (0 turns it off)": "主动回复中只加表情、不说话的比例（0 为关闭）",
     "Rank by messages, daily streak or game points": "按消息数、连续发言天数或游戏积分排名",
     "Game points": "游戏积分",
+    "Quiz points": "问答积分",
     "Play a game with the server": "和服务器一起玩游戏",
     "A quiz about things that happened on this server": "关于这个服务器发生过的事的问答",
     "Stop the quiz running in this channel": "停止此频道正在进行的问答游戏",

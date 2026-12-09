@@ -30,6 +30,9 @@
         "title_games_week": "🎮 **本週遊戲積分**",
         "title_games_month": "🎮 **本月遊戲積分**",
         "title_games_all": "🎮 **歷來遊戲積分**",
+        "title_quiz_week": "🧠 **本週問答積分**",
+        "title_quiz_month": "🧠 **本月問答積分**",
+        "title_quiz_all": "🧠 **歷來問答積分**",
         "value_points": "{count} 分"
     },
     "achievements": {

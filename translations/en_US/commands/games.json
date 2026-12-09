@@ -66,6 +66,8 @@
         "stopped_title": "⏹ Quiz stopped by {user}",
         "round_stopped": "This round ended early, so no points were awarded.",
         "again_button": "Play again",
+        "correct_rate": "{answered} answered, {count} got it right ({rate}% correct).",
+        "mvp_line": "👑 MVP: {user} ({points} pts, {correct} correct, best streak {streak})",
         "thread_name": "🧠 Server quiz · {user}",
         "thread_intro": "Use the A–D buttons to answer. The host or a moderator can end the quiz with the Stop button or /game stop.",
         "missing_permissions": "I need these permissions to run a quiz here: {permissions}.",

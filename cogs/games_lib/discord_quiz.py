@@ -349,7 +349,10 @@ class QuizGameMixin:
     ) -> discord.Embed:
         """Reveal the correct answer and show the current standings."""
         question = quiz_round.question
-        correct = {} if interrupted else quiz_round.points()
+        if interrupted:
+            correct = {}
+        else:
+            correct = quiz_round.awarded if quiz_round.awarded is not None else quiz_round.points()
         options = "\n".join(
             f"{'✅' if i == question.answer else '▫️'} **{LETTERS[i]}.** {option}" for i, option in enumerate(question.options)
         )
@@ -358,7 +361,10 @@ class QuizGameMixin:
             description=f"{question.question}\n\n{options}",
         )
         result = (
-            self._t(guild.id, "correct_count", count=len(correct), answered=len(quiz_round.answers))
+            self._t(
+                guild.id, "correct_rate", count=len(correct), answered=len(quiz_round.answers),
+                rate=quiz_round.accuracy(),
+            )
             if correct
             else self._t(guild.id, "nobody_correct")
         )
@@ -390,6 +396,7 @@ class QuizGameMixin:
         medals = ["🥇", "🥈", "🥉"]
         return "\n".join(
             f"{medals[i] if i < len(medals) else f'`#{i + 1}`'} <@{user_id}> · {points:,}"
+            + (f" 🔥{scoreboard.streaks[user_id]}" if scoreboard.streaks.get(user_id, 0) >= 2 else "")
             for i, (user_id, points) in enumerate(scoreboard.standings())
         )
 
@@ -443,7 +450,7 @@ class QuizGameMixin:
                 if interrupted:
                     await feed.close()
                 else:
-                    scoreboard.add(quiz_round.points())
+                    scoreboard.record(quiz_round)
                     participants.update(quiz_round.answers)
                 await message.edit(
                     embed=self.answer_embed(guild, number, feed.target, quiz_round, scoreboard, interrupted=interrupted),
@@ -456,7 +463,9 @@ class QuizGameMixin:
         finally:
             await feed.close()
             if scoreboard.totals:
-                self.store.add_game_scores(guild.id, "quiz", scoreboard.totals, self._now())
+                # Only quizzes everyone could read count towards the public weekly ranking.
+                public = audience_can_read(channel)
+                self.store.add_game_scores(guild.id, "quiz", scoreboard.totals, self._now(), public=public)
 
         await self._send_quiz_results(channel, guild.id, feed, requested, scoreboard, session, replay)
         return scoreboard
@@ -483,6 +492,12 @@ class QuizGameMixin:
             if stopper_id is not None else self._t(guild_id, "final_title")
         )
         notes = [self.standings_text(scoreboard) or self._t(guild_id, "final_none")]
+        mvp = scoreboard.mvp() if stopper_id is None else None
+        if mvp is not None:
+            notes.append(self._t(
+                guild_id, "mvp_line", user=f"<@{mvp}>", points=f"{scoreboard.totals[mvp]:,}",
+                correct=scoreboard.correct.get(mvp, 0), streak=scoreboard.best_streaks.get(mvp, 0),
+            ))
         if quota_text:
             notes.append(quota_text)
         if stopper_id is None and feed.played < requested:
