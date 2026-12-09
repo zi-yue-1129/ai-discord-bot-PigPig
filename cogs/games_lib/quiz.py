@@ -39,8 +39,14 @@ _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 _SPACES_RE = re.compile(r"\s+")
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
 _NUMBER_RE = re.compile(r"^[\d.,:%/+\-]+$")
+# Questions that ask for a person; only these may have invented wrong options swapped for real members.
+_PERSON_QUESTION_RE = re.compile(r"誰|谁|哪位|哪個人|哪个人|だれ|誰が|どなた|\bwho(?:m|se)?\b", re.IGNORECASE)
 _LOGGER = logging.getLogger(__name__)
 _CONFIG_LOGGER = get_logger(server_id="Bot", source=__name__)
+
+
+class AttemptBudgetExhausted(Exception):
+    """A quiz has used every model attempt it may charge to its host."""
 
 
 @dataclass(frozen=True)
@@ -178,7 +184,7 @@ def parse_question(
         key = normalise_quiz_text(option)
         if index == answer or key in known_text or key in names or (numeric and _NUMBER_RE.match(key)):
             continue
-        if correct in names and pool:
+        if correct in names and pool and _PERSON_QUESTION_RE.search(question):
             options[index] = pool.pop()
             continue
         return None

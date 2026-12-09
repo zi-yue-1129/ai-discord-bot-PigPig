@@ -191,4 +191,26 @@ def test_member_names_offer_visible_members_and_ban_hidden_ones(cog: GamesCog) -
     names, banned = cog._quiz_member_names(SimpleNamespace(id=GUILD_ID, members=members))
 
     assert names == {"小明": "小明"}
-    assert set(banned) == {"阿隱", "hidden", "hid"}
+    assert set(banned) == {"阿隱", "hidden", "hid", "<@13>", "<@!13>"}  # mention syntax is banned too
+
+
+def test_a_member_named_like_a_month_does_not_corrupt_a_non_person_question() -> None:
+    names = {"may": "May", "carol": "Carol", "alice": "Alice", "bob": "Bob"}
+    memory = "The meetup is in May, after the April social."
+    reply = json.dumps({"question": "Which month is the meetup?", "options": ["May", "June", "July", "August"], "answer": 0})
+
+    assert parse_question(reply, memory, META, names=names) is None, "dropped, never turned into May/Carol/Alice/Bob"
+    who = json.dumps({"question": "Who runs the meetup?", "options": ["May", "Zed", "Yan", "Xia"], "answer": 0})
+    repaired = parse_question(who, memory, META, names=names)
+    assert repaired is not None and set(repaired.options) <= {"May", "Carol", "Alice", "Bob"}
+
+
+def test_hidden_members_mentions_are_banned_as_well_as_their_names(cog: GamesCog) -> None:
+    hidden = SimpleNamespace(id=13, display_name="阿隱", global_name=None, name="hid", bot=False)
+
+    _, banned = cog._quiz_member_names(SimpleNamespace(id=GUILD_ID, members=[hidden]))
+
+    assert "<@13>" in banned and "<@!13>" in banned
+    note = "<@13> 也負責聚餐"
+    reply = _people_reply(["小華", "小明", "<@13>", "小芳"])
+    assert parse_question(reply, PEOPLE_MEMORY, META, names=NAMES, banned=banned, extra_text=note) is None

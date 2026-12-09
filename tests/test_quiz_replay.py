@@ -46,9 +46,11 @@ class ReplayThread(FakeChannel):
         self.archived = False
 
 
-def _setup(cog: GamesCog) -> tuple[FakeGuild, FakeChannel, SimpleNamespace, QuizSession]:
+def _setup(cog: GamesCog, thread: Any = None) -> tuple[FakeGuild, FakeChannel, SimpleNamespace, QuizSession]:
     guild = FakeGuild()
     guild.me = SimpleNamespace(id=1)
+    if thread is not None:
+        guild.channels = {**FakeGuild.channels, THREAD_ID: thread}
     origin = FakeChannel({})
     host = SimpleNamespace(id=10, mention="<@10>")
     session = QuizSession(host.id)
@@ -79,8 +81,8 @@ async def _noop(*args: Any, **kwargs: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_an_open_thread_is_reserved_and_reused(cog: GamesCog) -> None:
-    guild, origin, host, session = _setup(cog)
     thread = ReplayThread()
+    guild, origin, host, session = _setup(cog, thread)
 
     reused = await cog._reuse_thread(guild, origin, thread, host, session)
 
@@ -92,8 +94,8 @@ async def test_an_open_thread_is_reserved_and_reused(cog: GamesCog) -> None:
 
 @pytest.mark.asyncio
 async def test_an_archived_thread_is_reopened(cog: GamesCog) -> None:
-    guild, origin, host, session = _setup(cog)
     thread = ReplayThread(archived=True)
+    guild, origin, host, session = _setup(cog, thread)
 
     assert await cog._reuse_thread(guild, origin, thread, host, session) is thread
     assert thread.edits == [{"archived": False}] and thread.archived is False
@@ -105,8 +107,8 @@ async def test_an_archived_thread_is_reopened(cog: GamesCog) -> None:
     {"locked": True},                              # locked and the bot cannot manage it
 ])
 async def test_an_unusable_thread_falls_back_with_a_note_and_releases_it(cog: GamesCog, state: dict) -> None:
-    guild, origin, host, session = _setup(cog)
     thread = ReplayThread(**state)
+    guild, origin, host, session = _setup(cog, thread)
 
     assert await cog._reuse_thread(guild, origin, thread, host, session) is None
 
@@ -115,8 +117,19 @@ async def test_an_unusable_thread_falls_back_with_a_note_and_releases_it(cog: Ga
 
 
 @pytest.mark.asyncio
+async def test_a_deleted_thread_falls_back_with_a_note(cog: GamesCog) -> None:
+    thread = ReplayThread()
+    guild, origin, host, session = _setup(cog)  # the guild no longer knows the thread: it was deleted
+
+    assert await cog._reuse_thread(guild, origin, thread, host, session) is None
+
+    assert origin.sent_text == ["replay_thread_unavailable|"]
+    assert THREAD_ID not in cog.limits.running and THREAD_ID not in cog._quizzes
+
+
+@pytest.mark.asyncio
 async def test_a_thread_another_game_is_using_is_not_taken(cog: GamesCog) -> None:
-    guild, origin, host, session = _setup(cog)
+    guild, origin, host, session = _setup(cog, ReplayThread())
     other = QuizSession(99)
     cog.limits.running.add(THREAD_ID)
     cog._quizzes[THREAD_ID] = other
@@ -150,11 +163,12 @@ async def test_entering_a_reused_thread_opens_no_new_thread_and_posts_no_intro(c
 @pytest.mark.asyncio
 async def test_a_replay_plays_in_the_same_thread_end_to_end(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
     """start_game(play_in=...) announces and plays in the thread, then frees the thread, origin and host."""
+    thread = ReplayThread()
     guild = FakeGuild()
     guild.me = SimpleNamespace(id=1)
+    guild.channels = {**FakeGuild.channels, THREAD_ID: thread}
     origin = FakeChannel({})
     origin.permissions_for = lambda member: discord.Permissions(view_channel=True, send_messages=True, embed_links=True)  # type: ignore[method-assign]
-    thread = ReplayThread()
     host = SimpleNamespace(id=10, mention="<@10>")
     played: list[Any] = []
 

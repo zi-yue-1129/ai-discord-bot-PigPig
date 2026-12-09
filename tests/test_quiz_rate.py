@@ -99,4 +99,4 @@ async def test_attempts_are_capped_even_when_every_reply_is_bad_and_models_fall_
 
     budget = int(MAX_QUIZ_ROUNDS * QuizLimits().max_call_ratio)
     assert questions == []
-    assert budget <= attempts <= budget + discord_quiz.MAX_MODEL_CALLS * (models_per_call - 1), "the budget bounds the host's spend"
+    assert attempts == budget, "the budget is a hard cap on the host's model attempts, fallbacks included"

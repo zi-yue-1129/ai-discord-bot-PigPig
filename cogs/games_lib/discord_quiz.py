@@ -15,6 +15,7 @@ from function import func
 from llm.game_writer import QuotaExhausted, write_question
 
 from .quiz import (
+    AttemptBudgetExhausted,
     MAX_MODEL_CALLS,
     MAX_QUIZ_ROUNDS,
     OPTION_COUNT,
@@ -299,12 +300,16 @@ class QuizGameMixin:
                 contents.add(content)
                 candidates.append(memory)
 
-        knowledge = await self._quiz_knowledge(guild, candidates, limits.background_chars)
+        # Notes may name hidden members, so without a readable opt-out list the writer gets no background.
+        background_chars = limits.background_chars if self._hidden_ids(guild) is not None else 0
+        knowledge = await self._quiz_knowledge(guild, candidates, background_chars)
         host_charge = self._charge(host_id, guild.id)
 
         def charge() -> float:
             """Charge the host for one model attempt (fallback models included) and count it against the budget."""
             nonlocal calls_left
+            if calls_left <= 0:
+                raise AttemptBudgetExhausted
             retry_after = host_charge() if host_charge is not None else 0
             if not retry_after:
                 calls_left -= 1
@@ -322,7 +327,7 @@ class QuizGameMixin:
         async def one(memory: Any) -> QuizQuestion | None:
             """Write and validate a candidate with the bot-wide model limit."""
             nonlocal out_of_quota, calls_left
-            background = compose_background(memory, candidates, knowledge, banned, limits.background_chars)
+            background = compose_background(memory, candidates, knowledge, banned, background_chars)
             while writing_allowed():
                 try:
                     async with self.limits.model_slots:
@@ -332,6 +337,9 @@ class QuizGameMixin:
                             orchestrator, str(guild.id), memory.content, charge, avoid=tuple(accepted_questions.values()),
                             language=language, member_names=prompt_names, background=background,
                         )
+                except AttemptBudgetExhausted:
+                    # No attempt left to charge: this candidate and the rest are skipped.
+                    return None
                 except QuotaExhausted as error:
                     retry_after = error.retry_after
                     if retry_after > QUOTA_WAIT_LIMIT_SECONDS:
@@ -441,6 +449,7 @@ class QuizGameMixin:
             }
             if member.id in hidden:
                 banned.extend(normalise_quiz_text(label) for label in labels if len(label) >= 2)
+                banned.extend((f"<@{member.id}>", f"<@!{member.id}>"))
             elif not getattr(member, "bot", False):
                 display = str(getattr(member, "display_name", None) or next(iter(labels), ""))
                 # Short names match too many memories by accident.
@@ -783,7 +792,14 @@ class QuizGameMixin:
         if thread is None or thread.id == origin.id or session.stopped.is_set():
             return None
         problem = None
-        if not (isinstance(thread, discord.Thread) or getattr(thread, "type", None) in THREAD_TYPES):
+        thread_id = thread.id
+        find = getattr(guild, "get_channel_or_thread", None)
+        if find is not None:
+            # The saved object may be stale: use the current one, and treat a deleted thread as gone.
+            thread = find(thread_id)
+        if thread is None:
+            problem = "deleted"
+        elif not (isinstance(thread, discord.Thread) or getattr(thread, "type", None) in THREAD_TYPES):
             problem = "not a thread"
         elif thread.id in self.limits.running:
             problem = "busy"

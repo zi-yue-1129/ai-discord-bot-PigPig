@@ -111,3 +111,24 @@ async def test_a_failing_notes_read_still_lets_the_quiz_play(cog: GamesCog, monk
 def test_the_background_budget_is_configurable() -> None:
     assert QuizLimits.from_config({"background_chars": 0}).background_chars == 0
     assert QuizLimits.from_config({"background_chars": 99999}).background_chars == 4000
+
+
+@pytest.mark.asyncio
+async def test_no_background_is_given_when_the_opt_out_list_cannot_be_read(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = FakeKnowledge()
+    cog.bot.orchestrator = SimpleNamespace(context_manager=SimpleNamespace(knowledge_provider=provider))
+    seen: list[str] = []
+
+    def broken(guild_id: int) -> set[int]:
+        raise OSError("unreadable")
+
+    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = (), **kwargs: Any) -> str:
+        seen.append(kwargs["background"])
+        return _reply()
+
+    monkeypatch.setattr(cog.store, "read_optouts", broken)
+    monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
+
+    await cog.make_questions(FakeGuild(), 1)
+
+    assert seen == [""] and provider.asked == [], "notes may name hidden members, so none are read or shown"
