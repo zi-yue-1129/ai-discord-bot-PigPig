@@ -286,7 +286,7 @@ class QuizGameMixin:
         names, banned = self._quiz_member_names(guild)
         prompt_names = random.sample(sorted(names.values()), min(PROMPT_NAME_COUNT, len(names)))
         language, cjk = self._quiz_language(guild.id)
-        # Every model call counts against the host's quota, so retries on bad replies are capped.
+        # Every model attempt (a fallback model's too) counts against the host's quota, so they are capped.
         calls_left = math.ceil(count * limits.max_call_ratio)
         contents: set[str] = set()
         candidates: list[Any] = []
@@ -300,7 +300,16 @@ class QuizGameMixin:
                 candidates.append(memory)
 
         knowledge = await self._quiz_knowledge(guild, candidates, limits.background_chars)
-        charge = self._charge(host_id, guild.id)
+        host_charge = self._charge(host_id, guild.id)
+
+        def charge() -> float:
+            """Charge the host for one model attempt (fallback models included) and count it against the budget."""
+            nonlocal calls_left
+            retry_after = host_charge() if host_charge is not None else 0
+            if not retry_after:
+                calls_left -= 1
+            return retry_after
+
         out_of_quota: QuotaExhausted | None = None
         quota_ended = asyncio.Event()
         accepted_questions: dict[str, str] = {}
@@ -319,7 +328,6 @@ class QuizGameMixin:
                     async with self.limits.model_slots:
                         if not writing_allowed():
                             return None
-                        calls_left -= 1
                         reply = await write_question(
                             orchestrator, str(guild.id), memory.content, charge, avoid=tuple(accepted_questions.values()),
                             language=language, member_names=prompt_names, background=background,

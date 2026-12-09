@@ -50,7 +50,7 @@ class QuizLimits:
     Attributes:
         similarity_threshold: Questions at least this similar (0-1, character bigrams) to an earlier one are dropped.
         candidate_ratio: Memories sampled per question wanted (more choice, one model call at most per memory).
-        max_call_ratio: Most model calls per question wanted; keeps a 30-question quiz inside the chat quota.
+        max_call_ratio: Most model attempts (fallback models included) per question wanted; keeps a 30-question quiz inside the chat quota.
         background_chars: Most characters of server/channel background shown to the writer per question (0: none).
     """
 
