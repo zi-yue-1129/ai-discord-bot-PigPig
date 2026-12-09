@@ -58,6 +58,8 @@
         "final_short": "原定 {total} 題，這次只成功出題 {count} 題",
         "question_countdown": "⏳ {time}截止",
         "stop_button": "⏹ 停止",
+        "skip_button": "⏭ 跳過",
+        "skip_not_allowed": "只有這場問答的主持人或管理員可以提前結束這一題。",
         "stop_not_allowed": "只有這場問答的主持人或管理員可以停止遊戲。",
         "stop_none": "這個頻道目前沒有進行中的問答遊戲。",
         "stop_requested": "正在結束問答遊戲。",

@@ -120,12 +120,17 @@ class QuizRound:
     question: QuizQuestion
     started_at: float
     answers: Dict[int, tuple] = field(default_factory=dict)
+    returning_players: frozenset[int] = field(default_factory=frozenset)
+    advance: asyncio.Event = field(default_factory=asyncio.Event)
 
     def answer(self, user_id: int, option: int, now: float) -> bool:
-        """Records an answer; False when the player already answered."""
-        if user_id in self.answers:
+        """Record a player's first answer while the round is open."""
+        if self.advance.is_set() or user_id in self.answers:
             return False
         self.answers[user_id] = (option, now - self.started_at)
+        # Late joiners can answer while the round is open, but do not hold up auto-advance.
+        if self.returning_players and self.returning_players.issubset(self.answers):
+            self.advance.set()
         return True
 
     def points(self) -> Dict[int, int]:

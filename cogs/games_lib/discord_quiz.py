@@ -33,11 +33,11 @@ LETTERS = "ABCD"
 CANDIDATES_PER_QUESTION = 3
 REPLAY_SECONDS = 180
 THREAD_TYPES = (discord.ChannelType.public_thread, discord.ChannelType.private_thread, discord.ChannelType.news_thread)
-STOP_PERMISSIONS = ("administrator", "manage_guild", "manage_channels", "manage_threads")
+QUIZ_CONTROL_PERMISSIONS = ("administrator", "manage_guild", "manage_channels", "manage_threads")
 
 
 class QuizView(discord.ui.View):
-    """Answer and Stop buttons on an active quiz question."""
+    """Answer, Skip, and Stop buttons on an active quiz question."""
 
     def __init__(self, cog: GamesCog, guild_id: int, quiz_round: QuizRound, session: QuizSession | None = None) -> None:
         """Build buttons for one question and its running quiz."""
@@ -51,7 +51,10 @@ class QuizView(discord.ui.View):
             button.callback = self._answer_callback(index)
             self.add_item(button)
         if session is not None:
-            stop = discord.ui.Button(label=cog._t(guild_id, "stop_button"), style=discord.ButtonStyle.danger)
+            skip = discord.ui.Button(label=cog._t(guild_id, "skip_button"), style=discord.ButtonStyle.secondary, row=1)
+            skip.callback = self._skip_quiz_round
+            self.add_item(skip)
+            stop = discord.ui.Button(label=cog._t(guild_id, "stop_button"), style=discord.ButtonStyle.danger, row=1)
             stop.callback = self._stop_quiz
             self.add_item(stop)
 
@@ -59,7 +62,7 @@ class QuizView(discord.ui.View):
         """Build the interaction callback for an answer option."""
         async def callback(interaction: discord.Interaction) -> None:
             """Acknowledge the player's first answer during the active round."""
-            if self.is_finished() or (self.session is not None and self.session.stopped.is_set()):
+            if self.is_finished() or self.round.advance.is_set() or (self.session is not None and self.session.stopped.is_set()):
                 await interaction.response.defer()
                 return
             first = self.round.answer(interaction.user.id, index, self.cog._now())
@@ -71,6 +74,18 @@ class QuizView(discord.ui.View):
     async def _stop_quiz(self, interaction: discord.Interaction) -> None:
         """Use the same authorization as the slash command."""
         await self.cog._request_quiz_stop(interaction, self.session)
+
+    async def _skip_quiz_round(self, interaction: discord.Interaction) -> None:
+        """Close the answer window early for the host or a moderator."""
+        if self.session is None or self.is_finished():
+            await interaction.response.defer()
+            return
+        if not self.cog._may_control_quiz(interaction, self.session):
+            await interaction.response.send_message(self.cog._t(self.guild_id, "skip_not_allowed"), ephemeral=True)
+            return
+        if not self.session.stopped.is_set():
+            self.round.advance.set()
+        await interaction.response.defer()
 
 
 class QuizAgainView(discord.ui.View):
@@ -150,6 +165,20 @@ async def _wait_for_stop(stopper: asyncio.Event | None, seconds: float) -> None:
                 await stopper.wait()
         except TimeoutError:
             return  # The round or pause elapsed normally.
+
+
+async def _wait_for_round(advance: asyncio.Event, stopper: asyncio.Event | None, seconds: float) -> None:
+    """Wait for the countdown, a normal early close, or a stop."""
+    if stopper is None:
+        await _wait_for_stop(advance, seconds)
+    elif not (advance.is_set() or stopper.is_set()):
+        async with asyncio.TaskGroup() as waiters:
+            _, pending = await asyncio.wait(
+                (waiters.create_task(advance.wait()), waiters.create_task(stopper.wait())),
+                timeout=seconds, return_when=asyncio.FIRST_COMPLETED,
+            )
+            for waiter in pending:
+                waiter.cancel()
 
 
 class QuizGameMixin:
@@ -367,6 +396,7 @@ class QuizGameMixin:
         stop = session.stopped if session is not None else None
         origin_id = channel.id if here is None else here
         scoreboard = QuizScoreboard()
+        participants: set[int] = set()
         quiet = discord.AllowedMentions.none()
         try:
             while (question := await feed.next(stop)) is not None:
@@ -377,7 +407,7 @@ class QuizGameMixin:
                     feed.target -= 1
                     continue
                 number = feed.played + 1
-                quiz_round = QuizRound(question=question, started_at=self._now())
+                quiz_round = QuizRound(question=question, started_at=self._now(), returning_players=frozenset(participants))
                 view = QuizView(self, guild.id, quiz_round, session)
                 try:
                     message = await channel.send(
@@ -386,14 +416,16 @@ class QuizGameMixin:
                     )
                     feed.played = number
                     quiz_round.started_at = self._now()
-                    await _wait_for_stop(stop, self.answer_seconds)
+                    await _wait_for_round(quiz_round.advance, stop, self.answer_seconds)
                 finally:
                     view.stop()
-                interrupted = stop is not None and stop.is_set()
+                # A normal early close recorded before a Stop still earns points.
+                interrupted = stop is not None and stop.is_set() and not quiz_round.advance.is_set()
                 if interrupted:
                     await feed.close()
                 else:
                     scoreboard.add(quiz_round.points())
+                    participants.update(quiz_round.answers)
                 await message.edit(
                     embed=self.answer_embed(guild, number, feed.target, quiz_round, scoreboard, interrupted=interrupted),
                     view=None, allowed_mentions=quiet,
@@ -448,6 +480,19 @@ class QuizGameMixin:
                 replay.close()
                 raise
 
+    def _may_control_quiz(self, interaction: discord.Interaction, session: QuizSession) -> bool:
+        """Check whether a user may skip or stop the quiz in this channel."""
+        user = interaction.user
+        if user.id == session.host_id:
+            return True
+        try:
+            permissions = interaction.channel.permissions_for(user)
+            return any(getattr(permissions, name, False) for name in QUIZ_CONTROL_PERMISSIONS)
+        except Exception:
+            # A failed permission check cannot authorize someone other than the host.
+            self.logger.exception("Could not check quiz control permissions", exc_info=True)
+            return False
+
     async def _request_quiz_stop(
         self, interaction: discord.Interaction, session: QuizSession | None, *, confirm: bool = False,
     ) -> None:
@@ -455,19 +500,10 @@ class QuizGameMixin:
         if session is None:
             await interaction.response.send_message(self._t(interaction.guild_id, "stop_none"), ephemeral=True)
             return
-        user = interaction.user
-        allowed = user.id == session.host_id
-        if not allowed:
-            try:
-                permissions = interaction.channel.permissions_for(user)
-                allowed = any(getattr(permissions, name, False) for name in STOP_PERMISSIONS)
-            except Exception:
-                # Permission lookup failed, so only the host can stop the game.
-                self.logger.exception("Could not check quiz stop permissions", exc_info=True)
-        if not allowed:
+        if not self._may_control_quiz(interaction, session):
             await interaction.response.send_message(self._t(interaction.guild_id, "stop_not_allowed"), ephemeral=True)
             return
-        session.request_stop(user.id)
+        session.request_stop(interaction.user.id)
         if confirm:
             await interaction.response.send_message(self._t(interaction.guild_id, "stop_requested"), ephemeral=True)
         else:

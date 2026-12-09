@@ -767,9 +767,11 @@ async def test_each_fallback_model_attempt_is_charged(monkeypatch: pytest.Monkey
 class QuizResponse:
     def __init__(self) -> None:
         self.sent: list = []
+        self.ephemeral: list[bool] = []
 
     async def send_message(self, text: str, **kwargs: Any) -> None:
         self.sent.append(text)
+        self.ephemeral.append(kwargs.get("ephemeral", False))
 
     async def defer(self) -> None:
         """Acknowledge a button press."""
@@ -998,6 +1000,92 @@ async def test_quiz_feed_uses_origin_for_privacy_and_reports_unwritten_questions
     assert (feed.played, feed.target) == (1, 2)
 
 
+class QuizButtonChannel(FakeChannel):
+    """Expose active question messages so tests can press their real buttons."""
+
+    def __init__(self) -> None:
+        """Start with no automatic answers."""
+        super().__init__({})
+        self.questions: asyncio.Queue[FakeMessage] = asyncio.Queue()
+
+    async def send(self, content: Any = None, embed: Any = None, view: Any = None, allowed_mentions: Any = None) -> FakeMessage:
+        """Publish the question message to the test."""
+        message = await super().send(content, embed, view, allowed_mentions)
+        if hasattr(view, "round"):
+            self.questions.put_nowait(message)
+        return message
+
+    async def press(self, message: FakeMessage, label: str, user_id: int) -> QuizResponse:
+        """Dispatch a button click and return its interaction response."""
+        button = next((item for item in message.view.children if item.label == label), None)
+        assert button is not None, f"Missing quiz button {label!r}"
+        interaction = _quiz_interaction(self)
+        interaction.user.id = user_id
+        await button.callback(interaction)
+        return interaction.response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("skipper", "then_stop"), [(10, False), (12, False), (10, True)])
+async def test_quiz_skip_checks_permission_and_scores_answers(cog: GamesCog, skipper: int, then_stop: bool) -> None:
+    """Reject a stranger, then score an early close by the host or a moderator."""
+    from cogs.games_lib.quiz import QuizSession
+
+    channel = QuizButtonChannel()
+    channel.permissions_for = lambda member: discord.Permissions(manage_threads=member.id == 12)
+    cog.answer_seconds = 60
+    cog._now = lambda: 100.0
+    question = QuizQuestion("Question", ["a", "b", "c", "d"], 0, "500")
+    async with asyncio.TaskGroup() as tasks:
+        quiz = tasks.create_task(cog.run_quiz(channel, FakeGuild(), [question], session=QuizSession(host_id=10)))
+        message = await asyncio.wait_for(channel.questions.get(), timeout=1)
+        await channel.press(message, "A", 11)
+        denied = await channel.press(message, "skip_button|", 11)
+        assert denied.sent == ["skip_not_allowed|"] and denied.ephemeral == [True]
+        assert not (await asyncio.wait((quiz,), timeout=0.02))[0]
+        assert (await channel.press(message, "skip_button|", skipper)).deferred
+        assert (await channel.press(message, "skip_button|", skipper)).deferred
+        if then_stop:
+            await channel.press(message, "stop_button|", 10)
+        board = await asyncio.wait_for(quiz, timeout=1)
+    assert board.totals == {11: points_for(0)}
+    assert "✅ **A.** a" in message.edits[0][0].description
+    assert channel.sent[-1].embed.title == ("stopped_title|user=<@10>" if then_stop else "final_title|")
+
+
+@pytest.mark.asyncio
+async def test_quiz_auto_advances_only_after_all_returning_players_answer(cog: GamesCog) -> None:
+    """Wait out the first round and include previously incorrect players in the next round."""
+    cog.answer_seconds = 0.2
+    cog._now = lambda: 100.0
+
+    class Channel(QuizButtonChannel):
+        """Give round two a long timer so finishing it proves auto-advance."""
+
+        async def send(self, content: Any = None, embed: Any = None, view: Any = None, allowed_mentions: Any = None) -> FakeMessage:
+            """Increase the countdown after the first displayed question."""
+            if self.sent:
+                cog.answer_seconds = 60
+            return await super().send(content, embed, view, allowed_mentions)
+
+    channel = Channel()
+    question = QuizQuestion("Question", ["a", "b", "c", "d"], 0, "500")
+    async with asyncio.TaskGroup() as tasks:
+        quiz = tasks.create_task(cog.run_quiz(channel, FakeGuild(), [question, question]))
+        first = await asyncio.wait_for(channel.questions.get(), timeout=1)
+        await channel.press(first, "A", 10)
+        await channel.press(first, "B", 11)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(channel.questions.get(), timeout=0.02)
+        second = await asyncio.wait_for(channel.questions.get(), timeout=1)
+        await channel.press(second, "A", 10)
+        await channel.press(second, "A", 12)
+        assert not (await asyncio.wait((quiz,), timeout=0.02))[0]
+        await channel.press(second, "A", 11)
+        board = await asyncio.wait_for(quiz, timeout=1)
+    assert board.totals == {10: 2 * points_for(0), 11: points_for(0), 12: points_for(0)}
+
+
 @pytest.mark.asyncio
 async def test_stopping_a_question_reveals_the_answer_and_saves_only_completed_rounds(cog: GamesCog) -> None:
     """An answer submitted before Stop earns points only in a completed round."""
@@ -1013,6 +1101,7 @@ async def test_stopping_a_question_reveals_the_answer_and_saves_only_completed_r
             """Post the question and dispatch the stop button for the second round."""
             message = await super().send(content, embed, view, allowed_mentions)
             if len(self.sent) == 1:
+                view.round.answer(11, 1, view.round.started_at)
                 cog.answer_seconds = 0
             elif len(self.sent) == 2:
                 cog.answer_seconds = 60
