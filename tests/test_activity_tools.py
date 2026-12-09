@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import discord
 import pytest
@@ -284,7 +284,7 @@ async def test_offer_options_are_kept_in_range(games: GamesCog) -> None:
     games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=None))
 
     await tool.coroutine(game="quiz", rounds=50, days=99999, this_channel=True)
-    assert channel.sent[-1][1]["view"].options == {"rounds": 10, "days": 3650, "this_channel": True}
+    assert channel.sent[-1][1]["view"].options == {"rounds": 30, "days": 3650, "this_channel": True}
     await tool.coroutine(game="quiz", rounds=1, days=0)
     assert channel.sent[-1][1]["view"].options == {"rounds": 3, "days": None, "this_channel": False}
     await tool.coroutine(game="chain", rounds=7, homophones=True)
@@ -331,6 +331,110 @@ async def test_a_game_cancelled_before_it_ran_frees_the_channel_and_host(games: 
     await fresh.cog_unload()
     await asyncio.sleep(0.01)
     assert games.limits.running == set() and games.limits.hosts == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_generation", [False, True])
+async def test_unload_releases_the_quiz_and_cancels_its_writer(
+    games: GamesCog, monkeypatch: pytest.MonkeyPatch, during_generation: bool,
+) -> None:
+    """Wait for the quiz reservation and any model work to end before returning from unload."""
+    channel, host = FakeChannel(), _member(HOST_ID)
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    games.bot.orchestrator = object()
+
+    async def sample(*args: Any, **kwargs: Any) -> list[Any]:
+        """Return one eligible memory."""
+        return [SimpleNamespace(content="This memory mentions apples.", metadata={"channel_id": str(channel.id)})]
+
+    async def write(*args: Any, avoid: Sequence[str] = ()) -> str:
+        """Hold the model call until the quiz cancels it."""
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+        raise AssertionError("The model should have been cancelled")
+
+    games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=sample))
+    monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
+    assert await games.start_game("quiz", SimpleNamespace(id=GUILD_ID), channel, host) is None
+    if during_generation:
+        await asyncio.wait_for(started.wait(), timeout=1)
+    await games.cog_unload()
+    assert not games._quizzes and not games.limits.running and not games.limits.hosts
+    assert cancelled.is_set() is during_generation
+
+
+@pytest.mark.asyncio
+async def test_play_again_is_single_use_and_charges_the_new_host(games: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Race two presses and verify only one new quiz is admitted with the same options."""
+    channel, first, next_host = FakeChannel(), _member(HOST_ID), _member(11)
+    members = {first.id: first, next_host.id: next_host}
+    guild = SimpleNamespace(id=GUILD_ID, get_member=members.get)
+    games.bot.orchestrator = object()
+    games.answer_seconds = games.pause_seconds = 0
+    charges: list[int] = []
+    samples: list[tuple] = []
+    games._now = lambda: 90000.0
+    games.bot.rate_limiter = SimpleNamespace(hit=lambda _bucket, host_id, _guild: charges.append(host_id) or 0)
+
+    async def sample(guild_id: str, limit: int, channel_id: str, since: float) -> list[Any]:
+        """Capture replay filters and return a single question candidate."""
+        samples.append((limit, channel_id, since))
+        return [SimpleNamespace(content="This memory mentions apples.", metadata={"channel_id": str(channel.id)})]
+
+    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = ()) -> str:
+        """Charge the quiz host and return a grounded answer."""
+        charge()
+        return '{"question":"Which fruit?", "options":["apples","b","c","d"], "answer":0}'
+
+    games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=sample))
+    monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
+    assert await games.offer_game("quiz", guild, channel, first, rounds=50) is None
+    assert channel.sent[-1][1]["view"].options["rounds"] == 30
+    assert await games.start_game("quiz", guild, channel, first, rounds=50, days=1, this_channel=True) is None
+    await asyncio.gather(*games._tasks)
+    view = channel.sent[-1][1]["view"]
+
+    async def double_press() -> None:
+        """Let a mistakenly admitted duplicate finish before the first press resumes."""
+        await _press(view, "again_button", next_host)
+        await asyncio.gather(*games._tasks)
+
+    await _press(view, "again_button", next_host, on_defer=double_press)
+    await asyncio.gather(*games._tasks)
+    assert samples == [(90, "500", 3600.0)] * 2
+    assert charges == [10, 11]
+    assert view.is_finished()
+    assert channel.messages[-2].edits  # The replay posted and revealed its own question.
+
+
+@pytest.mark.asyncio
+async def test_quiz_bot_permissions_are_checked_before_an_offer(games: GamesCog) -> None:
+    """Report the bot's localized permission names without posting an offer."""
+    channel, host = FakeChannel(), _member(HOST_ID)
+    channel.type = discord.ChannelType.public_thread
+    channel.muted.add(99)
+    guild = SimpleNamespace(id=GUILD_ID, me=_member(99))
+    games.bot.orchestrator = object()
+    games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=None))
+    problem = await games.offer_game("quiz", guild, channel, host)
+    assert problem == "missing_permissions|permissions=perm_send_messages_in_threads|, perm_embed_links|"
+    assert channel.sent == []
+
+
+@pytest.mark.asyncio
+async def test_song_rounds_still_clamp_to_ten(games: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the song offer cap when the quiz cap increases."""
+    channel = FakeChannel()
+    host = _member(HOST_ID, voice=SimpleNamespace(channel=SimpleNamespace(id=1)))
+    guild = SimpleNamespace(id=GUILD_ID, voice_client=None)
+    music = SimpleNamespace(youtube=object(), queue_manager=SimpleNamespace(is_queue_empty=lambda guild_id: True))
+    games.bot.get_cog = lambda name: music if name == "YTMusic" else None
+    monkeypatch.setattr(games, "song_pool", lambda music, guild_id: [("a", "A")] * 3)
+    assert await games.offer_game("guess_song", guild, channel, host, rounds=99) is None
+    assert channel.sent[-1][1]["view"].options["rounds"] == 10
 
 
 @pytest.mark.asyncio

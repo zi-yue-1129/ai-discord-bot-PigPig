@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, List, Optional
+from typing import Any, AsyncGenerator, List, Optional, Sequence
 
 import discord
 import pytest
@@ -60,10 +61,12 @@ def test_bad_or_made_up_questions_are_dropped(reply: str) -> None:
     assert parse_question(reply, MEMORY, META) is None
 
 
-def test_memories_need_text_and_a_visible_author() -> None:
+def test_memories_need_text_and_must_exclude_hidden_authors() -> None:
+    """Reject a conversation summary that could quote an opted-out participant."""
     assert usable_memory(META, MEMORY, hidden=[]) is True
     assert usable_memory(META, MEMORY, hidden=[7]) is False
-    assert usable_memory({"author_ids": ["7", "8"]}, MEMORY, hidden=[7]) is True
+    assert usable_memory({"author_ids": ["7", "8"]}, MEMORY, hidden=[7]) is False
+    assert usable_memory({"user_ids": ["7", "8"]}, MEMORY, hidden=[7]) is False
     assert usable_memory(META, "短", hidden=[]) is False
 
 
@@ -109,7 +112,7 @@ class FakeMessage:
         self.embed, self.view = embed, view
         self.edits: list = []
 
-    async def edit(self, embed: Any = None, view: Any = None) -> None:
+    async def edit(self, embed: Any = None, view: Any = None, allowed_mentions: Any = None) -> None:
         self.edits.append((embed, view))
 
 
@@ -127,7 +130,7 @@ class FakeChannel:
             self.sent_text.append(content)
             return FakeMessage(None, None)
         message = FakeMessage(embed, view)
-        if view is not None:
+        if hasattr(view, "round"):
             for user_id, pick in self.picks.items():
                 view.round.answer(user_id, pick(view.round.question), view.round.started_at + 2)
         self.sent.append(message)
@@ -151,6 +154,8 @@ def _memory(text: str, authors: Optional[list] = None, channel_id: str = "500") 
 class FakeTextChannel:
     def __init__(self, public: bool) -> None:
         self.public = public
+        self.guild = SimpleNamespace(default_role=object())
+        self.overwrites: dict = {}
 
     def permissions_for(self, role: Any) -> Any:
         return SimpleNamespace(view_channel=self.public, read_message_history=self.public)
@@ -196,9 +201,12 @@ def cog(store: CommunityStore) -> GamesCog:
 async def test_questions_come_from_usable_memories_only(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list = []
 
-    async def fake_write(orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None) -> str:
+    async def fake_write(
+        orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None, avoid: Sequence[str] = (),
+    ) -> str:
         seen.append(memory_text)
-        return _reply()
+        answer = memory_text.partition("（")[2].rstrip("）") or "豬豬拉麵"
+        return _reply(question=f"記憶中的詞是什麼？{answer}", options=[answer, "牛牛火鍋", "雞雞咖哩", "羊羊壽司"])
 
     monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", fake_write)
 
@@ -499,7 +507,9 @@ async def test_question_writing_is_bounded_across_the_bot(cog: GamesCog, monkeyp
 
     in_flight, peak = 0, 0
 
-    async def slow_write(orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None) -> str:
+    async def slow_write(
+        orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None, avoid: Sequence[str] = (),
+    ) -> str:
         nonlocal in_flight, peak
         in_flight += 1
         peak = max(peak, in_flight)
@@ -590,7 +600,7 @@ class FakeThread(FakeTextChannel):
     def __init__(self, public_parent: bool, private: bool) -> None:
         super().__init__(public_parent)  # a thread inherits its parent's permissions
         self.parent_id = 500
-        self.parent = object()
+        self.parent = FakeTextChannel(public_parent)
         self.type = discord.ChannelType.private_thread if private else discord.ChannelType.public_thread
 
 
@@ -601,6 +611,15 @@ def test_a_private_thread_under_a_public_channel_is_not_public() -> None:
     assert GamesCog._may_show(guild, "600", here=None) is False
     assert GamesCog._may_show(guild, "601", here=None) is True
     assert GamesCog._may_show(guild, "600", here=600) is True  # the quiz runs in that thread
+
+
+def test_role_restrictions_override_the_default_roles_visibility() -> None:
+    """Keep a channel with a read-history deny out of quizzes elsewhere."""
+    guild = FakeGuild()
+    channel = FakeTextChannel(True)
+    channel.overwrites = {7: discord.PermissionOverwrite(read_message_history=False)}
+    guild.channels = {500: channel}
+    assert not GamesCog._may_show(guild, "500", here=502)
 
 
 @pytest.mark.asyncio
@@ -676,6 +695,7 @@ class FakeModels:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, failing: int, reply: str) -> None:
         self.names = [f"bad{i}" for i in range(failing)] + ["good"]
         self.calls: list = []
+        self.prompts: list[list[Any]] = []
         self.reply = reply
         globals_ = game_writer._ask.__globals__
         breaker = SimpleNamespace(is_available=lambda name: True, record_failure=lambda name, error: None)
@@ -686,11 +706,45 @@ class FakeModels:
     def _create(self, name: str, **kwargs: Any) -> Any:
         async def ainvoke(prompt: Any) -> Any:
             self.calls.append(name)
+            self.prompts.append(prompt)
             if name != "good":
                 raise RuntimeError("model down")
             return SimpleNamespace(content=self.reply)
 
         return SimpleNamespace(ainvoke=ainvoke)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [2, 35])
+async def test_question_writer_includes_recent_bounded_history(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    """Tell the model to avoid earlier facts and answers with a bounded list."""
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    questions = [f"Question {index}: " + "豬" * 140 + f" {index}?" for index in range(count)]
+
+    await game_writer.write_question(models.orchestrator, "42", MEMORY, avoid=questions)
+
+    rules, context = models.prompts[0]
+    assert "same fact" in rules.content and "same answer" in rules.content
+    memory, history = context.content.split("\n\nPreviously asked questions:\n", 1)
+    assert memory == f"Memory:\n<<<{MEMORY}>>>"
+    assert json.loads(history) == [question[:120] for question in questions[-30:]]
+
+
+@pytest.mark.asyncio
+async def test_question_writer_empty_history_preserves_the_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send the original memory-only prompt when no earlier questions exist."""
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+
+    await game_writer.write_question(models.orchestrator, "42", MEMORY)
+    await game_writer.write_question(models.orchestrator, "42", MEMORY, avoid=())
+
+    prompt, empty_avoid_prompt = models.prompts
+    assert [(part.type, part.content) for part in prompt] == [
+        (part.type, part.content) for part in empty_avoid_prompt
+    ]
+    assert len(prompt) == 2
+    assert "same fact" not in prompt[0].content and "same answer" not in prompt[0].content
+    assert prompt[1].content == f"Memory:\n<<<{MEMORY}>>>"
 
 
 def _limiter(allowed: int) -> RateLimiter:
@@ -713,9 +767,15 @@ async def test_each_fallback_model_attempt_is_charged(monkeypatch: pytest.Monkey
 class QuizResponse:
     def __init__(self) -> None:
         self.sent: list = []
+        self.ephemeral: list[bool] = []
 
     async def send_message(self, text: str, **kwargs: Any) -> None:
         self.sent.append(text)
+        self.ephemeral.append(kwargs.get("ephemeral", False))
+
+    async def defer(self) -> None:
+        """Acknowledge a button press."""
+        self.deferred = True
 
 
 def _quiz_interaction(channel: Any) -> Any:
@@ -723,6 +783,7 @@ def _quiz_interaction(channel: Any) -> Any:
         guild=FakeGuild(),
         guild_id=GUILD_ID,
         channel=channel,
+        channel_id=channel.id,
         user=SimpleNamespace(id=10, mention="<@10>"),
         response=QuizResponse(),
     )
@@ -733,23 +794,120 @@ def _quiz_interaction(channel: Any) -> Any:
 async def test_a_quiz_started_with_little_quota_left(
     cog: GamesCog, monkeypatch: pytest.MonkeyPatch, remaining: int, expected: str
 ) -> None:
+    """Drain any generated questions and show the quota notice after a long refusal."""
     models = FakeModels(monkeypatch, failing=0, reply=_reply())
     cog.bot.orchestrator = models.orchestrator
     cog.bot.rate_limiter = _limiter(1)
     if remaining == 0:
         cog.bot.rate_limiter.hit("chat", 10)
     cog.answer_seconds = cog.pause_seconds = 0
-    channel = FakeChannel({})
+    channel = FakeChannel({10: lambda question: question.answer})
 
     await GamesCog.quiz.callback(cog, _quiz_interaction(channel), rounds=3)
 
     if expected == "question":
         # One question is written with the one request left; the quiz plays it instead of giving up.
         assert len(models.calls) == 1
-        assert channel.sent[0].embed.title == "question_title|number=1|total=1"
+        assert channel.sent[0].embed.title == "question_title|number=1|total=3"
+        assert channel.sent[-1].embed.title == "final_title|"
+        assert f"<@10> · {points_for(2):,}" in channel.sent[-1].embed.description
+        assert "rate_limited|seconds=3600" in channel.sent[-1].embed.description
+        assert "final_short|count=1|total=3" in channel.sent[-1].embed.description
     else:
         assert models.calls == []
-        assert channel.sent_text == ["rate_limited|seconds=3600"]
+        assert "rate_limited|seconds=3600" in channel.sent_text
+
+
+@pytest.mark.parametrize(("name", "value"), [("LOOKAHEAD", 3), ("QUOTA_WAIT_LIMIT_SECONDS", 60)])
+def test_quiz_feed_and_quota_limits(name: str, value: int) -> None:
+    """Pin the requested buffer size and inclusive quota-wait cutoff."""
+    from cogs.games_lib import quiz
+
+    assert getattr(quiz, name) == value
+
+
+@pytest.mark.asyncio
+async def test_quiz_retries_short_refusals_and_plays_the_question(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wait again on a second short refusal and charge before the successful write."""
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    cog.bot.orchestrator = models.orchestrator
+    cog.bot.vector_manager.store.memories = [_memory(MEMORY)]
+    decisions = iter((0.1, 0.1, 0.0))
+    attempts: list[float] = []
+    loop = asyncio.get_running_loop()
+
+    def charge(bucket: str, host_id: int, guild_id: int) -> float:
+        """Refuse two attempts for a short time and then grant the third."""
+        assert (bucket, host_id, guild_id) == ("chat", 10, GUILD_ID)
+        attempts.append(loop.time())
+        return next(decisions)
+
+    cog.bot.rate_limiter = SimpleNamespace(hit=charge)
+    channel = FakeChannel({})
+    await asyncio.wait_for(GamesCog.quiz.callback(cog, _quiz_interaction(channel), rounds=3), timeout=2)
+
+    assert models.calls == ["good"]
+    assert len(attempts) == 3
+    assert all(later - earlier >= 0.09 for earlier, later in zip(attempts, attempts[1:]))
+    assert channel.sent[0].embed.title == "question_title|number=1|total=3"
+    assert "rate_limited|" not in channel.sent[-1].embed.description
+
+
+@pytest.mark.asyncio
+async def test_quiz_long_quota_refusal_ends_pending_short_waits(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Play a successful reply and report the long refusal without waiting a minute."""
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    cog.bot.orchestrator = models.orchestrator
+    cog.bot.vector_manager.store.memories = [_memory(f"{MEMORY} {index}") for index in range(3)]
+    decisions = iter((0.0, 60.0, 61.0))
+    cog.bot.rate_limiter = SimpleNamespace(hit=lambda *_: next(decisions))
+    channel = FakeChannel({})
+
+    await asyncio.wait_for(GamesCog.quiz.callback(cog, _quiz_interaction(channel), rounds=3), timeout=1)
+
+    assert models.calls == ["good"]
+    assert channel.sent[0].embed.title == "question_title|number=1|total=3"
+    assert channel.sent[-1].embed.title == "final_title|"
+    assert "rate_limited|seconds=61" in channel.sent[-1].embed.description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["stop", "close"])
+async def test_quiz_quota_wait_releases_the_model_slot_and_can_end(
+    cog: GamesCog, monkeypatch: pytest.MonkeyPatch, finish: str,
+) -> None:
+    """End a wait at the inclusive cutoff through Stop or feed cancellation."""
+    from cogs.games_lib.quiz import QuestionFeed
+
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    cog.bot.orchestrator = models.orchestrator
+    cog.limits.model_slots = asyncio.Semaphore(1)
+    attempted, stopper = asyncio.Event(), asyncio.Event()
+
+    def charge(bucket: str, host_id: int, guild_id: int) -> float:
+        """Report a full minute of waiting before a model can be charged."""
+        assert not attempted.is_set()
+        attempted.set()
+        return 60.0
+
+    cog.bot.rate_limiter = SimpleNamespace(hit=charge)
+    feed = QuestionFeed(cog.question_stream(FakeGuild(), 1, host_id=10, stopper=stopper), target=1)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            # Do not give next() the stopper: the stream itself must end the wait.
+            pending = tasks.create_task(feed.next())
+            await asyncio.wait_for(attempted.wait(), timeout=1)
+            assert not (await asyncio.wait((pending,), timeout=0.02))[0]
+            await asyncio.wait_for(cog.limits.model_slots.acquire(), timeout=1)
+            cog.limits.model_slots.release()
+            if finish == "stop":
+                stopper.set()
+            else:
+                await asyncio.wait_for(feed.close(), timeout=1)
+            assert await asyncio.wait_for(pending, timeout=1) is None
+        assert feed.error is None and models.calls == []
+    finally:
+        await feed.close()
 
 
 @pytest.mark.asyncio
@@ -879,3 +1037,252 @@ def test_game_model_attempts_count_against_the_server_cap(cog: GamesCog) -> None
     charge = cog._charge(10, GUILD_ID)
 
     assert charge is not None and charge() > 0, "the server's shared budget is spent, other members' games included"
+
+
+@pytest.mark.asyncio
+async def test_question_stream_yields_before_the_batch_finishes_and_deduplicates(
+    cog: GamesCog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove fast replies are yielded first and only accepted questions go into history."""
+    release = asyncio.Event()
+    seen: list[str] = []
+    histories: dict[str, tuple[str, ...]] = {}
+    prefix = "A server memory mentioning alpha and beta"
+    cog.bot.vector_manager.store.memories = [
+        _memory(f"{prefix} {suffix}") for suffix in ("first", "slow", "same-answer", " FIRST ", "unique")
+    ]
+
+    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = ()) -> str:
+        """Return competing duplicate questions and hold one reply on a barrier."""
+        seen.append(memory.strip())
+        tag = memory.split()[-1]
+        histories[tag] = tuple(avoid)
+        if tag == "slow":
+            await release.wait()
+        question = {"slow": " FIRST ", "same-answer": "different"}.get(tag, tag)
+        answer = "beta" if tag in ("slow", "unique") else "alpha"
+        return _reply(question=question, options=[answer, "c", "d", "e"])
+
+    monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
+    async with aclosing(cog.question_stream(FakeGuild(), 3)) as stream:
+        assert (await asyncio.wait_for(anext(stream), timeout=1)).question == "first"
+        release.set()
+        assert [question.question async for question in stream] == ["unique"]
+    assert len(seen) == 4
+    assert histories["first"] == ()
+    assert histories["unique"] == ("first",)
+
+
+@pytest.mark.asyncio
+async def test_quiz_feed_uses_origin_for_privacy_and_reports_unwritten_questions(cog: GamesCog) -> None:
+    """Play a restricted origin memory in its thread and show a shortfall."""
+    from cogs.games_lib.quiz import QuestionFeed
+
+    async def produce() -> AsyncGenerator[QuizQuestion, None]:
+        """Yield a memory from the origin and one from an unrelated restricted channel."""
+        yield QuizQuestion("Origin question", ["a", "b", "c", "d"], 0, channel_id="501")
+        yield QuizQuestion("Other channel", ["a", "b", "c", "d"], 0, channel_id="502")
+
+    feed = QuestionFeed(produce(), target=3)
+    channel = FakeChannel({})
+    channel.id = 600
+    cog._now = lambda: 100.0
+    await cog.run_quiz(channel, FakeGuild(), feed, here=501)
+    question, final = channel.sent
+    assert "question_countdown|time=<t:100:R>" in question.embed.description
+    assert "Origin question" in question.embed.description
+    assert "final_short|count=1|total=3" in final.embed.description
+    assert (feed.played, feed.target) == (1, 2)
+
+
+class QuizButtonChannel(FakeChannel):
+    """Expose active question messages so tests can press their real buttons."""
+
+    def __init__(self) -> None:
+        """Start with no automatic answers."""
+        super().__init__({})
+        self.questions: asyncio.Queue[FakeMessage] = asyncio.Queue()
+
+    async def send(self, content: Any = None, embed: Any = None, view: Any = None, allowed_mentions: Any = None) -> FakeMessage:
+        """Publish the question message to the test."""
+        message = await super().send(content, embed, view, allowed_mentions)
+        if hasattr(view, "round"):
+            self.questions.put_nowait(message)
+        return message
+
+    async def press(self, message: FakeMessage, label: str, user_id: int) -> QuizResponse:
+        """Dispatch a button click and return its interaction response."""
+        button = next((item for item in message.view.children if item.label == label), None)
+        assert button is not None, f"Missing quiz button {label!r}"
+        interaction = _quiz_interaction(self)
+        interaction.user.id = user_id
+        await button.callback(interaction)
+        return interaction.response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("skipper", "then_stop"), [(10, False), (12, False), (10, True)])
+async def test_quiz_skip_checks_permission_and_scores_answers(cog: GamesCog, skipper: int, then_stop: bool) -> None:
+    """Reject a stranger, then score an early close by the host or a moderator."""
+    from cogs.games_lib.quiz import QuizSession
+
+    channel = QuizButtonChannel()
+    channel.permissions_for = lambda member: discord.Permissions(manage_threads=member.id == 12)
+    cog.answer_seconds = 60
+    cog._now = lambda: 100.0
+    question = QuizQuestion("Question", ["a", "b", "c", "d"], 0, "500")
+    async with asyncio.TaskGroup() as tasks:
+        quiz = tasks.create_task(cog.run_quiz(channel, FakeGuild(), [question], session=QuizSession(host_id=10)))
+        message = await asyncio.wait_for(channel.questions.get(), timeout=1)
+        await channel.press(message, "A", 11)
+        denied = await channel.press(message, "skip_button|", 11)
+        assert denied.sent == ["skip_not_allowed|"] and denied.ephemeral == [True]
+        assert not (await asyncio.wait((quiz,), timeout=0.02))[0]
+        assert (await channel.press(message, "skip_button|", skipper)).deferred
+        assert (await channel.press(message, "skip_button|", skipper)).deferred
+        if then_stop:
+            await channel.press(message, "stop_button|", 10)
+        board = await asyncio.wait_for(quiz, timeout=1)
+    assert board.totals == {11: points_for(0)}
+    assert "✅ **A.** a" in message.edits[0][0].description
+    assert channel.sent[-1].embed.title == ("stopped_title|user=<@10>" if then_stop else "final_title|")
+
+
+@pytest.mark.asyncio
+async def test_quiz_auto_advances_only_after_all_returning_players_answer(cog: GamesCog) -> None:
+    """Wait out the first round and include previously incorrect players in the next round."""
+    cog.answer_seconds = 0.2
+    cog._now = lambda: 100.0
+
+    class Channel(QuizButtonChannel):
+        """Give round two a long timer so finishing it proves auto-advance."""
+
+        async def send(self, content: Any = None, embed: Any = None, view: Any = None, allowed_mentions: Any = None) -> FakeMessage:
+            """Increase the countdown after the first displayed question."""
+            if self.sent:
+                cog.answer_seconds = 60
+            return await super().send(content, embed, view, allowed_mentions)
+
+    channel = Channel()
+    question = QuizQuestion("Question", ["a", "b", "c", "d"], 0, "500")
+    async with asyncio.TaskGroup() as tasks:
+        quiz = tasks.create_task(cog.run_quiz(channel, FakeGuild(), [question, question]))
+        first = await asyncio.wait_for(channel.questions.get(), timeout=1)
+        await channel.press(first, "A", 10)
+        await channel.press(first, "B", 11)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(channel.questions.get(), timeout=0.02)
+        second = await asyncio.wait_for(channel.questions.get(), timeout=1)
+        await channel.press(second, "A", 10)
+        await channel.press(second, "A", 12)
+        assert not (await asyncio.wait((quiz,), timeout=0.02))[0]
+        await channel.press(second, "A", 11)
+        board = await asyncio.wait_for(quiz, timeout=1)
+    assert board.totals == {10: 2 * points_for(0), 11: points_for(0), 12: points_for(0)}
+
+
+@pytest.mark.asyncio
+async def test_stopping_a_question_reveals_the_answer_and_saves_only_completed_rounds(cog: GamesCog) -> None:
+    """An answer submitted before Stop earns points only in a completed round."""
+    from cogs.games_lib.quiz import QuizSession
+
+    session = QuizSession(host_id=10)
+    cog.answer_seconds = 60
+
+    class Channel(FakeChannel):
+        """Let the first round complete and press Stop during the second."""
+
+        async def send(self, content: Any = None, embed: Any = None, view: Any = None, allowed_mentions: Any = None) -> FakeMessage:
+            """Post the question and dispatch the stop button for the second round."""
+            message = await super().send(content, embed, view, allowed_mentions)
+            if len(self.sent) == 1:
+                view.round.answer(11, 1, view.round.started_at)
+                cog.answer_seconds = 0
+            elif len(self.sent) == 2:
+                cog.answer_seconds = 60
+                button = next(item for item in view.children if item.label == "stop_button|")
+                interaction = _quiz_interaction(self)
+                await button.callback(interaction)
+                await button.callback(_quiz_interaction(self))
+            return message
+
+    channel = Channel({10: lambda question: question.answer})
+    question = QuizQuestion("Question", ["a", "b", "c", "d"], 0, "500")
+    board = await asyncio.wait_for(cog.run_quiz(channel, FakeGuild(), [question, question], session=session), timeout=1)
+    assert board.totals == {10: points_for(2)}
+    assert cog.store.game_points(GUILD_ID) == [(10, points_for(2))]
+    assert "✅ **A.** a" in channel.sent[1].edits[0][0].description
+    assert channel.sent[-1].embed.title == "stopped_title|user=<@10>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["thread", "forbidden", "permissions"])
+async def test_quiz_thread_reservation_and_creation_fallback(
+    cog: GamesCog, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """Play in the new thread or explain why play stays in the origin."""
+    thread = FakeChannel({})
+    thread.id = 600
+
+    class Origin(FakeChannel):
+        """Discord text channel with a controllable thread-creation result."""
+
+        def permissions_for(self, member: Any) -> discord.Permissions:
+            """Return permissions with thread creation controlled by the test mode."""
+            return discord.Permissions(
+                view_channel=True, send_messages=True, embed_links=True, send_messages_in_threads=True,
+                create_public_threads=mode != "permissions",
+            )
+
+        async def create_thread(self, *, name: str, auto_archive_duration: int, type: discord.ChannelType) -> FakeChannel:
+            """Validate the thread request before simulating Discord's response."""
+            assert "<@" not in name and len(name) <= 100
+            assert auto_archive_duration == 60 and type == discord.ChannelType.public_thread
+            if mode == "forbidden":
+                raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "internal details")
+            return thread
+
+    origin = Origin({})
+    monkeypatch.setattr(discord, "TextChannel", Origin)
+    interaction = _quiz_interaction(origin)
+    interaction.guild.me = SimpleNamespace(id=1)
+    interaction.user.display_name = "<@10>" + "a" * 100
+
+    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = ()) -> str:
+        """Verify the playing channel is reserved before generation begins."""
+        assert cog.limits.running == ({500, 600} if mode == "thread" else {500})
+        return _reply()
+
+    monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
+    await GamesCog.quiz.callback(cog, interaction)
+    if mode == "thread":
+        assert thread.sent_text == ["thread_intro|"]
+        assert thread.sent and not origin.sent
+    else:
+        expected = "thread_failed|" if mode == "forbidden" else "thread_no_permission|permissions=perm_create_public_threads|"
+        assert origin.sent and origin.sent_text == [expected]
+    assert not cog._quizzes and not cog.limits.running and not cog.limits.hosts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permission", [None, "administrator", "manage_guild", "manage_channels", "manage_threads"])
+async def test_only_the_host_or_a_channel_moderator_can_stop(cog: GamesCog, permission: Optional[str]) -> None:
+    """Apply the permission check at the invocation channel and preserve the first stopper."""
+    from cogs.games_lib.quiz import QuizSession
+
+    session = QuizSession(host_id=10)
+    channel = FakeChannel({})
+    channel.permissions_for = lambda member: discord.Permissions(**({permission: True} if permission else {}))
+    interaction = _quiz_interaction(channel)
+    interaction.user.id = 11
+    await GamesCog.stop.callback(cog, interaction)
+    assert interaction.response.sent == ["stop_none|"]
+    cog._quizzes[channel.id] = session
+    interaction.response = QuizResponse()
+    await GamesCog.stop.callback(cog, interaction)
+    if permission is None:
+        assert interaction.response.sent == ["stop_not_allowed|"] and not session.stopped.is_set()
+    else:
+        assert session.stopped.is_set() and session.stopped_by == 11
+    await GamesCog.stop.callback(cog, _quiz_interaction(channel))
+    assert session.stopped_by == (11 if permission else 10)

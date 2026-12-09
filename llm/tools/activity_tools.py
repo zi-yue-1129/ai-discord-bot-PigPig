@@ -91,7 +91,7 @@ class GameTools:
 
             Args:
                 game: "quiz", "chain" or "guess_song".
-                rounds: Questions or songs, 3 to 10 (not used by "chain").
+                rounds: Quiz questions (3 to 30) or songs (3 to 10). Unused by "chain".
                 homophones: Chain only: also accept a character with the same pronunciation (Chinese).
                 days: Quiz only: only use memories from the last this many days.
                 this_channel: Quiz only: only use memories from this channel.

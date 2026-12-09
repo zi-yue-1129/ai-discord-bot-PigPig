@@ -1,0 +1,629 @@
+"""Discord messages, interactions, and model calls for the server quiz."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+import discord
+
+from addons.visibility import audience_can_read
+from function import func
+from llm.game_writer import QuotaExhausted, write_question
+
+from .quiz import (
+    MAX_MODEL_CALLS,
+    MAX_QUIZ_ROUNDS,
+    OPTION_COUNT,
+    QUOTA_WAIT_LIMIT_SECONDS,
+    QuestionFeed,
+    QuizQuestion,
+    QuizRound,
+    QuizScoreboard,
+    QuizSession,
+    normalise_quiz_text,
+    parse_question,
+    usable_memory,
+)
+
+if TYPE_CHECKING:
+    from ..games import GamesCog
+
+LETTERS = "ABCD"
+CANDIDATES_PER_QUESTION = 3
+REPLAY_SECONDS = 180
+THREAD_TYPES = (discord.ChannelType.public_thread, discord.ChannelType.private_thread, discord.ChannelType.news_thread)
+QUIZ_CONTROL_PERMISSIONS = ("administrator", "manage_guild", "manage_channels", "manage_threads")
+
+
+class QuizView(discord.ui.View):
+    """Answer, Skip, and Stop buttons on an active quiz question."""
+
+    def __init__(self, cog: GamesCog, guild_id: int, quiz_round: QuizRound, session: QuizSession | None = None) -> None:
+        """Build buttons for one question and its running quiz."""
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.round = quiz_round
+        self.session = session
+        for index in range(OPTION_COUNT):
+            button = discord.ui.Button(label=LETTERS[index], style=discord.ButtonStyle.primary)
+            button.callback = self._answer_callback(index)
+            self.add_item(button)
+        if session is not None:
+            skip = discord.ui.Button(label=cog._t(guild_id, "skip_button"), style=discord.ButtonStyle.secondary, row=1)
+            skip.callback = self._skip_quiz_round
+            self.add_item(skip)
+            stop = discord.ui.Button(label=cog._t(guild_id, "stop_button"), style=discord.ButtonStyle.danger, row=1)
+            stop.callback = self._stop_quiz
+            self.add_item(stop)
+
+    def _answer_callback(self, index: int) -> Callable[[discord.Interaction], Awaitable[None]]:
+        """Build the interaction callback for an answer option."""
+        async def callback(interaction: discord.Interaction) -> None:
+            """Acknowledge the player's first answer during the active round."""
+            if self.is_finished() or self.round.advance.is_set() or (self.session is not None and self.session.stopped.is_set()):
+                await interaction.response.defer()
+                return
+            first = self.round.answer(interaction.user.id, index, self.cog._now())
+            key = "answered" if first else "already_answered"
+            await interaction.response.send_message(self.cog._t(self.guild_id, key, letter=LETTERS[index]), ephemeral=True)
+
+        return callback
+
+    async def _stop_quiz(self, interaction: discord.Interaction) -> None:
+        """Use the same authorization as the slash command."""
+        await self.cog._request_quiz_stop(interaction, self.session)
+
+    async def _skip_quiz_round(self, interaction: discord.Interaction) -> None:
+        """Close the answer window early for the host or a moderator."""
+        if self.session is None or self.is_finished():
+            await interaction.response.defer()
+            return
+        if not self.cog._may_control_quiz(interaction, self.session):
+            await interaction.response.send_message(self.cog._t(self.guild_id, "skip_not_allowed"), ephemeral=True)
+            return
+        if not self.session.stopped.is_set():
+            self.round.advance.set()
+        await interaction.response.defer()
+
+
+class QuizAgainView(discord.ui.View):
+    """One successful replay with the same options and a new host."""
+
+    def __init__(self, cog: GamesCog, guild: discord.Guild, origin: Any, rounds: int, days: int | None, this_channel: bool) -> None:
+        """Remember the origin and options needed to start the next quiz."""
+        super().__init__(timeout=REPLAY_SECONDS)
+        self.cog = cog
+        self.guild = guild
+        self.origin = origin
+        self.rounds = rounds
+        self.days = days
+        self.this_channel = this_channel
+        self.message: discord.Message | None = None
+        self.pending = False
+        self.done = False
+        button = discord.ui.Button(label=cog._t(guild.id, "again_button"), style=discord.ButtonStyle.success)
+        button.callback = self._play_again
+        self.add_item(button)
+
+    def close(self) -> None:
+        """Disable replay and release the cog's reference to the view."""
+        self.done = True
+        self.stop()
+        self.cog._quiz_replays.discard(self)
+
+    async def _play_again(self, interaction: discord.Interaction) -> None:
+        """Acknowledge first, then try to reserve a quiz for this member."""
+        if self.pending or self.done:
+            await interaction.response.defer()
+            return
+        self.pending = True
+        try:
+            await interaction.response.defer()
+            if self.done:
+                return
+            try:
+                problem = await self.cog.start_game(
+                    "quiz", self.guild, self.origin, interaction.user, self.rounds,
+                    days=self.days, this_channel=self.this_channel,
+                )
+            except Exception:
+                # Leave the button available when admission itself fails.
+                self.cog.logger.exception("Could not start the quiz replay", exc_info=True)
+                problem = self.cog._t(self.guild.id, "failed")
+            if problem is not None:
+                await interaction.followup.send(problem[:2000], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                return
+            self.close()
+            await self._remove_button()
+        finally:
+            self.pending = False
+
+    async def _remove_button(self) -> None:
+        """Take the button off the final message when it is available."""
+        if self.message is not None:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                # The replay is already closed even if its message was deleted or cannot be edited.
+                self.cog.logger.exception("Could not remove the quiz replay button", exc_info=True)
+
+    async def on_timeout(self) -> None:
+        """Expire an unused replay and remove its button."""
+        self.close()
+        await self._remove_button()
+
+
+async def _wait_for_stop(stopper: asyncio.Event | None, seconds: float) -> None:
+    """Wait for the normal delay or return as soon as a stop is requested."""
+    if stopper is None:
+        await asyncio.sleep(seconds)
+    elif not stopper.is_set():
+        try:
+            async with asyncio.timeout(seconds):
+                await stopper.wait()
+        except TimeoutError:
+            return  # The round or pause elapsed normally.
+
+
+async def _wait_for_either(signal: asyncio.Event, stopper: asyncio.Event | None, seconds: float) -> None:
+    """Wait up to the given delay for either quiz event."""
+    if stopper is None:
+        await _wait_for_stop(signal, seconds)
+    elif not (signal.is_set() or stopper.is_set()):
+        async with asyncio.TaskGroup() as waiters:
+            _, pending = await asyncio.wait(
+                (waiters.create_task(signal.wait()), waiters.create_task(stopper.wait())),
+                timeout=seconds, return_when=asyncio.FIRST_COMPLETED,
+            )
+            for waiter in pending:
+                waiter.cancel()
+
+
+class QuizGameMixin:
+    """Quiz implementation used by the games cog's command and offer entry points."""
+
+    async def make_questions(
+        self,
+        guild: discord.Guild,
+        count: int,
+        channel_id: str | None = None,
+        since: float | None = None,
+        here: int | None = None,
+        host_id: int | None = None,
+    ) -> list[QuizQuestion]:
+        """Collect a quiz stream for callers that need a prewritten list.
+
+        Raises:
+            QuotaExhausted: The host ran out of quota before a question was written.
+        """
+        questions: list[QuizQuestion] = []
+        try:
+            async for question in self.question_stream(guild, count, channel_id, since, here, host_id):
+                questions.append(question)
+        except QuotaExhausted:
+            if not questions:
+                raise
+            # A prewritten quiz can still play its collected questions.
+            self.logger.exception("Quiz writer ran out of quota after collecting questions", exc_info=True)
+        return questions
+
+    async def question_stream(
+        self,
+        guild: discord.Guild,
+        count: int,
+        channel_id: str | None = None,
+        since: float | None = None,
+        here: int | None = None,
+        host_id: int | None = None,
+        *,
+        stopper: asyncio.Event | None = None,
+    ) -> AsyncGenerator[QuizQuestion, None]:
+        """Yield unique questions as model replies arrive from eligible memories.
+
+        Args:
+            guild: Server whose memories may be sampled.
+            count: Number of questions requested, capped at the quiz maximum.
+            channel_id: Restrict sampling to this channel, if specified.
+            since: Earliest memory timestamp, if specified.
+            here: Origin channel whose memories may be shown to its own audience.
+            host_id: Member to charge for model attempts.
+            stopper: Signal that ends generation, including any quota wait.
+
+        Yields:
+            A grounded question with a new question text and correct answer.
+
+        Raises:
+            QuotaExhausted: The host's quota requires a wait beyond the quiz limit.
+        """
+        store, orchestrator = self._memory_store(), getattr(self.bot, "orchestrator", None)
+        count = min(count, MAX_QUIZ_ROUNDS)
+        if store is None or orchestrator is None or count <= 0 or (stopper is not None and stopper.is_set()):
+            return
+        memories = await store.sample_memories(
+            str(guild.id), count * CANDIDATES_PER_QUESTION, channel_id=channel_id, since=since,
+        )
+        hidden = list(self.store.optouts(guild.id))
+        contents: set[str] = set()
+        candidates = []
+        for memory in memories:
+            metadata = memory.metadata or {}
+            content = normalise_quiz_text(memory.content)
+            if content in contents or not usable_memory(metadata, memory.content, hidden):
+                continue
+            if self._may_show(guild, metadata.get("channel_id"), here):
+                contents.add(content)
+                candidates.append(memory)
+
+        charge = self._charge(host_id, guild.id)
+        out_of_quota: QuotaExhausted | None = None
+        quota_ended = asyncio.Event()
+        accepted_questions: dict[str, str] = {}
+        answers: set[str] = set()
+
+        def writing_allowed() -> bool:
+            """Return whether another model attempt may start."""
+            return not quota_ended.is_set() and (stopper is None or not stopper.is_set())
+
+        async def one(memory: Any) -> QuizQuestion | None:
+            """Write and validate a candidate with the bot-wide model limit."""
+            nonlocal out_of_quota
+            while writing_allowed():
+                try:
+                    async with self.limits.model_slots:
+                        if not writing_allowed():
+                            return None
+                        reply = await write_question(
+                            orchestrator, str(guild.id), memory.content, charge, avoid=tuple(accepted_questions.values()),
+                        )
+                except QuotaExhausted as error:
+                    retry_after = error.retry_after
+                    if retry_after > QUOTA_WAIT_LIMIT_SECONDS:
+                        if out_of_quota is None:
+                            out_of_quota = error
+                            quota_ended.set()
+                        return None
+                    # The slot has been released, and an invalid zero delay must not spin.
+                    await _wait_for_either(quota_ended, stopper, retry_after if retry_after > 0 else 0.1)
+                else:
+                    return parse_question(reply, memory.content, memory.metadata or {}) if reply else None
+            return None
+
+        while candidates and len(accepted_questions) < count and writing_allowed():
+            size = min(MAX_MODEL_CALLS, count - len(accepted_questions))
+            batch, candidates = candidates[:size], candidates[size:]
+            tasks = [asyncio.create_task(one(memory)) for memory in batch]
+            try:
+                for finished in asyncio.as_completed(tasks):
+                    question = await finished
+                    if stopper is not None and stopper.is_set():
+                        return
+                    if question is None:
+                        continue
+                    text = normalise_quiz_text(question.question)
+                    answer = normalise_quiz_text(question.options[question.answer])
+                    if text not in accepted_questions and answer not in answers:
+                        accepted_questions[text] = question.question
+                        answers.add(answer)
+                        yield question
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                # Drain the batch on failure or when the consumer stops reading.
+                for result in await asyncio.gather(*tasks, return_exceptions=True):
+                    if isinstance(result, Exception):
+                        # A sibling reply may have failed while the batch was closing.
+                        self.logger.error("A quiz candidate failed", exception=result, exc_info=True)
+        if out_of_quota is not None:
+            raise out_of_quota
+
+    @staticmethod
+    def _may_show(guild: discord.Guild, channel_id: Any, here: int | None) -> bool:
+        """Whether a memory from ``channel_id`` may be shown in channel ``here``."""
+        try:
+            channel_id = int(channel_id)
+        except (TypeError, ValueError):
+            return False
+        if here is not None and channel_id == here:
+            return True
+        return audience_can_read(guild.get_channel_or_thread(channel_id))
+
+    # ------------------------------------------------------------ layout
+    def question_embed(self, guild_id: int, number: int, total: int, question: QuizQuestion) -> discord.Embed:
+        """Render a question with a Discord-native countdown."""
+        countdown = self._t(guild_id, "question_countdown", time=f"<t:{int(self._now() + self.answer_seconds)}:R>")
+        options = "\n".join(f"**{LETTERS[i]}.** {option}" for i, option in enumerate(question.options))
+        embed = discord.Embed(
+            title=self._t(guild_id, "question_title", number=number, total=total),
+            description=f"{question.question}\n\n{options}\n\n{countdown}",
+        )
+        embed.set_footer(text=self._t(guild_id, "question_footer", seconds=int(self.answer_seconds)))
+        return embed
+
+    def answer_embed(
+        self, guild: discord.Guild, number: int, total: int, quiz_round: QuizRound, scoreboard: QuizScoreboard,
+        *, interrupted: bool = False,
+    ) -> discord.Embed:
+        """Reveal the correct answer and show the current standings."""
+        question = quiz_round.question
+        correct = {} if interrupted else quiz_round.points()
+        options = "\n".join(
+            f"{'✅' if i == question.answer else '▫️'} **{LETTERS[i]}.** {option}" for i, option in enumerate(question.options)
+        )
+        embed = discord.Embed(
+            title=self._t(guild.id, "question_title", number=number, total=total),
+            description=f"{question.question}\n\n{options}",
+        )
+        result = (
+            self._t(guild.id, "correct_count", count=len(correct), answered=len(quiz_round.answers))
+            if correct
+            else self._t(guild.id, "nobody_correct")
+        )
+        if interrupted:
+            result = self._t(guild.id, "round_stopped")
+        embed.add_field(name=self._t(guild.id, "result"), value=result, inline=False)
+        source = self.source_text(guild.id, question)
+        if source:
+            embed.add_field(name=self._t(guild.id, "source"), value=source[:1024], inline=False)
+        standings = self.standings_text(scoreboard)
+        if standings:
+            embed.add_field(name=self._t(guild.id, "standings"), value=standings, inline=False)
+        return embed
+
+    def source_text(self, guild_id: int, question: QuizQuestion) -> str:
+        """Format the source channel, date, and link when present."""
+        parts = []
+        if question.channel_id:
+            parts.append(f"<#{question.channel_id}>")
+        if question.timestamp:
+            parts.append(f"<t:{int(question.timestamp)}:D>")
+        if question.jump_url:
+            parts.append(f"[{self._t(guild_id, 'source_link')}]({question.jump_url})")
+        return " · ".join(parts)
+
+    @staticmethod
+    def standings_text(scoreboard: QuizScoreboard) -> str:
+        """Format the top five players and their points."""
+        medals = ["🥇", "🥈", "🥉"]
+        return "\n".join(
+            f"{medals[i] if i < len(medals) else f'`#{i + 1}`'} <@{user_id}> · {points:,}"
+            for i, (user_id, points) in enumerate(scoreboard.standings())
+        )
+
+    async def run_quiz(
+        self, channel: Any, guild: discord.Guild, questions: QuestionFeed | list[QuizQuestion], *,
+        here: int | None = None, session: QuizSession | None = None, replay: QuizAgainView | None = None,
+    ) -> QuizScoreboard:
+        """Play questions from a feed or a list and save scores from completed rounds.
+
+        Args:
+            channel: Channel or thread where questions are posted.
+            guild: Server the quiz belongs to.
+            questions: Feed owned by this quiz, or prewritten questions to play.
+            here: Channel whose memories may be shown in the playing channel.
+            session: Host and stop signal for a hosted quiz.
+            replay: Button to include on the final results once a question has been posted.
+
+        Returns:
+            The scoreboard for this quiz.
+        """
+        feed = questions if isinstance(questions, QuestionFeed) else QuestionFeed(questions)
+        requested = feed.target
+        stop = session.stopped if session is not None else None
+        origin_id = channel.id if here is None else here
+        scoreboard = QuizScoreboard()
+        participants: set[int] = set()
+        quiet = discord.AllowedMentions.none()
+        try:
+            while (question := await feed.next(stop)) is not None:
+                if stop is not None and stop.is_set():
+                    break
+                if not self._may_show(guild, question.channel_id, origin_id):
+                    # A channel's audience may have changed since this question was written.
+                    feed.target -= 1
+                    continue
+                number = feed.played + 1
+                quiz_round = QuizRound(question=question, started_at=self._now(), returning_players=frozenset(participants))
+                view = QuizView(self, guild.id, quiz_round, session)
+                try:
+                    message = await channel.send(
+                        embed=self.question_embed(guild.id, number, feed.target, question),
+                        view=view, allowed_mentions=quiet,
+                    )
+                    feed.played = number
+                    quiz_round.started_at = self._now()
+                    await _wait_for_either(quiz_round.advance, stop, self.answer_seconds)
+                finally:
+                    view.stop()
+                # A normal early close recorded before a Stop still earns points.
+                interrupted = stop is not None and stop.is_set() and not quiz_round.advance.is_set()
+                if interrupted:
+                    await feed.close()
+                else:
+                    scoreboard.add(quiz_round.points())
+                    participants.update(quiz_round.answers)
+                await message.edit(
+                    embed=self.answer_embed(guild, number, feed.target, quiz_round, scoreboard, interrupted=interrupted),
+                    view=None, allowed_mentions=quiet,
+                )
+                if interrupted:
+                    break
+                if number < feed.target:
+                    await _wait_for_stop(stop, self.pause_seconds)
+        finally:
+            await feed.close()
+            if scoreboard.totals:
+                self.store.add_game_scores(guild.id, "quiz", scoreboard.totals, self._now())
+
+        await self._send_quiz_results(channel, guild.id, feed, requested, scoreboard, session, replay)
+        return scoreboard
+
+    async def _send_quiz_results(
+        self, channel: Any, guild_id: int, feed: QuestionFeed, requested: int, scoreboard: QuizScoreboard,
+        session: QuizSession | None, replay: QuizAgainView | None,
+    ) -> None:
+        """Report the quiz outcome, with an optional replay after visible play."""
+        quota_text = None
+        if isinstance(feed.error, QuotaExhausted):
+            quota_text = self._quota_text(guild_id, feed.error)
+        elif feed.error is not None:
+            raise feed.error
+
+        quiet = discord.AllowedMentions.none()
+        stopper_id = session.stopped_by if session is not None else None
+        if feed.played == 0 and stopper_id is None:
+            await channel.send((quota_text or self._t(guild_id, "no_memories"))[:2000], allowed_mentions=quiet)
+            return
+
+        title = (
+            self._t(guild_id, "stopped_title", user=f"<@{stopper_id}>")
+            if stopper_id is not None else self._t(guild_id, "final_title")
+        )
+        notes = [self.standings_text(scoreboard) or self._t(guild_id, "final_none")]
+        if quota_text:
+            notes.append(quota_text)
+        if stopper_id is None and feed.played < requested:
+            notes.append(self._t(guild_id, "final_short", count=feed.played, total=requested))
+        final = discord.Embed(title=title, description="\n\n".join(notes)[:4096])
+        if replay is None or feed.played == 0:
+            await channel.send(embed=final, allowed_mentions=quiet)
+        else:
+            self._quiz_replays.add(replay)
+            try:
+                replay.message = await channel.send(embed=final, view=replay, allowed_mentions=quiet)
+            except BaseException:
+                # Never retain a view if sending its message failed or was cancelled.
+                replay.close()
+                raise
+
+    def _may_control_quiz(self, interaction: discord.Interaction, session: QuizSession) -> bool:
+        """Check whether a user may skip or stop the quiz in this channel."""
+        user = interaction.user
+        if user.id == session.host_id:
+            return True
+        try:
+            permissions = interaction.channel.permissions_for(user)
+            return any(getattr(permissions, name, False) for name in QUIZ_CONTROL_PERMISSIONS)
+        except Exception:
+            # A failed permission check cannot authorize someone other than the host.
+            self.logger.exception("Could not check quiz control permissions", exc_info=True)
+            return False
+
+    async def _request_quiz_stop(
+        self, interaction: discord.Interaction, session: QuizSession | None, *, confirm: bool = False,
+    ) -> None:
+        """Stop the quiz for its host or a moderator with permission in this channel."""
+        if session is None:
+            await interaction.response.send_message(self._t(interaction.guild_id, "stop_none"), ephemeral=True)
+            return
+        if not self._may_control_quiz(interaction, session):
+            await interaction.response.send_message(self._t(interaction.guild_id, "stop_not_allowed"), ephemeral=True)
+            return
+        session.request_stop(interaction.user.id)
+        if confirm:
+            await interaction.response.send_message(self._t(interaction.guild_id, "stop_requested"), ephemeral=True)
+        else:
+            await interaction.response.defer()
+
+    def _missing_quiz_permissions(self, guild: discord.Guild, channel: Any, required: tuple[str, ...]) -> str:
+        """List missing bot permissions by their localized display names."""
+        member = getattr(guild, "me", None)
+        if member is None:
+            return ""
+        try:
+            permissions = channel.permissions_for(member)
+        except Exception:
+            # Report which permissions need checking when Discord cannot resolve them.
+            self.logger.exception("Could not check the bot's quiz permissions", exc_info=True)
+            permissions = None
+        return ", ".join(self._t(guild.id, f"perm_{name}") for name in required if not getattr(permissions, name, False))
+
+    async def _quiz_channel(self, guild: discord.Guild, origin: Any, host: discord.Member) -> Any:
+        """Create a public quiz thread or explain why play will stay in the origin."""
+        if isinstance(origin, discord.Thread) or getattr(origin, "type", None) in THREAD_TYPES:
+            return origin
+
+        note = self._t(guild.id, "thread_failed")
+        if isinstance(origin, discord.TextChannel):
+            missing = self._missing_quiz_permissions(guild, origin, ("create_public_threads", "send_messages_in_threads"))
+            if missing:
+                note = self._t(guild.id, "thread_no_permission", permissions=missing)
+            else:
+                # Neutralize any mention-like syntax in the host's display name.
+                name = discord.utils.escape_mentions(host.display_name.replace("<", "‹"))
+                try:
+                    thread = await origin.create_thread(
+                        name=self._t(guild.id, "thread_name", user=name)[:100],
+                        auto_archive_duration=60, type=discord.ChannelType.public_thread,
+                    )
+                except discord.HTTPException:
+                    # Play in the origin if Discord rejects thread creation.
+                    self.logger.exception("Could not create a quiz thread", exc_info=True)
+                else:
+                    if thread.id not in self.limits.running:
+                        return thread
+        await origin.send(note[:2000], allowed_mentions=discord.AllowedMentions.none())
+        return origin
+
+    async def _notify_quiz_forbidden(self, guild_id: int, origin: Any, host: discord.Member) -> None:
+        """Explain a lost permission in the origin, or privately if it is inaccessible."""
+        text = self._t(guild_id, "forbidden_midgame")[:2000]
+        quiet = discord.AllowedMentions.none()
+        try:
+            await origin.send(text, allowed_mentions=quiet)
+        except discord.HTTPException:
+            # The origin is inaccessible, so try contacting the host directly.
+            self.logger.exception("Could not notify the quiz origin about lost permissions", exc_info=True)
+            try:
+                await host.send(text, allowed_mentions=quiet)
+            except discord.HTTPException:
+                # Claims still have to be released when the host cannot receive DMs.
+                self.logger.exception("Could not notify the quiz host about lost permissions", exc_info=True)
+
+    async def _play_quiz(
+        self, guild: discord.Guild, channel: Any, host: discord.Member, rounds: int, days: int | None,
+        this_channel: bool, announce: Callable[..., Awaitable[Any]],
+    ) -> None:
+        """Run an admitted quiz and release both channel claims when it ends."""
+        quiet = discord.AllowedMentions.none()
+        playing = channel
+        try:
+            session = self._quizzes[channel.id]
+            await announce(self._t(guild.id, "preparing", user=host.mention, rounds=rounds), allowed_mentions=quiet)
+            if not session.stopped.is_set():
+                playing = await self._quiz_channel(guild, channel, host)
+            if playing.id != channel.id:
+                self.limits.running.add(playing.id)
+                self._quizzes[playing.id] = session
+                await playing.send(self._t(guild.id, "thread_intro")[:2000], allowed_mentions=quiet)
+            since = self._now() - days * 86400 if days else None
+            stream = self.question_stream(
+                guild, rounds, str(channel.id) if this_channel else None, since, here=channel.id, host_id=host.id,
+                stopper=session.stopped,
+            )
+            replay = QuizAgainView(self, guild, channel, rounds, days, this_channel)
+            await self.run_quiz(
+                playing, guild, QuestionFeed(stream, target=rounds), here=channel.id, session=session, replay=replay,
+            )
+        except discord.Forbidden:
+            # Report the permission loss in user-facing terms without exposing Discord's error.
+            self.logger.exception("Discord refused a quiz operation", exc_info=True)
+            await self._notify_quiz_forbidden(guild.id, channel, host)
+        except Exception as error:
+            # Let other games proceed and tell the players the quiz could not continue.
+            self.logger.exception("The quiz failed", exc_info=True)
+            await func.report_error(error, "games: quiz")
+            try:
+                await playing.send(self._t(guild.id, "failed")[:2000], allowed_mentions=quiet)
+            except discord.HTTPException:
+                # A deleted or inaccessible channel cannot receive the failure notice.
+                self.logger.exception("Could not send the quiz failure notice", exc_info=True)
+        finally:
+            if playing.id != channel.id:
+                self.limits.running.discard(playing.id)
+                self._quizzes.pop(playing.id, None)
+            self._quizzes.pop(channel.id, None)
+            self._release_at(channel.id, host.id)
