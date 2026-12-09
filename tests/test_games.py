@@ -13,7 +13,7 @@ import pytest
 
 from cogs.community_lib.store import CommunityStore
 from cogs.games import GamesCog
-from cogs.games_lib.quiz import BASE_POINTS, QuizQuestion, QuizRound, QuizScoreboard, parse_question, points_for, usable_memory
+from cogs.games_lib.quiz import BASE_POINTS, STREAK_CAP, STREAK_POINTS, QuizQuestion, QuizRound, QuizScoreboard, parse_question, points_for, usable_memory
 
 ROOT = Path(__file__).resolve().parents[1]
 GUILD_ID = 42
@@ -226,17 +226,18 @@ async def test_a_quiz_shows_answers_with_sources_and_records_points(cog: GamesCo
 
     board = await cog.run_quiz(channel, guild, [question, question])
 
-    assert board.totals == {10: 2 * points_for(2)}
+    assert board.totals == {10: 2 * points_for(2) + STREAK_POINTS}
     first, second, final = channel.sent
     answer_embed = first.edits[0][0]
     fields = {field.name: field.value for field in answer_embed.fields}
-    assert fields["result|"] == "correct_count|answered=2|count=1"
+    assert fields["result|"] == "correct_rate|answered=2|count=1|rate=50"
     assert fields["source|"] == "<#500> · <t:1761400000:D> · [source_link|](https://discord.com/channels/42/500/1)"
     assert fields["standings|"] == f"🥇 <@10> · {points_for(2):,}"
     assert "✅ **A.** 豬豬拉麵" in answer_embed.description
     assert first.edits[0][1] is None  # buttons removed
     assert final.embed.title == "final_title|"
-    assert store.game_points(GUILD_ID) == [(10, 2 * points_for(2))]
+    assert store.game_points(GUILD_ID) == [(10, 2 * points_for(2) + STREAK_POINTS)]
+    assert final.embed.description.endswith("mvp_line|correct=2|points=2,000|streak=2|user=<@10>")
 
 
 @pytest.mark.parametrize("folder", ["en_US", "zh_TW", "zh_CN", "ja_JP"])
@@ -1102,3 +1103,51 @@ async def test_only_the_host_or_a_channel_moderator_can_stop(cog: GamesCog, perm
         assert session.stopped.is_set() and session.stopped_by == 11
     await GamesCog.stop.callback(cog, _quiz_interaction(channel))
     assert session.stopped_by == (11 if permission else 10)
+
+
+# ------------------------------------------------------------------ accuracy, streaks, early close, weekly board
+def _round(answers: dict, expected: set | None = None) -> QuizRound:
+    question = QuizQuestion(question="q", options=["a", "b", "c", "d"], answer=0)
+    quiz_round = QuizRound(question=question, started_at=0.0, expected=expected or set())
+    for user_id, option in answers.items():
+        quiz_round.answer(user_id, option, 1.0)
+    return quiz_round
+
+
+def test_accuracy_is_the_share_of_correct_answers() -> None:
+    assert _round({}).accuracy() is None
+    assert _round({1: 0, 2: 1, 3: 0, 4: 2}).accuracy() == 50
+
+
+def test_consecutive_correct_answers_add_a_capped_bonus_and_a_miss_resets_it() -> None:
+    board = QuizScoreboard()
+    gains = [board.record(_round({1: 0}))[1] for _ in range(STREAK_CAP + 2)]
+    base = points_for(1)
+    assert gains == [base + STREAK_POINTS * min(i, STREAK_CAP) for i in range(STREAK_CAP + 2)]
+    board.record(_round({1: 1}))
+    assert board.streaks[1] == 0 and board.best_streaks[1] == STREAK_CAP + 2
+    board.record(_round({}))  # not answering also resets, and nobody else is scored
+    assert board.record(_round({1: 0}))[1] == base
+
+
+def test_mvp_is_the_top_scorer_and_none_when_nobody_scored() -> None:
+    board = QuizScoreboard()
+    assert board.mvp() is None
+    board.record(_round({1: 1, 2: 0}))
+    assert board.mvp() == 2
+
+
+def test_a_round_closes_early_once_every_earlier_player_has_answered() -> None:
+    quiz_round = _round({1: 0}, expected={1, 2})
+    assert not quiz_round.closed.is_set()
+    quiz_round.answer(2, 1, 2.0)
+    assert quiz_round.closed.is_set()
+    assert not _round({1: 0}).closed.is_set()  # first question: nobody is expected yet
+
+
+def test_the_weekly_quiz_ranking_skips_games_from_non_public_channels(store: CommunityStore) -> None:
+    store.add_game_scores(GUILD_ID, "quiz", {1: 100}, 10.0)
+    store.add_game_scores(GUILD_ID, "quiz", {2: 900}, 11.0, public=False)
+    store.add_game_scores(GUILD_ID, "chain", {3: 500}, 12.0)
+    assert store.game_points(GUILD_ID, game="quiz", public_only=True) == [(1, 100)]
+    assert store.game_points(GUILD_ID, game="quiz") == [(2, 900), (1, 100)]

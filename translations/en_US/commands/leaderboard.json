@@ -30,6 +30,9 @@
         "title_games_week": "🎮 **Most game points this week**",
         "title_games_month": "🎮 **Most game points this month**",
         "title_games_all": "🎮 **Most game points of all time**",
+        "title_quiz_week": "🧠 **Most quiz points this week**",
+        "title_quiz_month": "🧠 **Most quiz points this month**",
+        "title_quiz_all": "🧠 **Most quiz points of all time**",
         "value_points": "{count} points"
     },
     "achievements": {

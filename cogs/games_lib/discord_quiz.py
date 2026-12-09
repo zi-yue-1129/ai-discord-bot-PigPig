@@ -54,6 +54,9 @@ class QuizView(discord.ui.View):
             stop = discord.ui.Button(label=cog._t(guild_id, "stop_button"), style=discord.ButtonStyle.danger)
             stop.callback = self._stop_quiz
             self.add_item(stop)
+            skip = discord.ui.Button(label=cog._t(guild_id, "skip_button"), style=discord.ButtonStyle.secondary)
+            skip.callback = self._skip_countdown
+            self.add_item(skip)
 
     def _answer_callback(self, index: int) -> Callable[[discord.Interaction], Awaitable[None]]:
         """Build the interaction callback for an answer option."""
@@ -67,6 +70,14 @@ class QuizView(discord.ui.View):
             await interaction.response.send_message(self.cog._t(self.guild_id, key, letter=LETTERS[index]), ephemeral=True)
 
         return callback
+
+    async def _skip_countdown(self, interaction: discord.Interaction) -> None:
+        """Let the host end this question's countdown now."""
+        if self.session is None or interaction.user.id != self.session.host_id:
+            await interaction.response.send_message(self.cog._t(self.guild_id, "skip_not_allowed"), ephemeral=True)
+            return
+        self.round.closed.set()
+        await interaction.response.defer()
 
     async def _stop_quiz(self, interaction: discord.Interaction) -> None:
         """Use the same authorization as the slash command."""
@@ -150,6 +161,19 @@ async def _wait_for_stop(stopper: asyncio.Event | None, seconds: float) -> None:
                 await stopper.wait()
         except TimeoutError:
             return  # The round or pause elapsed normally.
+
+
+async def _wait_round(stopper: asyncio.Event | None, closed: asyncio.Event, seconds: float) -> None:
+    """Wait for the deadline, a stop request, or the round closing early."""
+    waits = [asyncio.create_task(closed.wait())]
+    if stopper is not None:
+        waits.append(asyncio.create_task(stopper.wait()))
+    try:
+        await asyncio.wait(waits, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in waits:
+            task.cancel()
+        await asyncio.gather(*waits, return_exceptions=True)
 
 
 class QuizGameMixin:
@@ -301,7 +325,10 @@ class QuizGameMixin:
     ) -> discord.Embed:
         """Reveal the correct answer and show the current standings."""
         question = quiz_round.question
-        correct = {} if interrupted else quiz_round.points()
+        if interrupted:
+            correct = {}
+        else:
+            correct = quiz_round.awarded if quiz_round.awarded is not None else quiz_round.points()
         options = "\n".join(
             f"{'✅' if i == question.answer else '▫️'} **{LETTERS[i]}.** {option}" for i, option in enumerate(question.options)
         )
@@ -310,7 +337,10 @@ class QuizGameMixin:
             description=f"{question.question}\n\n{options}",
         )
         result = (
-            self._t(guild.id, "correct_count", count=len(correct), answered=len(quiz_round.answers))
+            self._t(
+                guild.id, "correct_rate", count=len(correct), answered=len(quiz_round.answers),
+                rate=quiz_round.accuracy(),
+            )
             if correct
             else self._t(guild.id, "nobody_correct")
         )
@@ -342,6 +372,7 @@ class QuizGameMixin:
         medals = ["🥇", "🥈", "🥉"]
         return "\n".join(
             f"{medals[i] if i < len(medals) else f'`#{i + 1}`'} <@{user_id}> · {points:,}"
+            + (f" 🔥{scoreboard.streaks[user_id]}" if scoreboard.streaks.get(user_id, 0) >= 2 else "")
             for i, (user_id, points) in enumerate(scoreboard.standings())
         )
 
@@ -377,7 +408,7 @@ class QuizGameMixin:
                     feed.target -= 1
                     continue
                 number = feed.played + 1
-                quiz_round = QuizRound(question=question, started_at=self._now())
+                quiz_round = QuizRound(question=question, started_at=self._now(), expected=set(scoreboard.players))
                 view = QuizView(self, guild.id, quiz_round, session)
                 try:
                     message = await channel.send(
@@ -386,14 +417,14 @@ class QuizGameMixin:
                     )
                     feed.played = number
                     quiz_round.started_at = self._now()
-                    await _wait_for_stop(stop, self.answer_seconds)
+                    await _wait_round(stop, quiz_round.closed, self.answer_seconds)
                 finally:
                     view.stop()
                 interrupted = stop is not None and stop.is_set()
                 if interrupted:
                     await feed.close()
                 else:
-                    scoreboard.add(quiz_round.points())
+                    scoreboard.record(quiz_round)
                 await message.edit(
                     embed=self.answer_embed(guild, number, feed.target, quiz_round, scoreboard, interrupted=interrupted),
                     view=None, allowed_mentions=quiet,
@@ -405,7 +436,9 @@ class QuizGameMixin:
         finally:
             await feed.close()
             if scoreboard.totals:
-                self.store.add_game_scores(guild.id, "quiz", scoreboard.totals, self._now())
+                # Only quizzes everyone could read count towards the public weekly ranking.
+                public = audience_can_read(channel)
+                self.store.add_game_scores(guild.id, "quiz", scoreboard.totals, self._now(), public=public)
 
         await self._send_quiz_results(channel, guild.id, feed, requested, scoreboard, session, replay)
         return scoreboard
@@ -432,6 +465,12 @@ class QuizGameMixin:
             if stopper_id is not None else self._t(guild_id, "final_title")
         )
         notes = [self.standings_text(scoreboard) or self._t(guild_id, "final_none")]
+        mvp = scoreboard.mvp() if stopper_id is None else None
+        if mvp is not None:
+            notes.append(self._t(
+                guild_id, "mvp_line", user=f"<@{mvp}>", points=f"{scoreboard.totals[mvp]:,}",
+                correct=scoreboard.correct.get(mvp, 0), streak=scoreboard.best_streaks.get(mvp, 0),
+            ))
         if quota_text:
             notes.append(quota_text)
         if stopper_id is None and feed.played < requested:
