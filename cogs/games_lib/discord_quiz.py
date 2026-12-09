@@ -89,11 +89,31 @@ class QuizView(discord.ui.View):
         await interaction.response.defer()
 
 
-class QuizAgainView(discord.ui.View):
-    """One successful replay with the same options and a new host."""
+class StopView(discord.ui.View):
+    """A Stop button for a running word chain or guess the song game."""
 
-    def __init__(self, cog: GamesCog, guild: discord.Guild, origin: Any, rounds: int, days: int | None, this_channel: bool) -> None:
-        """Remember the origin and options needed to start the next quiz."""
+    def __init__(self, cog: GamesCog, guild_id: int, session: QuizSession) -> None:
+        """Build the button for one running game."""
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.session = session
+        stop = discord.ui.Button(label=cog._t(guild_id, "stop_button"), style=discord.ButtonStyle.danger)
+        stop.callback = self._stop
+        self.add_item(stop)
+
+    async def _stop(self, interaction: discord.Interaction) -> None:
+        """Use the same authorization as the slash command."""
+        await self.cog._request_quiz_stop(interaction, self.session)
+
+
+class QuizAgainView(discord.ui.View):
+    """One successful replay of a game with the same options and a new host (whoever presses the button)."""
+
+    def __init__(
+        self, cog: GamesCog, guild: discord.Guild, origin: Any, rounds: int, days: int | None, this_channel: bool,
+        game: str = "quiz", homophones: bool = False,
+    ) -> None:
+        """Remember the origin and options needed to start the next game."""
         super().__init__(timeout=REPLAY_SECONDS)
         self.cog = cog
         self.guild = guild
@@ -101,6 +121,8 @@ class QuizAgainView(discord.ui.View):
         self.rounds = rounds
         self.days = days
         self.this_channel = this_channel
+        self.game = game
+        self.homophones = homophones
         self.message: discord.Message | None = None
         self.pending = False
         self.done = False
@@ -126,12 +148,12 @@ class QuizAgainView(discord.ui.View):
                 return
             try:
                 problem = await self.cog.start_game(
-                    "quiz", self.guild, self.origin, interaction.user, self.rounds,
-                    days=self.days, this_channel=self.this_channel,
+                    self.game, self.guild, self.origin, interaction.user, self.rounds,
+                    homophones=self.homophones, days=self.days, this_channel=self.this_channel,
                 )
             except Exception:
                 # Leave the button available when admission itself fails.
-                self.cog.logger.exception("Could not start the quiz replay", exc_info=True)
+                self.cog.logger.exception("Could not start the game replay", exc_info=True)
                 problem = self.cog._t(self.guild.id, "failed")
             if problem is not None:
                 await interaction.followup.send(problem[:2000], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
@@ -503,16 +525,21 @@ class QuizGameMixin:
         if stopper_id is None and feed.played < requested:
             notes.append(self._t(guild_id, "final_short", count=feed.played, total=requested))
         final = discord.Embed(title=title, description="\n\n".join(notes)[:4096])
-        if replay is None or feed.played == 0:
-            await channel.send(embed=final, allowed_mentions=quiet)
-        else:
-            self._quiz_replays.add(replay)
-            try:
-                replay.message = await channel.send(embed=final, view=replay, allowed_mentions=quiet)
-            except BaseException:
-                # Never retain a view if sending its message failed or was cancelled.
-                replay.close()
-                raise
+        await self._post_final(channel, final, replay if feed.played else None)
+
+    async def _post_final(self, channel: Any, embed: discord.Embed, replay: QuizAgainView | None) -> None:
+        """Post a game's final embed, with the play-again button when there is one."""
+        quiet = discord.AllowedMentions.none()
+        if replay is None:
+            await channel.send(embed=embed, allowed_mentions=quiet)
+            return
+        self._quiz_replays.add(replay)
+        try:
+            replay.message = await channel.send(embed=embed, view=replay, allowed_mentions=quiet)
+        except BaseException:
+            # Never retain a view if sending its message failed or was cancelled.
+            replay.close()
+            raise
 
     def _may_control_quiz(self, interaction: discord.Interaction, session: QuizSession) -> bool:
         """Check whether a user may skip or stop the quiz in this channel."""
@@ -530,18 +557,37 @@ class QuizGameMixin:
     async def _request_quiz_stop(
         self, interaction: discord.Interaction, session: QuizSession | None, *, confirm: bool = False,
     ) -> None:
-        """Stop the quiz for its host or a moderator with permission in this channel."""
+        """Stop a running game for its host or a moderator with permission in this channel."""
         if session is None:
             await interaction.response.send_message(self._t(interaction.guild_id, "stop_none"), ephemeral=True)
             return
         if not self._may_control_quiz(interaction, session):
-            await interaction.response.send_message(self._t(interaction.guild_id, "stop_not_allowed"), ephemeral=True)
+            await interaction.response.send_message(
+                self._game_text(interaction.guild_id, "stop_not_allowed", session.game), ephemeral=True,
+            )
             return
         session.request_stop(interaction.user.id)
         if confirm:
-            await interaction.response.send_message(self._t(interaction.guild_id, "stop_requested"), ephemeral=True)
+            await interaction.response.send_message(
+                self._game_text(interaction.guild_id, "stop_requested", session.game), ephemeral=True,
+            )
         else:
             await interaction.response.defer()
+
+    def _game_text(self, guild_id: Any, key: str, game: str, **kwargs: Any) -> str:
+        """A text about a game: the quiz has its own wording, the other games share ``<key>_game``."""
+        if game == "quiz":
+            return self._t(guild_id, key, **kwargs)
+        return self._t(guild_id, f"{key}_game", game=self._t(guild_id, f"name_{game}"), **kwargs)
+
+    def _game_permission_problem(self, guild: discord.Guild, channel: Any, game: str) -> str | None:
+        """The text naming the permissions the bot lacks to run ``game`` in ``channel``, or None."""
+        in_thread = isinstance(channel, discord.Thread) or getattr(channel, "type", None) in THREAD_TYPES
+        send = "send_messages_in_threads" if in_thread else "send_messages"
+        missing = self._missing_quiz_permissions(guild, channel, ("view_channel", send, "embed_links"))
+        if not missing:
+            return None
+        return self._game_text(guild.id, "missing_permissions", game, permissions=missing)[:2000]
 
     def _missing_quiz_permissions(self, guild: discord.Guild, channel: Any, required: tuple[str, ...]) -> str:
         """List missing bot permissions by their localized display names."""
@@ -556,47 +602,73 @@ class QuizGameMixin:
             permissions = None
         return ", ".join(self._t(guild.id, f"perm_{name}") for name in required if not getattr(permissions, name, False))
 
-    async def _quiz_channel(self, guild: discord.Guild, origin: Any, host: discord.Member) -> Any:
-        """Create a public quiz thread or explain why play will stay in the origin."""
+    async def _quiz_channel(self, guild: discord.Guild, origin: Any, host: discord.Member, game: str = "quiz") -> Any:
+        """Create a public game thread or explain why play will stay in the origin."""
         if isinstance(origin, discord.Thread) or getattr(origin, "type", None) in THREAD_TYPES:
             return origin
 
-        note = self._t(guild.id, "thread_failed")
+        note = self._game_text(guild.id, "thread_failed", game)
         if isinstance(origin, discord.TextChannel):
             missing = self._missing_quiz_permissions(guild, origin, ("create_public_threads", "send_messages_in_threads"))
             if missing:
-                note = self._t(guild.id, "thread_no_permission", permissions=missing)
+                note = self._game_text(guild.id, "thread_no_permission", game, permissions=missing)
             else:
                 # Neutralize any mention-like syntax in the host's display name.
                 name = discord.utils.escape_mentions(host.display_name.replace("<", "‹"))
                 try:
                     thread = await origin.create_thread(
-                        name=self._t(guild.id, "thread_name", user=name)[:100],
+                        name=self._game_text(guild.id, "thread_name", game, user=name)[:100],
                         auto_archive_duration=60, type=discord.ChannelType.public_thread,
                     )
                 except discord.HTTPException:
                     # Play in the origin if Discord rejects thread creation.
-                    self.logger.exception("Could not create a quiz thread", exc_info=True)
+                    self.logger.exception("Could not create a game thread", exc_info=True)
                 else:
                     if thread.id not in self.limits.running:
                         return thread
         await origin.send(note[:2000], allowed_mentions=discord.AllowedMentions.none())
         return origin
 
-    async def _notify_quiz_forbidden(self, guild_id: int, origin: Any, host: discord.Member) -> None:
+    async def _enter_game_channel(self, guild: discord.Guild, channel: Any, host: discord.Member, session: QuizSession) -> Any:
+        """Move a game into its own thread (when it can open one) and return where it plays.
+
+        The thread is reserved and recorded on ``session`` before anything is posted in it, so
+        ``_leave_game_channel`` frees it even when that post fails.
+        """
+        playing = channel
+        if not session.stopped.is_set():
+            playing = await self._quiz_channel(guild, channel, host, session.game)
+        if playing.id != channel.id:
+            self.limits.running.add(playing.id)
+            self._quizzes[playing.id] = session
+            session.thread_id = playing.id
+            key = "thread_intro" if session.game == "quiz" else f"thread_intro_{session.game}"
+            await playing.send(self._t(guild.id, key)[:2000], allowed_mentions=discord.AllowedMentions.none())
+        return playing
+
+    def _leave_game_channel(self, channel: Any, session: QuizSession) -> None:
+        """Free the game's thread and origin once it is over (the host is released by the caller)."""
+        if session.thread_id is not None:
+            self.limits.running.discard(session.thread_id)
+            if self._quizzes.get(session.thread_id) is session:
+                del self._quizzes[session.thread_id]
+        if self._quizzes.get(channel.id) is session:
+            del self._quizzes[channel.id]
+
+    async def _notify_quiz_forbidden(self, guild_id: int, origin: Any, host: discord.Member, game: str = "quiz") -> None:
         """Explain a lost permission in the origin, or privately if it is inaccessible."""
-        text = self._t(guild_id, "forbidden_midgame")[:2000]
+        text = self._game_text(guild_id, "forbidden_midgame", game)[:2000]
         quiet = discord.AllowedMentions.none()
         try:
             await origin.send(text, allowed_mentions=quiet)
         except discord.HTTPException:
             # The origin is inaccessible, so try contacting the host directly.
-            self.logger.exception("Could not notify the quiz origin about lost permissions", exc_info=True)
+            self.logger.exception("Could not notify the game origin about lost permissions", exc_info=True)
             try:
                 await host.send(text, allowed_mentions=quiet)
             except discord.HTTPException:
                 # Claims still have to be released when the host cannot receive DMs.
-                self.logger.exception("Could not notify the quiz host about lost permissions", exc_info=True)
+                self.logger.exception("Could not notify the game host about lost permissions", exc_info=True)
 
     async def _play_quiz(
         self, guild: discord.Guild, channel: Any, host: discord.Member, rounds: int, days: int | None,
@@ -605,15 +677,11 @@ class QuizGameMixin:
         """Run an admitted quiz and release both channel claims when it ends."""
         quiet = discord.AllowedMentions.none()
         playing = channel
+        session: QuizSession | None = None
         try:
             session = self._quizzes[channel.id]
             await announce(self._t(guild.id, "preparing", user=host.mention, rounds=rounds), allowed_mentions=quiet)
-            if not session.stopped.is_set():
-                playing = await self._quiz_channel(guild, channel, host)
-            if playing.id != channel.id:
-                self.limits.running.add(playing.id)
-                self._quizzes[playing.id] = session
-                await playing.send(self._t(guild.id, "thread_intro")[:2000], allowed_mentions=quiet)
+            playing = await self._enter_game_channel(guild, channel, host, session)
             since = self._now() - days * 86400 if days else None
             stream = self.question_stream(
                 guild, rounds, str(channel.id) if this_channel else None, since, here=channel.id, host_id=host.id,
@@ -637,8 +705,6 @@ class QuizGameMixin:
                 # A deleted or inaccessible channel cannot receive the failure notice.
                 self.logger.exception("Could not send the quiz failure notice", exc_info=True)
         finally:
-            if playing.id != channel.id:
-                self.limits.running.discard(playing.id)
-                self._quizzes.pop(playing.id, None)
-            self._quizzes.pop(channel.id, None)
+            if session is not None:
+                self._leave_game_channel(channel, session)
             self._release_at(channel.id, host.id)

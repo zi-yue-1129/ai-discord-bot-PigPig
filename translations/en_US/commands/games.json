@@ -36,7 +36,7 @@
         "song_music_playing": "Music is playing (or queued) on this server. Try again when it's done.",
         "song_other_game": "A guess the song game is already running on this server.",
         "song_not_enough": "This server needs at least {count} songs played with /play before guess the song works.",
-        "song_preparing": "🎧 {user} started guess the song with {rounds} songs in {channel}! Type the song name (or the artist) here; the first right answer wins the round.",
+        "song_preparing": "🎧 {user} started guess the song with {rounds} songs in {channel}! Type the song name (or the artist); the first right answer wins the round.",
         "song_round_title": "🎵 Song {number}/{total}",
         "song_round": "Listen… You have {seconds} seconds.",
         "song_answer": "It was **[{title}]({url})**",
@@ -61,7 +61,7 @@
         "skip_button": "⏭ Skip",
         "skip_not_allowed": "Only the quiz host or a moderator can end this round early.",
         "stop_not_allowed": "Only the quiz host or a moderator can stop this quiz.",
-        "stop_none": "There’s no quiz running in this channel.",
+        "stop_none": "There’s no game running in this channel.",
         "stop_requested": "Stopping the quiz.",
         "stopped_title": "⏹ Quiz stopped by {user}",
         "round_stopped": "This round ended early, so no points were awarded.",
@@ -78,6 +78,18 @@
         "perm_create_public_threads": "Create Public Threads",
         "thread_no_permission": "I’ll run the quiz here. To use a quiz thread, I need these permissions: {permissions}.",
         "thread_failed": "I couldn’t open a quiz thread, so we’ll play here.",
-        "forbidden_midgame": "I lost a permission I need to run the quiz, so the quiz ended."
+        "forbidden_midgame": "I lost a permission I need to run the quiz, so the quiz ended.",
+        "stop_not_allowed_game": "Only the host or a moderator can stop this {game}.",
+        "stop_requested_game": "Stopping the {game}.",
+        "stopped_title_game": "⏹ {game} stopped by {user}",
+        "thread_name_game": "🎮 {game} · {user}",
+        "thread_intro_chain": "Play the chain here: one word at a time, starting with the last letter of the word before. The host or a moderator can end it with the Stop button or /game stop.",
+        "thread_intro_guess_song": "Type the song name (or the artist) here; the first right answer wins the round. The host or a moderator can end the game with the Stop button or /game stop.",
+        "thread_no_permission_game": "I’ll run the {game} here. To use a thread for it, I need these permissions: {permissions}.",
+        "thread_failed_game": "I couldn’t open a thread for the {game}, so we’ll play here.",
+        "forbidden_midgame_game": "I lost a permission I need to run the {game}, so the game ended.",
+        "missing_permissions_game": "I need these permissions to run the {game} here: {permissions}.",
+        "name_chain": "word chain",
+        "name_guess_song": "guess the song"
     }
 }

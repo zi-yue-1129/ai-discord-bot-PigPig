@@ -210,9 +210,12 @@ class QuizScoreboard:
 
 @dataclass
 class QuizSession:
-    """The host and the first stop request for a running quiz."""
+    """The host, kind and first stop request of a running game (quiz, word chain or guess the song)."""
 
     host_id: int
+    game: str = "quiz"
+    # The thread the game plays in, when it opened one (set before anything is posted there).
+    thread_id: int | None = None
     stopped: asyncio.Event = field(default_factory=asyncio.Event)
     stopped_by: int | None = None
     task: asyncio.Task[Any] | None = field(default=None, repr=False)

@@ -1289,6 +1289,163 @@ async def test_only_the_host_or_a_channel_moderator_can_stop(cog: GamesCog, perm
     assert session.stopped_by == (11 if permission else 10)
 
 
+# ------------------------------------------------------------------ stop, thread and play again for chain and song
+
+
+class StopChannel(ChainChannel):
+    """Takes ``view=`` like a real channel and hands back editable messages."""
+
+    def __init__(self, cog: GamesCog, on_send: Any = None) -> None:
+        super().__init__()
+        self.cog = cog
+        self.on_send = on_send
+        self.views: list = []
+
+    async def send(self, content: Any = None, embed: Any = None, allowed_mentions: Any = None, view: Any = None) -> FakeMessage:
+        await super().send(content, embed, allowed_mentions)
+        message = FakeMessage(embed, view)
+        self.views.append(view)
+        if self.on_send is not None:
+            await self.on_send(self, content, embed, view)
+        return message
+
+
+async def _press_stop(view: Any, user_id: int = 10) -> Any:
+    interaction = _quiz_interaction(view.cog.__dict__.get("_test_channel") or SimpleNamespace(id=1, permissions_for=lambda m: discord.Permissions()))
+    interaction.user.id = user_id
+    button = next(item for item in view.children if item.label == "stop_button|")
+    await button.callback(interaction)
+    return interaction
+
+
+@pytest.mark.asyncio
+async def test_a_word_chain_can_be_stopped_and_offers_play_again(cog: GamesCog, store: CommunityStore) -> None:
+    from cogs.games_lib.discord_quiz import QuizAgainView
+    from cogs.games_lib.quiz import QuizSession
+
+    session = QuizSession(host_id=10, game="chain")
+    cog.chain_idle_seconds = 60
+
+    async def on_send(channel: Any, content: Any, embed: Any, view: Any) -> None:
+        if content and content.startswith("chain_first") and not channel.pressed:
+            channel.pressed = True
+            asyncio.get_running_loop().call_later(0.05, lambda: asyncio.ensure_future(_press_stop(view)))
+
+    channel = StopChannel(cog, on_send)
+    channel.pressed = False
+    guild = SimpleNamespace(id=GUILD_ID)
+    replay = QuizAgainView(cog, guild, channel, 5, None, False, game="chain")
+    chain = await asyncio.wait_for(
+        cog.run_chain(channel, guild, WordChain("蘋果"), 10, session=session, replay=replay), timeout=2
+    )
+
+    assert session.stopped.is_set() and session.stopped_by == 10
+    result = channel.sent[-1]
+    assert result.title == "stopped_title_game|game=name_chain||user=<@10>"
+    assert channel.views[-1] is replay and replay in cog._quiz_replays
+    assert chain.words == ["蘋果"] and cog._chains == {}
+    replay.close()
+
+
+@pytest.mark.asyncio
+async def test_guess_the_song_stops_without_scoring_the_round_in_progress(cog: GamesCog, store: CommunityStore) -> None:
+    from cogs.games_lib.discord_quiz import QuizAgainView
+    from cogs.games_lib.quiz import QuizSession
+
+    music = FakeMusic({"a": {"title": TITLE_EN, "duration": 200, "url": "https://youtu.be/a"},
+                       "c": {"title": TITLE_JP, "duration": 30, "url": "https://youtu.be/c"}})
+    cog.clip_seconds, cog.guess_seconds = 30, 60
+    session = QuizSession(host_id=10, game="guess_song")
+
+    async def on_send(channel: Any, content: Any, embed: Any, view: Any) -> None:
+        if view is not None and not channel.pressed:
+            channel.pressed = True
+            asyncio.get_running_loop().call_later(0.05, lambda: asyncio.ensure_future(_press_stop(view)))
+
+    channel = StopChannel(cog, on_send)
+    channel.pressed = False
+    voice, guild = FakeVoiceClient(), SimpleNamespace(id=GUILD_ID)
+    replay = QuizAgainView(cog, guild, channel, 2, None, False, game="guess_song")
+
+    board = await asyncio.wait_for(
+        cog.run_song_game(channel, guild, voice, music, [("a", TITLE_EN), ("c", TITLE_JP)], 2, SimpleNamespace(id=1),
+                          session=session, replay=replay),
+        timeout=2,
+    )
+
+    assert board.totals == {} and [video for video, _, _ in music.sources] == ["a"]
+    assert voice.playing is False
+    answer = [e for e in channel.sent if getattr(e, "title", None) == "song_round_title|number=1|total=2"][-1]
+    assert {f.name: f.value for f in answer.fields}["result|"] == "round_stopped|"
+    assert channel.sent[-1].title == "stopped_title_game|game=name_guess_song||user=<@10>"
+    assert channel.views[-1] is replay
+    replay.close()
+
+
+@pytest.mark.asyncio
+async def test_play_again_starts_the_same_game_for_whoever_presses_it(cog: GamesCog) -> None:
+    from cogs.games_lib.discord_quiz import QuizAgainView
+
+    calls: list = []
+
+    async def start_game(game: str, guild: Any, channel: Any, host: Any, rounds: int = 5, **options: Any) -> Any:
+        calls.append((game, host.id, rounds, options))
+        return None
+
+    cog.start_game = start_game  # type: ignore[method-assign]
+    for game, rounds in (("chain", 5), ("guess_song", 7)):
+        view = QuizAgainView(cog, SimpleNamespace(id=GUILD_ID), SimpleNamespace(id=1), rounds, None, False, game=game, homophones=True)
+        interaction = _quiz_interaction(SimpleNamespace(id=1))
+        interaction.user.id = 33
+        interaction.response = SimpleNamespace(defer=_async_noop)
+        await view.children[0].callback(interaction)
+        assert view.done
+    assert calls[0][:2] == ("chain", 33) and calls[0][3]["homophones"] is True
+    assert calls[1][:3] == ("guess_song", 33, 7)
+
+
+async def _async_noop(*args: Any, **kwargs: Any) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_a_word_chain_plays_in_its_own_thread_and_frees_everything(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cogs.games_lib.quiz import QuizSession
+
+    thread = StopChannel(cog)
+    thread.id = 601
+
+    class Origin(StopChannel):
+        def permissions_for(self, member: Any) -> discord.Permissions:
+            return discord.Permissions(view_channel=True, send_messages=True, embed_links=True,
+                                       send_messages_in_threads=True, create_public_threads=True)
+
+        async def create_thread(self, *, name: str, auto_archive_duration: int, type: Any) -> Any:
+            return thread
+
+    origin = Origin(cog)
+    monkeypatch.setattr(discord, "TextChannel", Origin)
+    seen: dict = {}
+
+    async def run_chain(channel: Any, guild: Any, chain: Any, host_id: Any = None, *, session: Any = None, replay: Any = None) -> Any:
+        seen.update(channel=channel, running=set(cog.limits.running), sessions=set(cog._quizzes), session=session)
+        replay.close()
+
+    monkeypatch.setattr(cog, "run_chain", run_chain)
+    host = SimpleNamespace(id=10, mention="<@10>", display_name="Host")
+    session = QuizSession(10, game="chain")
+    cog._claim_at(origin.id, host.id)
+    cog._quizzes[origin.id] = session
+
+    async def announce(text: str, **kwargs: Any) -> None:
+        origin.sent.append(text)
+
+    await cog._play_chain(FakeGuild(), origin, host, False, announce)
+
+    assert seen["channel"] is thread and seen["running"] == {origin.id, 601} and seen["sessions"] == {origin.id, 601}
+    assert thread.sent[0] == "thread_intro_chain|"
+    assert not cog._quizzes and not cog.limits.running and not cog.limits.hosts
+
 # ------------------------------------------------------------------ accuracy, streaks, early close, weekly board
 def _round(answers: dict) -> QuizRound:
     question = QuizQuestion(question="q", options=["a", "b", "c", "d"], answer=0)

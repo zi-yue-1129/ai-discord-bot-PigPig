@@ -36,7 +36,7 @@
         "song_music_playing": "このサーバーで音楽が再生中（またはキューに曲があります）です。終わってからもう一度どうぞ。",
         "song_other_game": "このサーバーではすでに曲当てが進行中です。",
         "song_not_enough": "曲当てには、このサーバーで /play で {count} 曲以上再生されている必要があります。",
-        "song_preparing": "🎧 {user} が {channel} で曲当てを始めました（全 {rounds} 曲）！ここに曲名（またはアーティスト）を書いてください。最初に正解した人の勝ちです。",
+        "song_preparing": "🎧 {user} が {channel} で曲当てを始めました（全 {rounds} 曲）！曲名（またはアーティスト）を書いてください。最初に正解した人の勝ちです。",
         "song_round_title": "🎵 {number}/{total} 曲目",
         "song_round": "よく聴いて…… 制限時間は {seconds} 秒です。",
         "song_answer": "正解は **[{title}]({url})**",
@@ -61,7 +61,7 @@
         "skip_button": "⏭ スキップ",
         "skip_not_allowed": "この問題を早めに締め切れるのは主催者かモデレーターです。",
         "stop_not_allowed": "このクイズを停止できるのは主催者かモデレーターです。",
-        "stop_none": "このチャンネルではクイズは開催されていません。",
+        "stop_none": "このチャンネルでは進行中のゲームはありません。",
         "stop_requested": "クイズを終了します。",
         "stopped_title": "⏹ {user} がクイズを停止しました",
         "round_stopped": "この問題は途中で終了したため、得点は入りません。",
@@ -78,6 +78,18 @@
         "perm_create_public_threads": "公開スレッドを作成",
         "thread_no_permission": "今回はこのチャンネルで遊びます。クイズ用のスレッドを使うには、次の権限が必要です：{permissions}。",
         "thread_failed": "クイズ用のスレッドを開けなかったので、このチャンネルで遊びます。",
-        "forbidden_midgame": "クイズの進行に必要な権限がなくなったため、クイズを終了しました。"
+        "forbidden_midgame": "クイズの進行に必要な権限がなくなったため、クイズを終了しました。",
+        "stop_not_allowed_game": "この{game}を停止できるのは主催者かモデレーターです。",
+        "stop_requested_game": "{game}を終了します。",
+        "stopped_title_game": "⏹ {user} が{game}を停止しました",
+        "thread_name_game": "🎮 {game} · {user}",
+        "thread_intro_chain": "ここでしりとりをします。1回に1語、前の語の最後の文字で始めてください。主催者かモデレーターは「停止」ボタンまたは /game stop でゲームを終了できます。",
+        "thread_intro_guess_song": "ここに曲名（またはアーティスト）を書いてください。最初に正解した人の勝ちです。主催者かモデレーターは「停止」ボタンまたは /game stop でゲームを終了できます。",
+        "thread_no_permission_game": "今回はここで遊びます。{game}のスレッドを使うには、次の権限が必要です：{permissions}。",
+        "thread_failed_game": "{game}のスレッドを作成できなかったので、ここで遊びます。",
+        "forbidden_midgame_game": "{game}の進行に必要な権限を失ったため、ゲームを終了しました。",
+        "missing_permissions_game": "ここで{game}を開催するには、次の権限が必要です：{permissions}。",
+        "name_chain": "しりとり",
+        "name_guess_song": "曲当て"
     }
 }
