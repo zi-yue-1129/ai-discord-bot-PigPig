@@ -66,6 +66,8 @@
         "stopped_title": "⏹ {user} 已停止问答游戏",
         "round_stopped": "本题提前结束，不计分。",
         "again_button": "再玩一次",
+        "votes": "谁选了什么",
+        "votes_anonymous": "{count} 位匿名玩家",
         "correct_rate": "{answered} 人作答，{count} 人答对（答对率 {rate}%）。",
         "mvp_line": "👑 MVP：{user}（{points} 分，答对 {correct} 题，最长连对 {streak}）",
         "thread_name": "🧠 服务器问答 · {user}",

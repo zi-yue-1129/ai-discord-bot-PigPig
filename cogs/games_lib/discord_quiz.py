@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import random
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
@@ -22,8 +24,10 @@ from .quiz import (
     QuizRound,
     QuizScoreboard,
     QuizSession,
+    QuizLimits,
     normalise_quiz_text,
     parse_question,
+    similarity,
     usable_memory,
 )
 
@@ -31,7 +35,12 @@ if TYPE_CHECKING:
     from ..games import GamesCog
 
 LETTERS = "ABCD"
-CANDIDATES_PER_QUESTION = 3
+# Names of real members offered to the model as possible wrong options.
+PROMPT_NAME_COUNT = 30
+_QUIZ_LANGUAGES = {
+    "zh_TW": "Traditional Chinese (繁體中文, never Simplified)", "zh_CN": "Simplified Chinese",
+    "ja_JP": "Japanese", "en_US": "English",
+}
 REPLAY_SECONDS = 180
 THREAD_TYPES = (discord.ChannelType.public_thread, discord.ChannelType.private_thread, discord.ChannelType.news_thread)
 QUIZ_CONTROL_PERMISSIONS = ("administrator", "manage_guild", "manage_channels", "manage_threads")
@@ -264,10 +273,16 @@ class QuizGameMixin:
         count = min(count, MAX_QUIZ_ROUNDS)
         if store is None or orchestrator is None or count <= 0 or (stopper is not None and stopper.is_set()):
             return
+        limits: QuizLimits = getattr(self, "quiz_limits", None) or QuizLimits()
         memories = await store.sample_memories(
-            str(guild.id), count * CANDIDATES_PER_QUESTION, channel_id=channel_id, since=since,
+            str(guild.id), count * limits.candidate_ratio, channel_id=channel_id, since=since,
         )
         hidden = list(self.store.optouts(guild.id))
+        names, banned = self._quiz_member_names(guild)
+        prompt_names = random.sample(sorted(names.values()), min(PROMPT_NAME_COUNT, len(names)))
+        language, cjk = self._quiz_language(guild.id)
+        # Every model call counts against the host's quota, so retries on bad replies are capped.
+        calls_left = math.ceil(count * limits.max_call_ratio)
         contents: set[str] = set()
         candidates = []
         for memory in memories:
@@ -287,18 +302,20 @@ class QuizGameMixin:
 
         def writing_allowed() -> bool:
             """Return whether another model attempt may start."""
-            return not quota_ended.is_set() and (stopper is None or not stopper.is_set())
+            return calls_left > 0 and not quota_ended.is_set() and (stopper is None or not stopper.is_set())
 
         async def one(memory: Any) -> QuizQuestion | None:
             """Write and validate a candidate with the bot-wide model limit."""
-            nonlocal out_of_quota
+            nonlocal out_of_quota, calls_left
             while writing_allowed():
                 try:
                     async with self.limits.model_slots:
                         if not writing_allowed():
                             return None
+                        calls_left -= 1
                         reply = await write_question(
                             orchestrator, str(guild.id), memory.content, charge, avoid=tuple(accepted_questions.values()),
+                            language=language, member_names=prompt_names,
                         )
                 except QuotaExhausted as error:
                     retry_after = error.retry_after
@@ -310,7 +327,11 @@ class QuizGameMixin:
                     # The slot has been released, and an invalid zero delay must not spin.
                     await _wait_for_either(quota_ended, stopper, retry_after if retry_after > 0 else 0.1)
                 else:
-                    return parse_question(reply, memory.content, memory.metadata or {}) if reply else None
+                    if not reply:
+                        return None
+                    return parse_question(
+                        reply, memory.content, memory.metadata or {}, names=names, banned=banned, cjk_language=cjk,
+                    )
             return None
 
         while candidates and len(accepted_questions) < count and writing_allowed():
@@ -326,7 +347,11 @@ class QuizGameMixin:
                         continue
                     text = normalise_quiz_text(question.question)
                     answer = normalise_quiz_text(question.options[question.answer])
-                    if text not in accepted_questions and answer not in answers:
+                    # Near-duplicates (same question reworded) are dropped without another model call.
+                    if (
+                        text not in accepted_questions and answer not in answers
+                        and not any(similarity(text, earlier) >= limits.similarity_threshold for earlier in accepted_questions)
+                    ):
                         accepted_questions[text] = question.question
                         answers.add(answer)
                         yield question
@@ -341,6 +366,51 @@ class QuizGameMixin:
                         self.logger.error("A quiz candidate failed", exception=result, exc_info=True)
         if out_of_quota is not None:
             raise out_of_quota
+
+    def _quiz_language(self, guild_id: int) -> tuple[str, bool]:
+        """The language the questions are written in (default Traditional Chinese) and whether it is CJK."""
+        get_lang = getattr(getattr(self, "lang_manager", None), "get_server_lang", None)
+        try:
+            code = get_lang(str(guild_id)) if get_lang else "zh_TW"
+        except Exception:
+            self.logger.exception("Could not read the server language", exc_info=True)
+            code = "zh_TW"
+        code = code if code in _QUIZ_LANGUAGES else "zh_TW"
+        return _QUIZ_LANGUAGES[code], code != "en_US"
+
+    def _hidden_ids(self, guild: discord.Guild) -> set[int] | None:
+        """Opted-out member IDs read without creating the database; None (treat everyone as hidden) on failure."""
+        try:
+            hidden = self.store.read_optouts(int(guild.id))
+            return {int(user_id) for user_id in hidden}
+        except Exception:
+            self.logger.exception("Could not read the leaderboard opt-outs", exc_info=True)
+            return None
+
+    def _quiz_member_names(self, guild: discord.Guild) -> tuple[dict[str, str], list[str]]:
+        """Real, visible members' names (normalised -> shown) and hidden members' names that must not appear.
+
+        Without a readable opt-out list no names are offered at all.
+        """
+        hidden = self._hidden_ids(guild)
+        if hidden is None:
+            return {}, []
+        names: dict[str, str] = {}
+        banned: list[str] = []
+        for member in getattr(guild, "members", None) or []:
+            labels = {
+                str(label) for label in (
+                    getattr(member, "display_name", None), getattr(member, "global_name", None), getattr(member, "name", None),
+                ) if label
+            }
+            if member.id in hidden:
+                banned.extend(normalise_quiz_text(label) for label in labels if len(label) >= 2)
+            elif not getattr(member, "bot", False):
+                display = str(getattr(member, "display_name", None) or next(iter(labels), ""))
+                # Short names match too many memories by accident.
+                if len(display) >= 2:
+                    names[normalise_quiz_text(display)] = display[:40]
+        return names, banned
 
     @staticmethod
     def _may_show(guild: discord.Guild, channel_id: Any, here: int | None) -> bool:
@@ -396,10 +466,41 @@ class QuizGameMixin:
         source = self.source_text(guild.id, question)
         if source:
             embed.add_field(name=self._t(guild.id, "source"), value=source[:1024], inline=False)
+        votes = self.votes_text(guild, quiz_round, interrupted)
+        if votes:
+            embed.add_field(name=self._t(guild.id, "votes"), value=votes, inline=False)
         standings = self.standings_text(scoreboard)
         if standings:
             embed.add_field(name=self._t(guild.id, "standings"), value=standings, inline=False)
         return embed
+
+    def votes_text(self, guild: discord.Guild, quiz_round: QuizRound, interrupted: bool = False) -> str:
+        """Who picked each option; opted-out members (or everyone, when the list cannot be read) are only counted."""
+        if interrupted or not quiz_round.answers:
+            return ""
+        hidden = self._hidden_ids(guild)
+        lines = []
+        for index in range(OPTION_COUNT):
+            people = sorted(user for user, (option, _) in quiz_round.answers.items() if option == index)
+            if not people:
+                continue
+            shown = [f"<@{user}>" for user in people if hidden is not None and user not in hidden]
+            anonymous = len(people) - len(shown)
+            if anonymous:
+                shown.append(self._t(guild.id, "votes_anonymous", count=anonymous))
+            lines.append(f"{'✅' if index == quiz_round.question.answer else '▫️'} **{LETTERS[index]}.** " + " ".join(shown))
+        return "\n".join(lines)[:1024]
+
+    def _initial_players(self, guild: discord.Guild, channel: Any, session: QuizSession | None) -> frozenset[int]:
+        """People expected in the first round: the host and the humans in the game thread (two or more, else nobody)."""
+        if session is None or not (isinstance(channel, discord.Thread) or getattr(channel, "type", None) in THREAD_TYPES):
+            return frozenset()
+        players = {session.host_id}
+        for member in getattr(channel, "members", None) or []:
+            known = guild.get_member(member.id) if hasattr(guild, "get_member") else None
+            if known is not None and not known.bot:
+                players.add(member.id)
+        return frozenset(players) if len(players) >= 2 else frozenset()
 
     def source_text(self, guild_id: int, question: QuizQuestion) -> str:
         """Format the source channel, date, and link when present."""
@@ -445,6 +546,8 @@ class QuizGameMixin:
         origin_id = channel.id if here is None else here
         scoreboard = QuizScoreboard()
         participants: set[int] = set()
+        last_answerers: set[int] = set()
+        first_round_players = self._initial_players(guild, channel, session)
         quiet = discord.AllowedMentions.none()
         try:
             while (question := await feed.next(stop)) is not None:
@@ -455,7 +558,9 @@ class QuizGameMixin:
                     feed.target -= 1
                     continue
                 number = feed.played + 1
-                quiz_round = QuizRound(question=question, started_at=self._now(), returning_players=frozenset(participants))
+                # Whoever played the last round is awaited; the first round awaits the people in the thread.
+                expected = last_answerers or participants or first_round_players
+                quiz_round = QuizRound(question=question, started_at=self._now(), expected_players=frozenset(expected))
                 view = QuizView(self, guild.id, quiz_round, session)
                 try:
                     message = await channel.send(
@@ -474,6 +579,7 @@ class QuizGameMixin:
                 else:
                     scoreboard.record(quiz_round)
                     participants.update(quiz_round.answers)
+                    last_answerers = set(quiz_round.answers)
                 await message.edit(
                     embed=self.answer_embed(guild, number, feed.target, quiz_round, scoreboard, interrupted=interrupted),
                     view=None, allowed_mentions=quiet,

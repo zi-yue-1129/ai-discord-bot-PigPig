@@ -19,6 +19,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from addons.logging import get_logger
+from addons.settings import base_config
 from addons.visibility import can_read, current_member
 from function import func
 from llm.game_writer import Charge, QuotaExhausted, write_chain_word
@@ -35,7 +36,7 @@ from .games_lib.chain import (
 )
 from .games_lib.discord_quiz import THREAD_TYPES, QuizAgainView, QuizGameMixin, StopView
 from .games_lib.discord_quiz import QuizView as QuizView
-from .games_lib.quiz import ANSWER_SECONDS, MAX_MODEL_CALLS, MAX_QUIZ_ROUNDS, QuizScoreboard, QuizSession
+from .games_lib.quiz import ANSWER_SECONDS, MAX_MODEL_CALLS, MAX_QUIZ_ROUNDS, QuizLimits, QuizScoreboard, QuizSession
 from .games_lib import song_guess
 from .language_manager import LanguageManager
 from .music_lib.context import PlaybackContext
@@ -153,6 +154,8 @@ class GamesCog(QuizGameMixin, commands.Cog):
         self._now = time.time
         self.answer_seconds: float = ANSWER_SECONDS
         self.pause_seconds: float = PAUSE_SECONDS
+        community = getattr(base_config, "community", None) or {}
+        self.quiz_limits = QuizLimits.from_config(community.get("quiz") if hasattr(community, "get") else None)
         self.chain_idle_seconds: float = CHAIN_IDLE_SECONDS
         self.chain_max_seconds: float = CHAIN_MAX_SECONDS
         # Kept on the bot, so a reloaded cog still sees the games and model calls of the old one.
