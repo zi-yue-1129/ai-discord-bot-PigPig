@@ -16,6 +16,7 @@ from .quiz import (
     MAX_MODEL_CALLS,
     MAX_QUIZ_ROUNDS,
     OPTION_COUNT,
+    QUOTA_WAIT_LIMIT_SECONDS,
     QuestionFeed,
     QuizQuestion,
     QuizRound,
@@ -167,14 +168,14 @@ async def _wait_for_stop(stopper: asyncio.Event | None, seconds: float) -> None:
             return  # The round or pause elapsed normally.
 
 
-async def _wait_for_round(advance: asyncio.Event, stopper: asyncio.Event | None, seconds: float) -> None:
-    """Wait for the countdown, a normal early close, or a stop."""
+async def _wait_for_either(signal: asyncio.Event, stopper: asyncio.Event | None, seconds: float) -> None:
+    """Wait up to the given delay for either quiz event."""
     if stopper is None:
-        await _wait_for_stop(advance, seconds)
-    elif not (advance.is_set() or stopper.is_set()):
+        await _wait_for_stop(signal, seconds)
+    elif not (signal.is_set() or stopper.is_set()):
         async with asyncio.TaskGroup() as waiters:
             _, pending = await asyncio.wait(
-                (waiters.create_task(advance.wait()), waiters.create_task(stopper.wait())),
+                (waiters.create_task(signal.wait()), waiters.create_task(stopper.wait())),
                 timeout=seconds, return_when=asyncio.FIRST_COMPLETED,
             )
             for waiter in pending:
@@ -217,6 +218,8 @@ class QuizGameMixin:
         since: float | None = None,
         here: int | None = None,
         host_id: int | None = None,
+        *,
+        stopper: asyncio.Event | None = None,
     ) -> AsyncGenerator[QuizQuestion, None]:
         """Yield unique questions as model replies arrive from eligible memories.
 
@@ -227,16 +230,17 @@ class QuizGameMixin:
             since: Earliest memory timestamp, if specified.
             here: Origin channel whose memories may be shown to its own audience.
             host_id: Member to charge for model attempts.
+            stopper: Signal that ends generation, including any quota wait.
 
         Yields:
             A grounded question with a new question text and correct answer.
 
         Raises:
-            QuotaExhausted: The host's quota ran out while writing questions.
+            QuotaExhausted: The host's quota requires a wait beyond the quiz limit.
         """
         store, orchestrator = self._memory_store(), getattr(self.bot, "orchestrator", None)
         count = min(count, MAX_QUIZ_ROUNDS)
-        if store is None or orchestrator is None or count <= 0:
+        if store is None or orchestrator is None or count <= 0 or (stopper is not None and stopper.is_set()):
             return
         memories = await store.sample_memories(
             str(guild.id), count * CANDIDATES_PER_QUESTION, channel_id=channel_id, since=since,
@@ -255,32 +259,47 @@ class QuizGameMixin:
 
         charge = self._charge(host_id, guild.id)
         out_of_quota: QuotaExhausted | None = None
+        quota_ended = asyncio.Event()
         accepted_questions: dict[str, str] = {}
         answers: set[str] = set()
+
+        def writing_allowed() -> bool:
+            """Return whether another model attempt may start."""
+            return not quota_ended.is_set() and (stopper is None or not stopper.is_set())
 
         async def one(memory: Any) -> QuizQuestion | None:
             """Write and validate a candidate with the bot-wide model limit."""
             nonlocal out_of_quota
-            async with self.limits.model_slots:
-                if out_of_quota is not None:
-                    return None
+            while writing_allowed():
                 try:
-                    reply = await write_question(
-                        orchestrator, str(guild.id), memory.content, charge, avoid=tuple(accepted_questions.values()),
-                    )
+                    async with self.limits.model_slots:
+                        if not writing_allowed():
+                            return None
+                        reply = await write_question(
+                            orchestrator, str(guild.id), memory.content, charge, avoid=tuple(accepted_questions.values()),
+                        )
                 except QuotaExhausted as error:
-                    # Let the in-flight replies finish before reporting exhaustion to the consumer.
-                    out_of_quota = error
-                    return None
-            return parse_question(reply, memory.content, memory.metadata or {}) if reply else None
+                    retry_after = error.retry_after
+                    if retry_after > QUOTA_WAIT_LIMIT_SECONDS:
+                        if out_of_quota is None:
+                            out_of_quota = error
+                            quota_ended.set()
+                        return None
+                    # The slot has been released, and an invalid zero delay must not spin.
+                    await _wait_for_either(quota_ended, stopper, retry_after if retry_after > 0 else 0.1)
+                else:
+                    return parse_question(reply, memory.content, memory.metadata or {}) if reply else None
+            return None
 
-        while candidates and len(accepted_questions) < count and out_of_quota is None:
+        while candidates and len(accepted_questions) < count and writing_allowed():
             size = min(MAX_MODEL_CALLS, count - len(accepted_questions))
             batch, candidates = candidates[:size], candidates[size:]
             tasks = [asyncio.create_task(one(memory)) for memory in batch]
             try:
                 for finished in asyncio.as_completed(tasks):
                     question = await finished
+                    if stopper is not None and stopper.is_set():
+                        return
                     if question is None:
                         continue
                     text = normalise_quiz_text(question.question)
@@ -416,7 +435,7 @@ class QuizGameMixin:
                     )
                     feed.played = number
                     quiz_round.started_at = self._now()
-                    await _wait_for_round(quiz_round.advance, stop, self.answer_seconds)
+                    await _wait_for_either(quiz_round.advance, stop, self.answer_seconds)
                 finally:
                     view.stop()
                 # A normal early close recorded before a Stop still earns points.
@@ -583,6 +602,7 @@ class QuizGameMixin:
             since = self._now() - days * 86400 if days else None
             stream = self.question_stream(
                 guild, rounds, str(channel.id) if this_channel else None, since, here=channel.id, host_id=host.id,
+                stopper=session.stopped,
             )
             replay = QuizAgainView(self, guild, channel, rounds, days, this_channel)
             await self.run_quiz(

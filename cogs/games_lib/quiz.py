@@ -22,7 +22,8 @@ ANSWER_SECONDS = 20
 MAX_QUIZ_ROUNDS = 30
 # Shared by quiz batches and the bot-wide limit on all game model attempts.
 MAX_MODEL_CALLS = 3
-LOOKAHEAD = 5
+LOOKAHEAD = 3
+QUOTA_WAIT_LIMIT_SECONDS = 60
 # Points for a correct answer: the base plus a bonus that shrinks to 0 at the deadline.
 BASE_POINTS = 500
 SPEED_POINTS = 500

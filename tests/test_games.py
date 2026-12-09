@@ -794,13 +794,14 @@ def _quiz_interaction(channel: Any) -> Any:
 async def test_a_quiz_started_with_little_quota_left(
     cog: GamesCog, monkeypatch: pytest.MonkeyPatch, remaining: int, expected: str
 ) -> None:
+    """Drain any generated questions and show the quota notice after a long refusal."""
     models = FakeModels(monkeypatch, failing=0, reply=_reply())
     cog.bot.orchestrator = models.orchestrator
     cog.bot.rate_limiter = _limiter(1)
     if remaining == 0:
         cog.bot.rate_limiter.hit("chat", 10)
     cog.answer_seconds = cog.pause_seconds = 0
-    channel = FakeChannel({})
+    channel = FakeChannel({10: lambda question: question.answer})
 
     await GamesCog.quiz.callback(cog, _quiz_interaction(channel), rounds=3)
 
@@ -808,11 +809,105 @@ async def test_a_quiz_started_with_little_quota_left(
         # One question is written with the one request left; the quiz plays it instead of giving up.
         assert len(models.calls) == 1
         assert channel.sent[0].embed.title == "question_title|number=1|total=3"
+        assert channel.sent[-1].embed.title == "final_title|"
+        assert f"<@10> · {points_for(2):,}" in channel.sent[-1].embed.description
         assert "rate_limited|seconds=3600" in channel.sent[-1].embed.description
         assert "final_short|count=1|total=3" in channel.sent[-1].embed.description
     else:
         assert models.calls == []
         assert "rate_limited|seconds=3600" in channel.sent_text
+
+
+@pytest.mark.parametrize(("name", "value"), [("LOOKAHEAD", 3), ("QUOTA_WAIT_LIMIT_SECONDS", 60)])
+def test_quiz_feed_and_quota_limits(name: str, value: int) -> None:
+    """Pin the requested buffer size and inclusive quota-wait cutoff."""
+    from cogs.games_lib import quiz
+
+    assert getattr(quiz, name) == value
+
+
+@pytest.mark.asyncio
+async def test_quiz_retries_short_refusals_and_plays_the_question(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wait again on a second short refusal and charge before the successful write."""
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    cog.bot.orchestrator = models.orchestrator
+    cog.bot.vector_manager.store.memories = [_memory(MEMORY)]
+    decisions = iter((0.1, 0.1, 0.0))
+    attempts: list[float] = []
+    loop = asyncio.get_running_loop()
+
+    def charge(bucket: str, host_id: int, guild_id: int) -> float:
+        """Refuse two attempts for a short time and then grant the third."""
+        assert (bucket, host_id, guild_id) == ("chat", 10, GUILD_ID)
+        attempts.append(loop.time())
+        return next(decisions)
+
+    cog.bot.rate_limiter = SimpleNamespace(hit=charge)
+    channel = FakeChannel({})
+    await asyncio.wait_for(GamesCog.quiz.callback(cog, _quiz_interaction(channel), rounds=3), timeout=2)
+
+    assert models.calls == ["good"]
+    assert len(attempts) == 3
+    assert all(later - earlier >= 0.09 for earlier, later in zip(attempts, attempts[1:]))
+    assert channel.sent[0].embed.title == "question_title|number=1|total=3"
+    assert "rate_limited|" not in channel.sent[-1].embed.description
+
+
+@pytest.mark.asyncio
+async def test_quiz_long_quota_refusal_ends_pending_short_waits(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Play a successful reply and report the long refusal without waiting a minute."""
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    cog.bot.orchestrator = models.orchestrator
+    cog.bot.vector_manager.store.memories = [_memory(f"{MEMORY} {index}") for index in range(3)]
+    decisions = iter((0.0, 60.0, 61.0))
+    cog.bot.rate_limiter = SimpleNamespace(hit=lambda *_: next(decisions))
+    channel = FakeChannel({})
+
+    await asyncio.wait_for(GamesCog.quiz.callback(cog, _quiz_interaction(channel), rounds=3), timeout=1)
+
+    assert models.calls == ["good"]
+    assert channel.sent[0].embed.title == "question_title|number=1|total=3"
+    assert channel.sent[-1].embed.title == "final_title|"
+    assert "rate_limited|seconds=61" in channel.sent[-1].embed.description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["stop", "close"])
+async def test_quiz_quota_wait_releases_the_model_slot_and_can_end(
+    cog: GamesCog, monkeypatch: pytest.MonkeyPatch, finish: str,
+) -> None:
+    """End a wait at the inclusive cutoff through Stop or feed cancellation."""
+    from cogs.games_lib.quiz import QuestionFeed
+
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    cog.bot.orchestrator = models.orchestrator
+    cog.limits.model_slots = asyncio.Semaphore(1)
+    attempted, stopper = asyncio.Event(), asyncio.Event()
+
+    def charge(bucket: str, host_id: int, guild_id: int) -> float:
+        """Report a full minute of waiting before a model can be charged."""
+        assert not attempted.is_set()
+        attempted.set()
+        return 60.0
+
+    cog.bot.rate_limiter = SimpleNamespace(hit=charge)
+    feed = QuestionFeed(cog.question_stream(FakeGuild(), 1, host_id=10, stopper=stopper), target=1)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            # Do not give next() the stopper: the stream itself must end the wait.
+            pending = tasks.create_task(feed.next())
+            await asyncio.wait_for(attempted.wait(), timeout=1)
+            assert not (await asyncio.wait((pending,), timeout=0.02))[0]
+            await asyncio.wait_for(cog.limits.model_slots.acquire(), timeout=1)
+            cog.limits.model_slots.release()
+            if finish == "stop":
+                stopper.set()
+            else:
+                await asyncio.wait_for(feed.close(), timeout=1)
+            assert await asyncio.wait_for(pending, timeout=1) is None
+        assert feed.error is None and models.calls == []
+    finally:
+        await feed.close()
 
 
 @pytest.mark.asyncio
