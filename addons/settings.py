@@ -618,6 +618,9 @@ class MemoryConfig:
         # Background memory processing concurrency and delay
         self.processing_concurrency: int = int(data.get("processing_concurrency", 1))
         self.processing_delay: float = float(data.get("processing_delay", 30.0))
+        # Attachments, stickers and link previews are noted in memory; images are described by a model
+        self.attachment_context_enabled: bool = bool(data.get("attachment_context_enabled", True))
+        self.attachment_images_per_batch: int = int(data.get("attachment_images_per_batch", 5))
 
 class _AttachmentImageConfig:
     def __init__(self, data: dict) -> None:
