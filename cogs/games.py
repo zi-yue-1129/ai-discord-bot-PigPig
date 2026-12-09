@@ -21,7 +21,7 @@ from discord.ext import commands
 from addons.logging import get_logger
 from addons.visibility import can_read, current_member
 from function import func
-from llm.game_writer import Charge, QuotaExhausted, write_chain_word, write_question
+from llm.game_writer import Charge, QuotaExhausted, write_chain_word
 
 from .community import COMMUNITY_DB_PATH
 from .community_lib.store import CommunityStore
@@ -33,25 +33,14 @@ from .games_lib.chain import (
     last_char,
     normalise_word,
 )
-from .games_lib.quiz import (
-    ANSWER_SECONDS,
-    OPTION_COUNT,
-    QuizQuestion,
-    QuizRound,
-    QuizScoreboard,
-    parse_question,
-    usable_memory,
-)
+from .games_lib.discord_quiz import THREAD_TYPES, QuizAgainView, QuizGameMixin
+from .games_lib.discord_quiz import QuizView as QuizView
+from .games_lib.quiz import ANSWER_SECONDS, MAX_MODEL_CALLS, MAX_QUIZ_ROUNDS, QuizScoreboard, QuizSession
 from .games_lib import song_guess
 from .language_manager import LanguageManager
 from .music_lib.context import PlaybackContext
 
-LETTERS = "ABCD"
-# Memories sampled per wanted question: some are skipped (too short, unusable answer).
-CANDIDATES_PER_QUESTION = 3
 PAUSE_SECONDS = 4
-# Model calls for games in flight at once, across every server (quiz questions, chain moves).
-MAX_MODEL_CALLS = 3
 # A word chain ends when nobody continues for this long; halfway through, the bot plays a word.
 CHAIN_IDLE_SECONDS = 60
 CHAIN_MAX_SECONDS = 15 * 60
@@ -64,29 +53,8 @@ GAME_OFFER_SECONDS = 120
 MAX_GAME_OFFERS = 3
 GAMES = ("quiz", "chain", "guess_song")
 MIN_SONGS = 3
+MAX_OTHER_ROUNDS = 10
 _LANGUAGE_NAMES = {"zh_TW": "Traditional Chinese", "zh_CN": "Simplified Chinese", "ja_JP": "Japanese", "en_US": "English"}
-
-
-class QuizView(discord.ui.View):
-    """A–D answer buttons for one question."""
-
-    def __init__(self, cog: "GamesCog", guild_id: int, quiz_round: QuizRound) -> None:
-        super().__init__(timeout=None)
-        self.cog = cog
-        self.guild_id = guild_id
-        self.round = quiz_round
-        for index in range(OPTION_COUNT):
-            button = discord.ui.Button(label=LETTERS[index], style=discord.ButtonStyle.primary)
-            button.callback = self._answer_callback(index)
-            self.add_item(button)
-
-    def _answer_callback(self, index: int) -> Any:
-        async def callback(interaction: discord.Interaction) -> None:
-            first = self.round.answer(interaction.user.id, index, self.cog._now())
-            key = "answered" if first else "already_answered"
-            await interaction.response.send_message(self.cog._t(self.guild_id, key, letter=LETTERS[index]), ephemeral=True)
-
-        return callback
 
 
 class GameOfferView(discord.ui.View):
@@ -144,7 +112,13 @@ class GameOfferView(discord.ui.View):
         try:
             await interaction.edit_original_response(content=text, view=None, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
-            pass
+            # The bot may have lost access to edit the channel message since the offer was posted.
+            self.cog.logger.exception("Could not edit the game offer", exc_info=True)
+            try:
+                await interaction.followup.send(text[:2000], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                # The offer is already closed even if Discord cannot deliver this notice.
+                self.cog.logger.exception("Could not send the game offer result", exc_info=True)
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
         self.close()
@@ -159,13 +133,14 @@ class GameOfferView(discord.ui.View):
             try:
                 await self.message.edit(content=self.cog._t(self.guild.id, "offer_expired"), view=None)
             except discord.HTTPException:
-                pass
+                # The offer is already closed even if its message cannot be edited.
+                self.cog.logger.exception("Could not remove the expired game offer", exc_info=True)
 
     async def on_timeout(self) -> None:
         await self.expire()
 
 
-class GamesCog(commands.Cog):
+class GamesCog(QuizGameMixin, commands.Cog):
     """Server games; one game per channel at a time."""
 
     game = app_commands.Group(name="game", description="Play a game with the server", guild_only=True)
@@ -184,6 +159,8 @@ class GamesCog(commands.Cog):
         self.limits: GameLimits = getattr(bot, "game_limits", None) or GameLimits()
         bot.game_limits = self.limits
         self._tasks: Set[asyncio.Task] = set()
+        self._quizzes: Dict[int, QuizSession] = {}
+        self._quiz_replays: Set[QuizAgainView] = set()
         self._chains: Dict[int, "ChainGame"] = {}
         self._guesses: Dict[int, "GuessRound"] = {}
         self.clip_seconds: float = song_guess.CLIP_SECONDS
@@ -197,12 +174,22 @@ class GamesCog(commands.Cog):
         self.lang_manager = LanguageManager.get_instance(self.bot)
 
     async def cog_unload(self) -> None:
+        """Cancel games and wait for active quizzes to free their feeds and channels."""
         self._unloaded = True
+        current = _current_task()
+        quiz_tasks = {
+            session.task for session in self._quizzes.values()
+            if session.task is not None and session.task is not current
+        }
         # A running game would keep posting (and playing) with nobody left to answer it.
         for task in list(self._tasks):
             task.cancel()
         for offer in list(self._offers.values()):
             offer.close()
+        for replay in list(self._quiz_replays):
+            replay.close()
+        if quiz_tasks:
+            await asyncio.wait(quiz_tasks)
 
     def _t(self, guild_id: Any, key: str, **kwargs: Any) -> str:
         if self.lang_manager is None:
@@ -272,8 +259,14 @@ class GamesCog(commands.Cog):
         if game == "guess_song":
             return await self._song_problem(guild, channel, host)
         problem = self._busy_at(guild.id, channel, host.id)
-        if problem is None and game == "quiz" and (self._memory_store() is None or getattr(self.bot, "orchestrator", None) is None):
-            problem = self._t(guild.id, "unavailable")
+        if problem is None and game == "quiz":
+            in_thread = isinstance(channel, discord.Thread) or getattr(channel, "type", None) in THREAD_TYPES
+            send = "send_messages_in_threads" if in_thread else "send_messages"
+            missing = self._missing_quiz_permissions(guild, channel, ("view_channel", send, "embed_links"))
+            if missing:
+                problem = self._t(guild.id, "missing_permissions", permissions=missing)[:2000]
+            elif self._memory_store() is None or getattr(self.bot, "orchestrator", None) is None:
+                problem = self._t(guild.id, "unavailable")
         return problem, []
 
     @staticmethod
@@ -286,12 +279,12 @@ class GamesCog(commands.Cog):
         try:
             permissions = channel.permissions_for(host)
         except Exception:
+            # A host whose permissions are unknown cannot start the game.
+            get_logger(server_id="Bot", source="games").exception("Could not check game host permissions", exc_info=True)
             return False
         if not can_read(channel, host):
             return False
-        in_thread = getattr(channel, "type", None) in (
-            discord.ChannelType.public_thread, discord.ChannelType.private_thread, discord.ChannelType.news_thread
-        )
+        in_thread = getattr(channel, "type", None) in THREAD_TYPES
         if in_thread and (getattr(channel, "locked", False) or getattr(channel, "archived", False)):
             if not getattr(permissions, "manage_threads", False):
                 return False
@@ -317,7 +310,7 @@ class GamesCog(commands.Cog):
         """
         if game not in GAMES:
             raise ValueError(f"unknown game {game!r}")
-        options: Dict[str, Any] = {"rounds": max(3, min(int(rounds), 10))}
+        options: Dict[str, Any] = {"rounds": _clamp_rounds(game, rounds)}
         if game == "chain":
             options = {"homophones": bool(homophones)}
         elif game == "quiz":
@@ -346,6 +339,7 @@ class GamesCog(commands.Cog):
             offer.message = await channel.send(text, view=offer, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             offer.close()
+            self.logger.exception("Could not post the game offer", exc_info=True)
             return self._t(guild.id, "failed")
         except BaseException:
             # Cancelled (or anything else): an offer with no message would hold a place until unload.
@@ -367,7 +361,7 @@ class GamesCog(commands.Cog):
         """
         if game not in GAMES:
             raise ValueError(f"unknown game {game!r}")
-        rounds = max(3, min(int(rounds), 10))
+        rounds = _clamp_rounds(game, rounds)
         problem, pool = await self._start_problem(game, guild, channel, host)
         if problem is None and self._unloaded:
             problem = self._t(guild.id, "unavailable")
@@ -377,15 +371,19 @@ class GamesCog(commands.Cog):
         if problem is not None:
             return problem
 
-        async def announce(text: str) -> Any:
-            return await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        async def announce(text: str, *, allowed_mentions: Optional[discord.AllowedMentions] = None) -> Any:
+            """Post the game announcement without pinging members by default."""
+            return await channel.send(text, allowed_mentions=allowed_mentions or discord.AllowedMentions.none())
 
         days = max(1, min(int(days), 3650)) if days else None
         started = False
+        quiz_session = QuizSession(host.id) if game == "quiz" else None
 
         def release() -> None:
             self.limits.running.discard(channel.id)
             self.limits.hosts.discard(host.id)
+            if quiz_session is not None and self._quizzes.get(channel.id) is quiz_session:
+                self._quizzes.pop(channel.id)
             if game == "guess_song":
                 self.limits.song_guilds.discard(guild.id)
 
@@ -411,230 +409,49 @@ class GamesCog(commands.Cog):
 
         # Claimed before the task starts, so a second request right after this one is refused.
         self._claim_at(channel.id, host.id)
+        if quiz_session is not None:
+            self._quizzes[channel.id] = quiz_session
         if game == "guess_song":
             self.limits.song_guilds.add(guild.id)
         task = asyncio.create_task(session())
+        if quiz_session is not None:
+            quiz_session.task = task
         self._tasks.add(task)
         task.add_done_callback(finished)
         return None
 
-    # ------------------------------------------------------------ questions
-    async def make_questions(
-        self,
-        guild: discord.Guild,
-        count: int,
-        channel_id: Optional[str] = None,
-        since: Optional[float] = None,
-        here: Optional[int] = None,
-        host_id: Optional[int] = None,
-    ) -> List[QuizQuestion]:
-        """Writes up to ``count`` questions from random memories of this server.
-
-        Only memories from channels everyone can read (or from ``here``, the channel the quiz is
-        played in) are used, so a quiz never reveals what was said in a restricted channel.
-        Every model call counts against ``host_id``'s chat quota; writing stops once it is used up.
-
-        Raises:
-            QuotaExhausted: The quota ran out before any question was written.
-        """
-        store, orchestrator = self._memory_store(), getattr(self.bot, "orchestrator", None)
-        if store is None or orchestrator is None:
-            return []
-        memories = await store.sample_memories(
-            str(guild.id), count * CANDIDATES_PER_QUESTION, channel_id=channel_id, since=since
-        )
-        hidden = self.store.optouts(guild.id)
-        candidates = [
-            m
-            for m in memories
-            if usable_memory(m.metadata or {}, m.content, list(hidden))
-            and self._may_show(guild, (m.metadata or {}).get("channel_id"), here)
-        ]
-        random.shuffle(candidates)
-
-        charge = self._charge(host_id, guild.id)
-        out_of_quota: Optional[QuotaExhausted] = None
-
-        async def one(memory: Any) -> Optional[QuizQuestion]:
-            nonlocal out_of_quota
-            if out_of_quota is not None:
-                return None
-            try:
-                async with self.limits.model_slots:
-                    reply = await write_question(orchestrator, str(guild.id), memory.content, charge)
-            except QuotaExhausted as error:
-                out_of_quota = error
-                return None
-            return parse_question(reply, memory.content, memory.metadata or {}) if reply else None
-
-        questions: List[QuizQuestion] = []
-        while candidates and len(questions) < count and out_of_quota is None:
-            batch, candidates = candidates[: count - len(questions)], candidates[count - len(questions):]
-            for question in await asyncio.gather(*(one(m) for m in batch)):
-                if question is not None and len(questions) < count:
-                    questions.append(question)
-        if not questions and out_of_quota is not None:
-            raise out_of_quota
-        return questions
-
-    @staticmethod
-    def _may_show(guild: discord.Guild, channel_id: Any, here: Optional[int]) -> bool:
-        """Whether a memory from ``channel_id`` may be shown in channel ``here``."""
-        try:
-            channel_id = int(channel_id)
-        except (TypeError, ValueError):
-            return False
-        if here is not None and channel_id == here:
-            return True
-        channel = guild.get_channel_or_thread(channel_id)
-        if channel is None:
-            return False
-        if isinstance(channel, discord.Thread) or getattr(channel, "parent_id", None) is not None:
-            # A thread inherits its parent's permissions, but a private one is only open to its members.
-            if getattr(channel, "type", None) == discord.ChannelType.private_thread or getattr(channel, "parent", None) is None:
-                return False
-        everyone = channel.permissions_for(guild.default_role)
-        return everyone.view_channel and everyone.read_message_history
-
-    # ------------------------------------------------------------ layout
-    def question_embed(self, guild_id: int, number: int, total: int, question: QuizQuestion) -> discord.Embed:
-        options = "\n".join(f"**{LETTERS[i]}.** {option}" for i, option in enumerate(question.options))
-        embed = discord.Embed(
-            title=self._t(guild_id, "question_title", number=number, total=total),
-            description=f"{question.question}\n\n{options}",
-        )
-        embed.set_footer(text=self._t(guild_id, "question_footer", seconds=int(self.answer_seconds)))
-        return embed
-
-    def answer_embed(
-        self, guild: discord.Guild, number: int, total: int, quiz_round: QuizRound, scoreboard: QuizScoreboard
-    ) -> discord.Embed:
-        question = quiz_round.question
-        correct = quiz_round.points()
-        options = "\n".join(
-            f"{'✅' if i == question.answer else '▫️'} **{LETTERS[i]}.** {option}" for i, option in enumerate(question.options)
-        )
-        embed = discord.Embed(
-            title=self._t(guild.id, "question_title", number=number, total=total),
-            description=f"{question.question}\n\n{options}",
-        )
-        result = (
-            self._t(guild.id, "correct_count", count=len(correct), answered=len(quiz_round.answers))
-            if correct
-            else self._t(guild.id, "nobody_correct")
-        )
-        embed.add_field(name=self._t(guild.id, "result"), value=result, inline=False)
-        source = self.source_text(guild.id, question)
-        if source:
-            embed.add_field(name=self._t(guild.id, "source"), value=source, inline=False)
-        standings = self.standings_text(scoreboard)
-        if standings:
-            embed.add_field(name=self._t(guild.id, "standings"), value=standings, inline=False)
-        return embed
-
-    def source_text(self, guild_id: int, question: QuizQuestion) -> str:
-        parts = []
-        if question.channel_id:
-            parts.append(f"<#{question.channel_id}>")
-        if question.timestamp:
-            parts.append(f"<t:{int(question.timestamp)}:D>")
-        if question.jump_url:
-            parts.append(f"[{self._t(guild_id, 'source_link')}]({question.jump_url})")
-        return " · ".join(parts)
-
-    @staticmethod
-    def standings_text(scoreboard: QuizScoreboard) -> str:
-        medals = ["🥇", "🥈", "🥉"]
-        return "\n".join(
-            f"{medals[i] if i < len(medals) else f'`#{i + 1}`'} <@{user_id}> · {points:,}"
-            for i, (user_id, points) in enumerate(scoreboard.standings())
-        )
-
-    # ------------------------------------------------------------ game
-    async def run_quiz(self, channel: Any, guild: discord.Guild, questions: List[QuizQuestion]) -> QuizScoreboard:
-        """Plays the questions in ``channel`` and records the points."""
-        scoreboard = QuizScoreboard()
-        quiet = discord.AllowedMentions.none()
-        total, number = len(questions), 0
-        for question in questions:
-            if not self._may_show(guild, question.channel_id, channel.id):
-                # The source channel was restricted or deleted while the game ran.
-                total -= 1
-                continue
-            number += 1
-            quiz_round = QuizRound(question=question, started_at=self._now())
-            view = QuizView(self, guild.id, quiz_round)
-            message = await channel.send(
-                embed=self.question_embed(guild.id, number, total, question), view=view, allowed_mentions=quiet
-            )
-            # Scoring and the answer window both start once the question can be seen.
-            quiz_round.started_at = self._now()
-            try:
-                await asyncio.sleep(self.answer_seconds)
-            finally:
-                view.stop()  # also when the game is cancelled (the cog unloads)
-            scoreboard.add(quiz_round.points())
-            await message.edit(embed=self.answer_embed(guild, number, total, quiz_round, scoreboard), view=None)
-            if number < total:
-                await asyncio.sleep(self.pause_seconds)
-        self.store.add_game_scores(guild.id, "quiz", scoreboard.totals, self._now())
-        final = discord.Embed(
-            title=self._t(guild.id, "final_title"),
-            description=self.standings_text(scoreboard) or self._t(guild.id, "final_none"),
-        )
-        await channel.send(embed=final, allowed_mentions=quiet)
-        return scoreboard
-
     @game.command(name="quiz", description="A quiz about things that happened on this server")
     @app_commands.describe(
-        rounds="How many questions (3-10)",
+        rounds="How many questions (3-30)",
         days="Only use memories from the last this many days",
         this_channel="Only use memories from this channel",
     )
     async def quiz(
         self,
         interaction: discord.Interaction,
-        rounds: app_commands.Range[int, 3, 10] = 5,
+        rounds: app_commands.Range[int, 3, MAX_QUIZ_ROUNDS] = 5,
         days: Optional[app_commands.Range[int, 1, 3650]] = None,
         this_channel: bool = False,
     ) -> None:
-        guild, channel = interaction.guild, interaction.channel
-        busy = self._busy(interaction)
-        if busy:
-            await interaction.response.send_message(busy, ephemeral=True)
-            return
-        if self._memory_store() is None or getattr(self.bot, "orchestrator", None) is None:
-            await interaction.response.send_message(self._t(guild.id, "unavailable"), ephemeral=True)
+        """Start a quiz in this channel using the supplied memory filters."""
+        guild, channel, host = interaction.guild, interaction.channel, interaction.user
+        problem, _ = await self._start_problem("quiz", guild, channel, host)
+        if problem is None and self._unloaded:
+            problem = self._t(guild.id, "unavailable")
+        if problem is not None:
+            await interaction.response.send_message(problem, ephemeral=True)
             return
         self._claim(interaction)
-        await self._play_quiz(guild, channel, interaction.user, rounds, days, this_channel, interaction.response.send_message)
+        self._quizzes[channel.id] = QuizSession(host.id, task=_current_task())
+        await self._play_quiz(
+            guild, channel, host, _clamp_rounds("quiz", rounds), days, this_channel, interaction.response.send_message,
+        )
 
-    async def _play_quiz(
-        self, guild: Any, channel: Any, host: Any, rounds: int, days: Optional[int], this_channel: bool,
-        announce: Callable[[str], Awaitable[Any]],
-    ) -> None:
-        """Runs a claimed quiz from its first message (``announce``) to the end, then frees the channel."""
-        try:
-            await announce(self._t(guild.id, "preparing", user=host.mention, rounds=rounds))
-            since = self._now() - days * 86400 if days else None
-            questions = await self.make_questions(
-                guild, rounds, str(channel.id) if this_channel else None, since, here=channel.id, host_id=host.id
-            )
-            if not questions:
-                await channel.send(self._t(guild.id, "no_memories"))
-                return
-            await self.run_quiz(channel, guild, questions)
-        except QuotaExhausted as error:
-            await channel.send(self._quota_text(guild.id, error))
-        except Exception as error:
-            self.logger.error("games: the quiz failed", exc_info=True)
-            await func.report_error(error, "games: quiz")
-            try:
-                await channel.send(self._t(guild.id, "failed"))
-            except discord.HTTPException:
-                pass
-        finally:
-            self._release_at(channel.id, host.id)
+    @game.command(name="stop", description="Stop the quiz running in this channel")
+    async def stop(self, interaction: discord.Interaction) -> None:
+        """Stop a quiz from its origin channel or its playing thread."""
+        session = self._quizzes.get(interaction.channel_id)
+        await self._request_quiz_stop(interaction, session, confirm=True)
 
     # ------------------------------------------------------------ word chain
     async def handle_message(self, message: discord.Message) -> bool:
@@ -1043,6 +860,11 @@ class GamesCog(commands.Cog):
                 await music._start_disconnect_timer(guild.id, QUEUE_END_DISCONNECT_SECONDS)
         except Exception:
             self.logger.warning("games: could not hand the voice channel back to the music player", exc_info=True)
+
+
+def _clamp_rounds(game: str, rounds: int) -> int:
+    """Keep rounds within the requested game's allowed range."""
+    return max(3, min(int(rounds), MAX_QUIZ_ROUNDS if game == "quiz" else MAX_OTHER_ROUNDS))
 
 
 def _current_task() -> Optional[asyncio.Task]:

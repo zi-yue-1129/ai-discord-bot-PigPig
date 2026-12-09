@@ -54,6 +54,26 @@
         "game_quiz": "a server quiz",
         "game_chain": "a word chain",
         "game_guess_song": "guess the song",
-        "offer_denied": "You can't start a game in this channel right now (you need to be able to send messages and use commands here)."
+        "offer_denied": "You can't start a game in this channel right now (you need to be able to send messages and use commands here).",
+        "final_short": "Only {count} of {total} questions could be written",
+        "question_countdown": "⏳ Closes {time}",
+        "stop_button": "⏹ Stop",
+        "stop_not_allowed": "Only the quiz host or a moderator can stop this quiz.",
+        "stop_none": "There’s no quiz running in this channel.",
+        "stop_requested": "Stopping the quiz.",
+        "stopped_title": "⏹ Quiz stopped by {user}",
+        "round_stopped": "This round ended early, so no points were awarded.",
+        "again_button": "Play again",
+        "thread_name": "🧠 Server quiz · {user}",
+        "thread_intro": "Use the A–D buttons to answer. The host or a moderator can end the quiz with the Stop button or /game stop.",
+        "missing_permissions": "I need these permissions to run a quiz here: {permissions}.",
+        "perm_view_channel": "View Channel",
+        "perm_send_messages": "Send Messages",
+        "perm_send_messages_in_threads": "Send Messages in Threads",
+        "perm_embed_links": "Embed Links",
+        "perm_create_public_threads": "Create Public Threads",
+        "thread_no_permission": "I’ll run the quiz here. To use a quiz thread, I need these permissions: {permissions}.",
+        "thread_failed": "I couldn’t open a quiz thread, so we’ll play here.",
+        "forbidden_midgame": "I lost a permission I need to run the quiz, so the quiz ended."
     }
 }

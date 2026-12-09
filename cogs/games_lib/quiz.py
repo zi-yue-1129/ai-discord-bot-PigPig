@@ -7,19 +7,29 @@ appears in that memory, which keeps the model from making facts up.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
+from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, AsyncGenerator, Dict, List, Mapping, Optional, Sequence
+
+from llm.memory.privacy import fragment_user_ids
 
 OPTION_COUNT = 4
 ANSWER_SECONDS = 20
+MAX_QUIZ_ROUNDS = 30
+# Shared by quiz batches and the bot-wide limit on all game model attempts.
+MAX_MODEL_CALLS = 3
+LOOKAHEAD = 5
 # Points for a correct answer: the base plus a bonus that shrinks to 0 at the deadline.
 BASE_POINTS = 500
 SPEED_POINTS = 500
 
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 _SPACES_RE = re.compile(r"\s+")
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -43,7 +53,8 @@ class QuizQuestion:
     jump_url: Optional[str] = None
 
 
-def _normalise(text: str) -> str:
+def normalise_quiz_text(text: str) -> str:
+    """Return the case- and whitespace-insensitive comparison form."""
     return _SPACES_RE.sub("", str(text)).casefold()
 
 
@@ -68,11 +79,11 @@ def parse_question(reply: str, memory_text: str, metadata: Mapping[str, Any]) ->
     if not question or not isinstance(options, list) or len(options) != OPTION_COUNT:
         return None
     options = [str(option).strip()[:80] for option in options]
-    if any(not option for option in options) or len({_normalise(o) for o in options}) != OPTION_COUNT:
+    if any(not option for option in options) or len({normalise_quiz_text(o) for o in options}) != OPTION_COUNT:
         return None
     if not isinstance(answer, int) or isinstance(answer, bool) or not 0 <= answer < OPTION_COUNT:
         return None
-    if _normalise(options[answer]) not in _normalise(memory_text):
+    if normalise_quiz_text(options[answer]) not in normalise_quiz_text(memory_text):
         return None
     timestamp = metadata.get("start_timestamp") or metadata.get("timestamp")
     try:
@@ -90,11 +101,10 @@ def parse_question(reply: str, memory_text: str, metadata: Mapping[str, Any]) ->
 
 
 def usable_memory(metadata: Mapping[str, Any], content: str, hidden: Sequence[int]) -> bool:
-    """Whether a memory may become a question: it has text and not every author opted out."""
+    """Whether a memory has enough text and contains no opted-out participants."""
     if len((content or "").strip()) < 20:
         return False
-    authors = {str(a) for a in metadata.get("author_ids") or []}
-    return not authors or not authors <= {str(h) for h in hidden}
+    return fragment_user_ids(metadata).isdisjoint(hidden)
 
 
 def points_for(elapsed: float, seconds: float = ANSWER_SECONDS) -> int:
@@ -139,3 +149,102 @@ class QuizScoreboard:
 
     def standings(self, limit: int = 5) -> List[tuple]:
         return sorted(self.totals.items(), key=lambda item: (-item[1], item[0]))[:limit]
+
+
+@dataclass
+class QuizSession:
+    """The host and the first stop request for a running quiz."""
+
+    host_id: int
+    stopped: asyncio.Event = field(default_factory=asyncio.Event)
+    stopped_by: int | None = None
+    task: asyncio.Task[Any] | None = field(default=None, repr=False)
+
+    def request_stop(self, user_id: int) -> None:
+        """Record the first authorized request and wake any waiting game loop."""
+        if not self.stopped.is_set():
+            self.stopped_by = user_id
+            self.stopped.set()
+
+
+class _EndOfQuestions:
+    """Distinguishes exhaustion from a question in the queue."""
+
+
+class QuestionFeed:
+    """Buffer questions for one quiz and retain the producer's terminal error.
+
+    Attributes:
+        target: Expected number of questions, adjusted as the consumer skips any.
+        played: Number of questions successfully posted.
+        error: Exception the producer encountered, if any.
+    """
+
+    END = _EndOfQuestions()
+
+    def __init__(
+        self, questions: AsyncGenerator[QuizQuestion, None] | list[QuizQuestion], target: int | None = None,
+    ) -> None:
+        """Start a producer for a question stream or a prewritten list."""
+        if target is None:
+            if not isinstance(questions, list):
+                raise ValueError("A streaming question feed needs a target")
+            target = len(questions)
+        self.target = target
+        self.played = 0
+        self.error: Exception | None = None
+        self._queue: asyncio.Queue[QuizQuestion | _EndOfQuestions] = asyncio.Queue(maxsize=LOOKAHEAD)
+        self._closed = False
+        self._ended = False
+        self._producer = asyncio.create_task(self._produce(questions))
+
+    async def _produce(self, questions: AsyncGenerator[QuizQuestion, None] | list[QuizQuestion]) -> None:
+        """Fill the queue until the source ends, fails, or is cancelled."""
+        try:
+            if isinstance(questions, list):
+                for question in questions:
+                    await self._queue.put(question)
+            else:
+                async with aclosing(questions):
+                    async for question in questions:
+                        await self._queue.put(question)
+        except Exception as error:
+            # The consumer can still play buffered questions before handling the error.
+            self.error = error
+            _LOGGER.error("Quiz question feed ended with a producer error", exc_info=True)
+        await self._queue.put(self.END)
+
+    async def next(self, stopper: asyncio.Event | None = None) -> QuizQuestion | None:
+        """Return the next question, or None once the feed ends or play stops."""
+        if self._ended or (stopper is not None and stopper.is_set()):
+            return None
+        if stopper is None:
+            item = await self._queue.get()
+        else:
+            get_question = asyncio.create_task(self._queue.get())
+            wait_for_stop = asyncio.create_task(stopper.wait())
+            try:
+                await asyncio.wait((get_question, wait_for_stop), return_when=asyncio.FIRST_COMPLETED)
+                if stopper.is_set():
+                    return None
+                item = get_question.result()
+            finally:
+                get_question.cancel()
+                wait_for_stop.cancel()
+                await asyncio.wait((get_question, wait_for_stop))
+        if isinstance(item, _EndOfQuestions) or self._closed:
+            self._ended = True
+            return None
+        return item
+
+    async def close(self) -> None:
+        """Cancel pending generation and wake any consumer waiting for a question."""
+        if not self._closed:
+            self._closed = self._ended = True
+            self._producer.cancel()
+            while not self._queue.empty():
+                self._queue.get_nowait()
+            self._queue.put_nowait(self.END)
+        await asyncio.wait((self._producer,))
+        if not self._producer.cancelled():
+            self._producer.result()

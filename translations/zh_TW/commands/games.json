@@ -54,6 +54,26 @@
         "game_quiz": "伺服器知識問答",
         "game_chain": "文字接龍",
         "game_guess_song": "猜歌",
-        "offer_denied": "你現在不能在這個頻道開遊戲（需要能發言和使用指令）。"
+        "offer_denied": "你現在不能在這個頻道開遊戲（需要能發言和使用指令）。",
+        "final_short": "原定 {total} 題，這次只成功出題 {count} 題",
+        "question_countdown": "⏳ {time}截止",
+        "stop_button": "⏹ 停止",
+        "stop_not_allowed": "只有這場問答的主持人或管理員可以停止遊戲。",
+        "stop_none": "這個頻道目前沒有進行中的問答遊戲。",
+        "stop_requested": "正在結束問答遊戲。",
+        "stopped_title": "⏹ {user} 已停止問答遊戲",
+        "round_stopped": "這題提前結束，不計分。",
+        "again_button": "再玩一次",
+        "thread_name": "🧠 伺服器問答 · {user}",
+        "thread_intro": "點選 A–D 按鈕作答。主持人或管理員可以按「停止」或使用 /game stop 結束遊戲。",
+        "missing_permissions": "我需要以下權限才能在這裡開始問答遊戲：{permissions}。",
+        "perm_view_channel": "檢視頻道",
+        "perm_send_messages": "傳送訊息",
+        "perm_send_messages_in_threads": "在討論串中傳送訊息",
+        "perm_embed_links": "嵌入連結",
+        "perm_create_public_threads": "建立公開討論串",
+        "thread_no_permission": "這次就在這裡玩。若要使用問答討論串，我需要以下權限：{permissions}。",
+        "thread_failed": "無法開啟問答討論串，這次就在這裡玩。",
+        "forbidden_midgame": "我失去了進行問答遊戲所需的權限，這場遊戲已結束。"
     }
 }
