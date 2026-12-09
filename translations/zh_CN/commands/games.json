@@ -66,6 +66,7 @@
         "stopped_title": "⏹ {user} 已停止问答游戏",
         "round_stopped": "本题提前结束，不计分。",
         "again_button": "再玩一次",
+        "replay_thread_unavailable": "原来的子区已无法使用（已归档、锁定或没有权限），这次改在新的位置进行。",
         "votes": "谁选了什么",
         "votes_anonymous": "{count} 位匿名玩家",
         "correct_rate": "{answered} 人作答，{count} 人答对（答对率 {rate}%）。",

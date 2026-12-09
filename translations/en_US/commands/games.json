@@ -66,6 +66,7 @@
         "stopped_title": "⏹ Quiz stopped by {user}",
         "round_stopped": "This round ended early, so no points were awarded.",
         "again_button": "Play again",
+        "replay_thread_unavailable": "The original thread can’t be used (archived, locked, or missing permissions), so we’ll play somewhere new this time.",
         "votes": "Who picked what",
         "votes_anonymous": "{count} anonymous",
         "correct_rate": "{answered} answered, {count} got it right ({rate}% correct).",

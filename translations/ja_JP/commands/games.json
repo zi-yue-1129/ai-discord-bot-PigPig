@@ -66,6 +66,7 @@
         "stopped_title": "⏹ {user} がクイズを停止しました",
         "round_stopped": "この問題は途中で終了したため、得点は入りません。",
         "again_button": "もう一度遊ぶ",
+        "replay_thread_unavailable": "元のスレッドは使えない（アーカイブ済み、ロック中、または権限なし）ため、今回は別の場所で遊びます。",
         "votes": "誰が何を選んだか",
         "votes_anonymous": "匿名 {count} 人",
         "correct_rate": "{answered} 人が回答、{count} 人が正解（正答率 {rate}%）。",

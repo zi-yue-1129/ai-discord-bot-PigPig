@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
-from addons.visibility import audience_can_read
+from addons.visibility import audience_can_read, can_read
 from function import func
 from llm.game_writer import QuotaExhausted, write_question
 
@@ -120,9 +120,12 @@ class QuizAgainView(discord.ui.View):
 
     def __init__(
         self, cog: GamesCog, guild: discord.Guild, origin: Any, rounds: int, days: int | None, this_channel: bool,
-        game: str = "quiz", homophones: bool = False,
+        game: str = "quiz", homophones: bool = False, play_in: Any = None,
     ) -> None:
-        """Remember the origin and options needed to start the next game."""
+        """Remember the origin and options needed to start the next game.
+
+        ``play_in`` is the thread the finished game was played in; the replay goes back there.
+        """
         super().__init__(timeout=REPLAY_SECONDS)
         self.cog = cog
         self.guild = guild
@@ -132,6 +135,7 @@ class QuizAgainView(discord.ui.View):
         self.this_channel = this_channel
         self.game = game
         self.homophones = homophones
+        self.play_in = play_in
         self.message: discord.Message | None = None
         self.pending = False
         self.done = False
@@ -158,7 +162,7 @@ class QuizAgainView(discord.ui.View):
             try:
                 problem = await self.cog.start_game(
                     self.game, self.guild, self.origin, interaction.user, self.rounds,
-                    homophones=self.homophones, days=self.days, this_channel=self.this_channel,
+                    homophones=self.homophones, days=self.days, this_channel=self.this_channel, play_in=self.play_in,
                 )
             except Exception:
                 # Leave the button available when admission itself fails.
@@ -735,16 +739,77 @@ class QuizGameMixin:
         await origin.send(note[:2000], allowed_mentions=discord.AllowedMentions.none())
         return origin
 
-    async def _enter_game_channel(self, guild: discord.Guild, channel: Any, host: discord.Member, session: QuizSession) -> Any:
+    async def _reuse_thread(
+        self, guild: discord.Guild, origin: Any, thread: Any, host: discord.Member, session: QuizSession,
+    ) -> Any | None:
+        """Reserve the thread a finished game was played in so a replay continues there.
+
+        An archived thread is reopened (this needs ``manage_threads``). When the thread cannot be
+        used (deleted, locked, busy, unreadable for the host, or the bot cannot post or reopen it)
+        the origin is told why and None is returned, so the caller opens a new thread instead.
+        """
+        if thread is None or thread.id == origin.id or session.stopped.is_set():
+            return None
+        problem = None
+        if not (isinstance(thread, discord.Thread) or getattr(thread, "type", None) in THREAD_TYPES):
+            problem = "not a thread"
+        elif thread.id in self.limits.running:
+            problem = "busy"
+        elif not can_read(thread, host):
+            problem = "host cannot read it"
+        elif self._missing_quiz_permissions(guild, thread, ("view_channel", "send_messages_in_threads", "embed_links")):
+            problem = "missing bot permissions"
+        elif getattr(thread, "locked", False) and not self._can_manage_thread(guild, thread):
+            problem = "locked"
+        if problem is None:
+            # Reserved before anything is awaited, so a second replay cannot take it too.
+            self.limits.running.add(thread.id)
+            self._quizzes[thread.id] = session
+            session.thread_id = thread.id
+            if getattr(thread, "archived", False):
+                try:
+                    await thread.edit(archived=False)
+                except discord.HTTPException:
+                    # Without manage_threads the bot cannot reopen it; play somewhere else.
+                    self.logger.exception("Could not reopen the game thread", exc_info=True)
+                    self.limits.running.discard(thread.id)
+                    if self._quizzes.get(thread.id) is session:
+                        del self._quizzes[thread.id]
+                    session.thread_id = None
+                    problem = "cannot reopen"
+        if problem is None:
+            return thread
+        self.logger.warning("A game replay cannot reuse its thread: %s", problem)
+        await origin.send(
+            self._t(guild.id, "replay_thread_unavailable")[:2000], allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return None
+
+    def _can_manage_thread(self, guild: discord.Guild, thread: Any) -> bool:
+        """Whether the bot may edit a locked thread."""
+        member = getattr(guild, "me", None)
+        try:
+            return member is not None and bool(thread.permissions_for(member).manage_threads)
+        except Exception:
+            # An unknown permission set cannot be relied on.
+            self.logger.exception("Could not check the bot's thread permissions", exc_info=True)
+            return False
+
+    async def _enter_game_channel(
+        self, guild: discord.Guild, channel: Any, host: discord.Member, session: QuizSession, into: Any = None,
+    ) -> Any:
         """Move a game into its own thread (when it can open one) and return where it plays.
 
         The thread is reserved and recorded on ``session`` before anything is posted in it, so
-        ``_leave_game_channel`` frees it even when that post fails.
+        ``_leave_game_channel`` frees it even when that post fails. ``into`` is a thread already
+        reserved by ``_reuse_thread``; the game plays there and no new thread is opened.
         """
         playing = channel
-        if not session.stopped.is_set():
+        if into is not None:
+            playing = into
+        elif not session.stopped.is_set():
             playing = await self._quiz_channel(guild, channel, host, session.game)
-        if playing.id != channel.id:
+        if playing.id != channel.id and into is None:
             self.limits.running.add(playing.id)
             self._quizzes[playing.id] = session
             session.thread_id = playing.id
@@ -778,7 +843,7 @@ class QuizGameMixin:
 
     async def _play_quiz(
         self, guild: discord.Guild, channel: Any, host: discord.Member, rounds: int, days: int | None,
-        this_channel: bool, announce: Callable[..., Awaitable[Any]],
+        this_channel: bool, announce: Callable[..., Awaitable[Any]], into: Any = None,
     ) -> None:
         """Run an admitted quiz and release both channel claims when it ends."""
         quiet = discord.AllowedMentions.none()
@@ -787,13 +852,15 @@ class QuizGameMixin:
         try:
             session = self._quizzes[channel.id]
             await announce(self._t(guild.id, "preparing", user=host.mention, rounds=rounds), allowed_mentions=quiet)
-            playing = await self._enter_game_channel(guild, channel, host, session)
+            playing = await self._enter_game_channel(guild, channel, host, session, into)
             since = self._now() - days * 86400 if days else None
             stream = self.question_stream(
                 guild, rounds, str(channel.id) if this_channel else None, since, here=channel.id, host_id=host.id,
                 stopper=session.stopped,
             )
-            replay = QuizAgainView(self, guild, channel, rounds, days, this_channel)
+            replay = QuizAgainView(
+                self, guild, channel, rounds, days, this_channel, play_in=playing if playing.id != channel.id else None,
+            )
             await self.run_quiz(
                 playing, guild, QuestionFeed(stream, target=rounds), here=channel.id, session=session, replay=replay,
             )

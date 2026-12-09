@@ -350,9 +350,13 @@ class GamesCog(QuizGameMixin, commands.Cog):
 
     async def start_game(
         self, game: str, guild: Any, channel: Any, host: Any, rounds: int = 5, *, homophones: bool = False,
-        days: Optional[int] = None, this_channel: bool = False,
+        days: Optional[int] = None, this_channel: bool = False, play_in: Any = None,
     ) -> Optional[str]:
         """Starts a game hosted by ``host`` in ``channel`` in the background (Start on an offer of the AI).
+
+        ``play_in`` is the thread an earlier game was played in (a replay): the game continues there
+        when it can, and opens a new thread (with a note) when not. ``channel`` still decides the
+        permissions, the claims and which memories may be shown.
 
         The same checks as the slash commands apply; the game's first message is posted in the
         channel without pinging anyone, and the host is charged for its model calls as usual.
@@ -372,32 +376,36 @@ class GamesCog(QuizGameMixin, commands.Cog):
         if problem is not None:
             return problem
 
+        announce_in: Any = channel
+
         async def announce(text: str, *, allowed_mentions: Optional[discord.AllowedMentions] = None) -> Any:
             """Post the game announcement without pinging members by default."""
-            return await channel.send(text, allowed_mentions=allowed_mentions or discord.AllowedMentions.none())
+            return await announce_in.send(text, allowed_mentions=allowed_mentions or discord.AllowedMentions.none())
 
         days = max(1, min(int(days), 3650)) if days else None
         started = False
         game_session = QuizSession(host.id, game=game)
 
         def release() -> None:
+            self._leave_game_channel(channel, game_session)
             self.limits.running.discard(channel.id)
             self.limits.hosts.discard(host.id)
-            if self._quizzes.get(channel.id) is game_session:
-                self._quizzes.pop(channel.id)
             if game == "guess_song":
                 self.limits.song_guilds.discard(guild.id)
 
         async def session() -> None:
-            nonlocal started
+            nonlocal started, announce_in
             started = True
             try:
+                into = await self._reuse_thread(guild, channel, play_in, host, game_session)
+                if into is not None:
+                    announce_in = into
                 if game == "quiz":
-                    await self._play_quiz(guild, channel, host, rounds, days, this_channel, announce)
+                    await self._play_quiz(guild, channel, host, rounds, days, this_channel, announce, into)
                 elif game == "chain":
-                    await self._play_chain(guild, channel, host, homophones, announce)
+                    await self._play_chain(guild, channel, host, homophones, announce, into)
                 else:
-                    await self._play_song_game(guild, channel, host, pool, rounds, announce)
+                    await self._play_song_game(guild, channel, host, pool, rounds, announce, into)
             finally:
                 # The games free these themselves, except when cancelled before their own ``try``.
                 release()
@@ -633,7 +641,9 @@ class GamesCog(QuizGameMixin, commands.Cog):
         self._quizzes[channel.id] = QuizSession(host.id, game="chain", task=_current_task())
         await self._play_chain(guild, channel, interaction.user, homophones, interaction.response.send_message)
 
-    async def _play_chain(self, guild: Any, channel: Any, host: Any, homophones: bool, announce: Callable[..., Awaitable[Any]]) -> None:
+    async def _play_chain(
+        self, guild: Any, channel: Any, host: Any, homophones: bool, announce: Callable[..., Awaitable[Any]], into: Any = None,
+    ) -> None:
         """Runs a claimed word chain from its rules (``announce``) to the end, then frees the channel."""
         use_homophones = homophones and homophones_available()
         playing = channel
@@ -645,8 +655,11 @@ class GamesCog(QuizGameMixin, commands.Cog):
             if homophones and not use_homophones:
                 text += "\n" + self._t(guild.id, "chain_no_homophones")
             await announce(text)
-            playing = await self._enter_game_channel(guild, channel, host, session)
-            replay = QuizAgainView(self, guild, channel, 5, None, False, game="chain", homophones=homophones)
+            playing = await self._enter_game_channel(guild, channel, host, session, into)
+            replay = QuizAgainView(
+                self, guild, channel, 5, None, False, game="chain", homophones=homophones,
+                play_in=playing if playing.id != channel.id else None,
+            )
             await self.run_chain(
                 playing, guild, WordChain(self.starter_word(guild.id), homophones=use_homophones), host.id,
                 session=session, replay=replay,
@@ -878,7 +891,8 @@ class GamesCog(QuizGameMixin, commands.Cog):
         return self._busy_at(guild.id, channel, host.id) or self._game_permission_problem(guild, channel, "guess_song")
 
     async def _play_song_game(
-        self, guild: Any, channel: Any, host: Any, pool: list, rounds: int, announce: Callable[[str], Awaitable[Any]]
+        self, guild: Any, channel: Any, host: Any, pool: list, rounds: int, announce: Callable[[str], Awaitable[Any]],
+        into: Any = None,
     ) -> None:
         """Runs a claimed song game (channel, host and guild taken) to the end, then hands everything back."""
         music = self.bot.get_cog("YTMusic")
@@ -892,8 +906,11 @@ class GamesCog(QuizGameMixin, commands.Cog):
         try:
             session = self._quizzes[channel.id]
             await announce(self._t(guild.id, "song_preparing", user=host.mention, rounds=rounds, channel=voice.channel.mention))
-            playing = await self._enter_game_channel(guild, channel, host, session)
-            replay = QuizAgainView(self, guild, channel, rounds, None, False, game="guess_song")
+            playing = await self._enter_game_channel(guild, channel, host, session, into)
+            replay = QuizAgainView(
+                self, guild, channel, rounds, None, False, game="guess_song",
+                play_in=playing if playing.id != channel.id else None,
+            )
             if voice_client is None:
                 voice_client = await voice.channel.connect()
                 joined = True
