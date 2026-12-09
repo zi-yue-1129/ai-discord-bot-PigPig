@@ -30,6 +30,7 @@ from .quiz import (
     similarity,
     usable_memory,
 )
+from .quiz_background import QuizKnowledge, compose_background
 
 if TYPE_CHECKING:
     from ..games import GamesCog
@@ -288,7 +289,7 @@ class QuizGameMixin:
         # Every model call counts against the host's quota, so retries on bad replies are capped.
         calls_left = math.ceil(count * limits.max_call_ratio)
         contents: set[str] = set()
-        candidates = []
+        candidates: list[Any] = []
         for memory in memories:
             metadata = memory.metadata or {}
             content = normalise_quiz_text(memory.content)
@@ -298,6 +299,7 @@ class QuizGameMixin:
                 contents.add(content)
                 candidates.append(memory)
 
+        knowledge = await self._quiz_knowledge(guild, candidates, limits.background_chars)
         charge = self._charge(host_id, guild.id)
         out_of_quota: QuotaExhausted | None = None
         quota_ended = asyncio.Event()
@@ -311,6 +313,7 @@ class QuizGameMixin:
         async def one(memory: Any) -> QuizQuestion | None:
             """Write and validate a candidate with the bot-wide model limit."""
             nonlocal out_of_quota, calls_left
+            background = compose_background(memory, candidates, knowledge, banned, limits.background_chars)
             while writing_allowed():
                 try:
                     async with self.limits.model_slots:
@@ -319,7 +322,7 @@ class QuizGameMixin:
                         calls_left -= 1
                         reply = await write_question(
                             orchestrator, str(guild.id), memory.content, charge, avoid=tuple(accepted_questions.values()),
-                            language=language, member_names=prompt_names,
+                            language=language, member_names=prompt_names, background=background,
                         )
                 except QuotaExhausted as error:
                     retry_after = error.retry_after
@@ -335,6 +338,7 @@ class QuizGameMixin:
                         return None
                     return parse_question(
                         reply, memory.content, memory.metadata or {}, names=names, banned=banned, cjk_language=cjk,
+                        extra_text=background,
                     )
             return None
 
@@ -370,6 +374,26 @@ class QuizGameMixin:
                         self.logger.error("A quiz candidate failed", exception=result, exc_info=True)
         if out_of_quota is not None:
             raise out_of_quota
+
+    async def _quiz_knowledge(self, guild: discord.Guild, candidates: list[Any], limit: int) -> QuizKnowledge:
+        """The server note and the notes of the candidates' channels, for the question writer's background.
+
+        Candidates were already filtered with ``_may_show``, so every channel here may be shown. A
+        missing provider or a failed read means no background; the quiz is still playable.
+        """
+        provider = getattr(getattr(getattr(self.bot, "orchestrator", None), "context_manager", None), "knowledge_provider", None)
+        if provider is None or limit <= 0:
+            return QuizKnowledge()
+        channel_ids = sorted({str((memory.metadata or {}).get("channel_id") or "") for memory in candidates} - {""})
+        try:
+            results = await asyncio.gather(*(provider.get(str(guild.id), channel_id) for channel_id in channel_ids))
+        except Exception:
+            # Background is optional context; log it and write questions from the memories alone.
+            self.logger.exception("Could not read the server and channel notes for the quiz", exc_info=True)
+            return QuizKnowledge()
+        guild_note = next((found.guild_knowledge for found in results if found.guild_knowledge), "")
+        channels = {channel_id: found.channel_knowledge for channel_id, found in zip(channel_ids, results) if found.channel_knowledge}
+        return QuizKnowledge(guild=guild_note or "", channels=channels)
 
     def _quiz_language(self, guild_id: int) -> tuple[str, bool]:
         """The language the questions are written in (default Traditional Chinese) and whether it is CJK."""

@@ -51,11 +51,13 @@ class QuizLimits:
         similarity_threshold: Questions at least this similar (0-1, character bigrams) to an earlier one are dropped.
         candidate_ratio: Memories sampled per question wanted (more choice, one model call at most per memory).
         max_call_ratio: Most model calls per question wanted; keeps a 30-question quiz inside the chat quota.
+        background_chars: Most characters of server/channel background shown to the writer per question (0: none).
     """
 
     similarity_threshold: float = 0.6
     candidate_ratio: int = 3
     max_call_ratio: float = 2.0
+    background_chars: int = 1500
 
     @classmethod
     def from_config(cls, config: Optional[Mapping[str, Any]]) -> "QuizLimits":
@@ -73,6 +75,7 @@ class QuizLimits:
             similarity_threshold=number("similarity_threshold", defaults.similarity_threshold, 0.2, 1.0),
             candidate_ratio=int(number("candidate_ratio", defaults.candidate_ratio, 1, 10)),
             max_call_ratio=number("max_call_ratio", defaults.max_call_ratio, 1.0, 5.0),
+            background_chars=int(number("background_chars", defaults.background_chars, 0, 4000)),
         )
 
 
@@ -124,6 +127,7 @@ def parse_question(
     names: Optional[Mapping[str, str]] = None,
     banned: Sequence[str] = (),
     cjk_language: bool = False,
+    extra_text: str = "",
 ) -> Optional[QuizQuestion]:
     """Builds a question from the model's JSON reply; None when it is malformed or not grounded.
 
@@ -137,6 +141,8 @@ def parse_question(
         names: Real, non-hidden members' names, keyed by ``normalise_quiz_text``.
         banned: Names (normalised) of hidden members that must appear in neither question nor options.
         cjk_language: Whether the quiz language is Chinese or Japanese (the question must then contain such text).
+        extra_text: Background the writer was shown besides the memory; wrong options may be copied from it,
+            but the correct option still has to come from ``memory_text``.
     """
     names = names or {}
     match = _JSON_RE.search(reply or "")
@@ -159,6 +165,7 @@ def parse_question(
     if not isinstance(answer, int) or isinstance(answer, bool) or not 0 <= answer < OPTION_COUNT:
         return None
     memory = normalise_quiz_text(memory_text)
+    known_text = memory + normalise_quiz_text(extra_text)
     correct = normalise_quiz_text(options[answer])
     if correct not in memory:
         return None
@@ -169,7 +176,7 @@ def parse_question(
     random.shuffle(pool)
     for index, option in enumerate(options):
         key = normalise_quiz_text(option)
-        if index == answer or key in memory or key in names or (numeric and _NUMBER_RE.match(key)):
+        if index == answer or key in known_text or key in names or (numeric and _NUMBER_RE.match(key)):
             continue
         if correct in names and pool:
             options[index] = pool.pop()
