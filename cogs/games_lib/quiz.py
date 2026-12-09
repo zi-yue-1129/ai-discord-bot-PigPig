@@ -22,7 +22,8 @@ ANSWER_SECONDS = 20
 MAX_QUIZ_ROUNDS = 30
 # Shared by quiz batches and the bot-wide limit on all game model attempts.
 MAX_MODEL_CALLS = 3
-LOOKAHEAD = 5
+LOOKAHEAD = 3
+QUOTA_WAIT_LIMIT_SECONDS = 60
 # Points for a correct answer: the base plus a bonus that shrinks to 0 at the deadline.
 BASE_POINTS = 500
 SPEED_POINTS = 500
@@ -134,17 +135,18 @@ class QuizRound:
     question: QuizQuestion
     started_at: float
     answers: Dict[int, tuple] = field(default_factory=dict)
-    expected: set = field(default_factory=set)
-    closed: asyncio.Event = field(default_factory=asyncio.Event)
+    returning_players: frozenset[int] = field(default_factory=frozenset)
+    advance: asyncio.Event = field(default_factory=asyncio.Event)
     awarded: Optional[Dict[int, int]] = None
 
     def answer(self, user_id: int, option: int, now: float) -> bool:
-        """Records an answer; False when the player already answered."""
-        if user_id in self.answers:
+        """Record a player's first answer while the round is open."""
+        if self.advance.is_set() or user_id in self.answers:
             return False
         self.answers[user_id] = (option, now - self.started_at)
-        if self.expected and self.expected <= self.answers.keys():
-            self.closed.set()
+        # Late joiners can answer while the round is open, but do not hold up auto-advance.
+        if self.returning_players and self.returning_players.issubset(self.answers):
+            self.advance.set()
         return True
 
     def points(self, streaks: Optional[Mapping[int, int]] = None) -> Dict[int, int]:

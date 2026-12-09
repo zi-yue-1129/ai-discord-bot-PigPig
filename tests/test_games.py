@@ -768,9 +768,11 @@ async def test_each_fallback_model_attempt_is_charged(monkeypatch: pytest.Monkey
 class QuizResponse:
     def __init__(self) -> None:
         self.sent: list = []
+        self.ephemeral: list[bool] = []
 
     async def send_message(self, text: str, **kwargs: Any) -> None:
         self.sent.append(text)
+        self.ephemeral.append(kwargs.get("ephemeral", False))
 
     async def defer(self) -> None:
         """Acknowledge a button press."""
@@ -793,13 +795,14 @@ def _quiz_interaction(channel: Any) -> Any:
 async def test_a_quiz_started_with_little_quota_left(
     cog: GamesCog, monkeypatch: pytest.MonkeyPatch, remaining: int, expected: str
 ) -> None:
+    """Drain any generated questions and show the quota notice after a long refusal."""
     models = FakeModels(monkeypatch, failing=0, reply=_reply())
     cog.bot.orchestrator = models.orchestrator
     cog.bot.rate_limiter = _limiter(1)
     if remaining == 0:
         cog.bot.rate_limiter.hit("chat", 10)
     cog.answer_seconds = cog.pause_seconds = 0
-    channel = FakeChannel({})
+    channel = FakeChannel({10: lambda question: question.answer})
 
     await GamesCog.quiz.callback(cog, _quiz_interaction(channel), rounds=3)
 
@@ -807,11 +810,105 @@ async def test_a_quiz_started_with_little_quota_left(
         # One question is written with the one request left; the quiz plays it instead of giving up.
         assert len(models.calls) == 1
         assert channel.sent[0].embed.title == "question_title|number=1|total=3"
+        assert channel.sent[-1].embed.title == "final_title|"
+        assert f"<@10> · {points_for(2):,}" in channel.sent[-1].embed.description
         assert "rate_limited|seconds=3600" in channel.sent[-1].embed.description
         assert "final_short|count=1|total=3" in channel.sent[-1].embed.description
     else:
         assert models.calls == []
         assert "rate_limited|seconds=3600" in channel.sent_text
+
+
+@pytest.mark.parametrize(("name", "value"), [("LOOKAHEAD", 3), ("QUOTA_WAIT_LIMIT_SECONDS", 60)])
+def test_quiz_feed_and_quota_limits(name: str, value: int) -> None:
+    """Pin the requested buffer size and inclusive quota-wait cutoff."""
+    from cogs.games_lib import quiz
+
+    assert getattr(quiz, name) == value
+
+
+@pytest.mark.asyncio
+async def test_quiz_retries_short_refusals_and_plays_the_question(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wait again on a second short refusal and charge before the successful write."""
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    cog.bot.orchestrator = models.orchestrator
+    cog.bot.vector_manager.store.memories = [_memory(MEMORY)]
+    decisions = iter((0.1, 0.1, 0.0))
+    attempts: list[float] = []
+    loop = asyncio.get_running_loop()
+
+    def charge(bucket: str, host_id: int, guild_id: int) -> float:
+        """Refuse two attempts for a short time and then grant the third."""
+        assert (bucket, host_id, guild_id) == ("chat", 10, GUILD_ID)
+        attempts.append(loop.time())
+        return next(decisions)
+
+    cog.bot.rate_limiter = SimpleNamespace(hit=charge)
+    channel = FakeChannel({})
+    await asyncio.wait_for(GamesCog.quiz.callback(cog, _quiz_interaction(channel), rounds=3), timeout=2)
+
+    assert models.calls == ["good"]
+    assert len(attempts) == 3
+    assert all(later - earlier >= 0.09 for earlier, later in zip(attempts, attempts[1:]))
+    assert channel.sent[0].embed.title == "question_title|number=1|total=3"
+    assert "rate_limited|" not in channel.sent[-1].embed.description
+
+
+@pytest.mark.asyncio
+async def test_quiz_long_quota_refusal_ends_pending_short_waits(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Play a successful reply and report the long refusal without waiting a minute."""
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    cog.bot.orchestrator = models.orchestrator
+    cog.bot.vector_manager.store.memories = [_memory(f"{MEMORY} {index}") for index in range(3)]
+    decisions = iter((0.0, 60.0, 61.0))
+    cog.bot.rate_limiter = SimpleNamespace(hit=lambda *_: next(decisions))
+    channel = FakeChannel({})
+
+    await asyncio.wait_for(GamesCog.quiz.callback(cog, _quiz_interaction(channel), rounds=3), timeout=1)
+
+    assert models.calls == ["good"]
+    assert channel.sent[0].embed.title == "question_title|number=1|total=3"
+    assert channel.sent[-1].embed.title == "final_title|"
+    assert "rate_limited|seconds=61" in channel.sent[-1].embed.description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["stop", "close"])
+async def test_quiz_quota_wait_releases_the_model_slot_and_can_end(
+    cog: GamesCog, monkeypatch: pytest.MonkeyPatch, finish: str,
+) -> None:
+    """End a wait at the inclusive cutoff through Stop or feed cancellation."""
+    from cogs.games_lib.quiz import QuestionFeed
+
+    models = FakeModels(monkeypatch, failing=0, reply=_reply())
+    cog.bot.orchestrator = models.orchestrator
+    cog.limits.model_slots = asyncio.Semaphore(1)
+    attempted, stopper = asyncio.Event(), asyncio.Event()
+
+    def charge(bucket: str, host_id: int, guild_id: int) -> float:
+        """Report a full minute of waiting before a model can be charged."""
+        assert not attempted.is_set()
+        attempted.set()
+        return 60.0
+
+    cog.bot.rate_limiter = SimpleNamespace(hit=charge)
+    feed = QuestionFeed(cog.question_stream(FakeGuild(), 1, host_id=10, stopper=stopper), target=1)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            # Do not give next() the stopper: the stream itself must end the wait.
+            pending = tasks.create_task(feed.next())
+            await asyncio.wait_for(attempted.wait(), timeout=1)
+            assert not (await asyncio.wait((pending,), timeout=0.02))[0]
+            await asyncio.wait_for(cog.limits.model_slots.acquire(), timeout=1)
+            cog.limits.model_slots.release()
+            if finish == "stop":
+                stopper.set()
+            else:
+                await asyncio.wait_for(feed.close(), timeout=1)
+            assert await asyncio.wait_for(pending, timeout=1) is None
+        assert feed.error is None and models.calls == []
+    finally:
+        await feed.close()
 
 
 @pytest.mark.asyncio
@@ -999,6 +1096,92 @@ async def test_quiz_feed_uses_origin_for_privacy_and_reports_unwritten_questions
     assert (feed.played, feed.target) == (1, 2)
 
 
+class QuizButtonChannel(FakeChannel):
+    """Expose active question messages so tests can press their real buttons."""
+
+    def __init__(self) -> None:
+        """Start with no automatic answers."""
+        super().__init__({})
+        self.questions: asyncio.Queue[FakeMessage] = asyncio.Queue()
+
+    async def send(self, content: Any = None, embed: Any = None, view: Any = None, allowed_mentions: Any = None) -> FakeMessage:
+        """Publish the question message to the test."""
+        message = await super().send(content, embed, view, allowed_mentions)
+        if hasattr(view, "round"):
+            self.questions.put_nowait(message)
+        return message
+
+    async def press(self, message: FakeMessage, label: str, user_id: int) -> QuizResponse:
+        """Dispatch a button click and return its interaction response."""
+        button = next((item for item in message.view.children if item.label == label), None)
+        assert button is not None, f"Missing quiz button {label!r}"
+        interaction = _quiz_interaction(self)
+        interaction.user.id = user_id
+        await button.callback(interaction)
+        return interaction.response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("skipper", "then_stop"), [(10, False), (12, False), (10, True)])
+async def test_quiz_skip_checks_permission_and_scores_answers(cog: GamesCog, skipper: int, then_stop: bool) -> None:
+    """Reject a stranger, then score an early close by the host or a moderator."""
+    from cogs.games_lib.quiz import QuizSession
+
+    channel = QuizButtonChannel()
+    channel.permissions_for = lambda member: discord.Permissions(manage_threads=member.id == 12)
+    cog.answer_seconds = 60
+    cog._now = lambda: 100.0
+    question = QuizQuestion("Question", ["a", "b", "c", "d"], 0, "500")
+    async with asyncio.TaskGroup() as tasks:
+        quiz = tasks.create_task(cog.run_quiz(channel, FakeGuild(), [question], session=QuizSession(host_id=10)))
+        message = await asyncio.wait_for(channel.questions.get(), timeout=1)
+        await channel.press(message, "A", 11)
+        denied = await channel.press(message, "skip_button|", 11)
+        assert denied.sent == ["skip_not_allowed|"] and denied.ephemeral == [True]
+        assert not (await asyncio.wait((quiz,), timeout=0.02))[0]
+        assert (await channel.press(message, "skip_button|", skipper)).deferred
+        assert (await channel.press(message, "skip_button|", skipper)).deferred
+        if then_stop:
+            await channel.press(message, "stop_button|", 10)
+        board = await asyncio.wait_for(quiz, timeout=1)
+    assert board.totals == {11: points_for(0)}
+    assert "✅ **A.** a" in message.edits[0][0].description
+    assert channel.sent[-1].embed.title == ("stopped_title|user=<@10>" if then_stop else "final_title|")
+
+
+@pytest.mark.asyncio
+async def test_quiz_auto_advances_only_after_all_returning_players_answer(cog: GamesCog) -> None:
+    """Wait out the first round and include previously incorrect players in the next round."""
+    cog.answer_seconds = 0.2
+    cog._now = lambda: 100.0
+
+    class Channel(QuizButtonChannel):
+        """Give round two a long timer so finishing it proves auto-advance."""
+
+        async def send(self, content: Any = None, embed: Any = None, view: Any = None, allowed_mentions: Any = None) -> FakeMessage:
+            """Increase the countdown after the first displayed question."""
+            if self.sent:
+                cog.answer_seconds = 60
+            return await super().send(content, embed, view, allowed_mentions)
+
+    channel = Channel()
+    question = QuizQuestion("Question", ["a", "b", "c", "d"], 0, "500")
+    async with asyncio.TaskGroup() as tasks:
+        quiz = tasks.create_task(cog.run_quiz(channel, FakeGuild(), [question, question]))
+        first = await asyncio.wait_for(channel.questions.get(), timeout=1)
+        await channel.press(first, "A", 10)
+        await channel.press(first, "B", 11)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(channel.questions.get(), timeout=0.02)
+        second = await asyncio.wait_for(channel.questions.get(), timeout=1)
+        await channel.press(second, "A", 10)
+        await channel.press(second, "A", 12)
+        assert not (await asyncio.wait((quiz,), timeout=0.02))[0]
+        await channel.press(second, "A", 11)
+        board = await asyncio.wait_for(quiz, timeout=1)
+    assert board.totals == {10: 2 * points_for(0) + STREAK_POINTS, 11: points_for(0), 12: points_for(0)}
+
+
 @pytest.mark.asyncio
 async def test_stopping_a_question_reveals_the_answer_and_saves_only_completed_rounds(cog: GamesCog) -> None:
     """An answer submitted before Stop earns points only in a completed round."""
@@ -1014,6 +1197,7 @@ async def test_stopping_a_question_reveals_the_answer_and_saves_only_completed_r
             """Post the question and dispatch the stop button for the second round."""
             message = await super().send(content, embed, view, allowed_mentions)
             if len(self.sent) == 1:
+                view.round.answer(11, 1, view.round.started_at)
                 cog.answer_seconds = 0
             elif len(self.sent) == 2:
                 cog.answer_seconds = 60
@@ -1106,9 +1290,9 @@ async def test_only_the_host_or_a_channel_moderator_can_stop(cog: GamesCog, perm
 
 
 # ------------------------------------------------------------------ accuracy, streaks, early close, weekly board
-def _round(answers: dict, expected: set | None = None) -> QuizRound:
+def _round(answers: dict) -> QuizRound:
     question = QuizQuestion(question="q", options=["a", "b", "c", "d"], answer=0)
-    quiz_round = QuizRound(question=question, started_at=0.0, expected=expected or set())
+    quiz_round = QuizRound(question=question, started_at=0.0)
     for user_id, option in answers.items():
         quiz_round.answer(user_id, option, 1.0)
     return quiz_round
@@ -1135,14 +1319,6 @@ def test_mvp_is_the_top_scorer_and_none_when_nobody_scored() -> None:
     assert board.mvp() is None
     board.record(_round({1: 1, 2: 0}))
     assert board.mvp() == 2
-
-
-def test_a_round_closes_early_once_every_earlier_player_has_answered() -> None:
-    quiz_round = _round({1: 0}, expected={1, 2})
-    assert not quiz_round.closed.is_set()
-    quiz_round.answer(2, 1, 2.0)
-    assert quiz_round.closed.is_set()
-    assert not _round({1: 0}).closed.is_set()  # first question: nobody is expected yet
 
 
 def test_the_weekly_quiz_ranking_skips_games_from_non_public_channels(store: CommunityStore) -> None:
