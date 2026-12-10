@@ -120,6 +120,15 @@ class QuizQuestion:
     jump_url: Optional[str] = None
 
 
+MAX_TOPIC_LENGTH = 100
+
+
+def clean_topic(text: Any, limit: int = MAX_TOPIC_LENGTH) -> str:
+    """A host-supplied topic as one short plain line: no control characters, mentions or markup, at most ``limit`` characters."""
+    text = re.sub(r"<[@#!&][^>]*>|[\x00-\x1f\x7f`<>]", " ", str(text or ""))
+    return " ".join(text.split())[:limit].strip()
+
+
 def normalise_quiz_text(text: str) -> str:
     """Return the case- and whitespace-insensitive comparison form."""
     return _SPACES_RE.sub("", str(text)).casefold()

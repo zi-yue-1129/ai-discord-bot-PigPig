@@ -7,6 +7,7 @@
         "unavailable": "問答需要伺服器記憶和 AI 模型，目前其中一個無法使用。",
         "preparing": "🧠 {user} 開了一場 {rounds} 題的伺服器知識問答，正在出題…",
         "no_memories": "出不了題：這個伺服器的記憶還不夠多（或指定的範圍內沒有）。",
+        "topic_member_unavailable": "這位成員不能當題目主題（找不到、是機器人，或已選擇不被列入）。",
         "failed": "出了點問題，遊戲中止了。",
         "question_title": "❓ 第 {number}/{total} 題",
         "question_footer": "{seconds} 秒內選 A–D，越快答對分數越高。",

@@ -1484,3 +1484,103 @@ def test_the_weekly_quiz_ranking_skips_games_from_non_public_channels(store: Com
     store.add_game_scores(GUILD_ID, "chain", {3: 500}, 12.0)
     assert store.game_points(GUILD_ID, game="quiz", public_only=True) == [(1, 100)]
     assert store.game_points(GUILD_ID, game="quiz") == [(2, 900), (1, 100)]
+
+
+# ------------------------------------------------------------------ topic and member
+
+
+class TopicGuild(FakeGuild):
+    """FakeGuild with members: 7 is a normal member, 13 opted out (see the ``cog`` fixture), 99 is a bot."""
+
+    def __init__(self) -> None:
+        self.members = [
+            SimpleNamespace(id=7, display_name="小明", global_name=None, name="ming", bot=False),
+            SimpleNamespace(id=13, display_name="隱藏者", global_name=None, name="hidden", bot=False),
+            SimpleNamespace(id=99, display_name="機器豬", global_name=None, name="bot", bot=True),
+        ]
+
+    def get_member(self, member_id: int) -> Any:
+        return next((member for member in self.members if member.id == member_id), None)
+
+
+class SearchStore(FakeVectorStore):
+    def __init__(self, memories: list) -> None:
+        super().__init__(memories)
+        self.searches: list = []
+
+    async def sample_memories(self, guild_id: str, limit: int, channel_id: Any = None, since: Any = None, user_id: Any = None) -> list:
+        self.calls.append((guild_id, limit, channel_id, since, user_id))
+        return self.memories[:limit]
+
+    async def search(self, vector_query: Any = None, keyword_query: Any = None, user_id: Any = None, channel_id: Any = None, guild_id: Any = None) -> list:
+        self.searches.append((vector_query, keyword_query, user_id, channel_id, guild_id))
+        return self.memories
+
+
+async def _write_capture(seen: list, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def write(orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None, avoid: Sequence[str] = (), **kwargs: Any) -> str:
+        seen.append(kwargs.get("focus"))
+        return _reply()
+
+    monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
+
+
+@pytest.mark.asyncio
+async def test_a_free_text_topic_searches_memories_and_reaches_the_writer(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    cog.bot.vector_manager = SimpleNamespace(store=SearchStore([_memory(MEMORY)]))
+    seen: list = []
+    await _write_capture(seen, monkeypatch)
+
+    questions = await cog.make_questions(TopicGuild(), 1, topic="  拉麵 `店`\n<@7> ")
+
+    assert len(questions) == 1
+    assert cog.bot.vector_manager.store.searches == [("拉麵 店", "拉麵 店", None, None, str(GUILD_ID))]
+    assert seen == ["topic: 拉麵 店"]
+
+
+@pytest.mark.asyncio
+async def test_a_member_topic_only_uses_memories_that_member_took_part_in(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    cog.bot.vector_manager = SimpleNamespace(store=SearchStore([_memory(MEMORY)]))
+    seen: list = []
+    await _write_capture(seen, monkeypatch)
+
+    questions = await cog.make_questions(TopicGuild(), 1, member_id=7)
+
+    assert len(questions) == 1
+    assert cog.bot.vector_manager.store.calls[0][-1] == "7"
+    assert seen == ["questions about the member named 小明"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member_id", [13, 99, 12345])
+async def test_hidden_bot_and_unknown_members_cannot_be_a_topic(cog: GamesCog, monkeypatch: pytest.MonkeyPatch, member_id: int) -> None:
+    store = SearchStore([_memory(MEMORY)])
+    cog.bot.vector_manager = SimpleNamespace(store=store)
+    seen: list = []
+    await _write_capture(seen, monkeypatch)
+
+    assert await cog.make_questions(TopicGuild(), 1, member_id=member_id) == []
+    assert not store.calls and not seen
+    assert cog.quiz_subject_problem(TopicGuild(), member_id) == cog._t(GUILD_ID, "topic_member_unavailable")
+
+
+@pytest.mark.asyncio
+async def test_a_topic_naming_a_hidden_member_gives_no_questions(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = SearchStore([_memory(MEMORY)])
+    cog.bot.vector_manager = SimpleNamespace(store=store)
+    seen: list = []
+    await _write_capture(seen, monkeypatch)
+
+    assert await cog.make_questions(TopicGuild(), 1, topic="隱藏者 的事") == []
+    assert not store.searches and not seen
+
+
+@pytest.mark.asyncio
+async def test_a_topic_without_matching_memories_does_not_fall_back_to_random_ones(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = SearchStore([])
+    cog.bot.vector_manager = SimpleNamespace(store=store)
+    seen: list = []
+    await _write_capture(seen, monkeypatch)
+
+    assert await cog.make_questions(TopicGuild(), 3, topic="不存在的東西") == []
+    assert store.searches and not store.calls

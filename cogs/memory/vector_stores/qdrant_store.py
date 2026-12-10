@@ -317,6 +317,7 @@ class QdrantStore(VectorStoreInterface):
         limit: int,
         channel_id: Optional[str] = None,
         since: Optional[float] = None,
+        user_id: Optional[str] = None,
     ) -> List[MemoryFragment]:
         """Returns up to ``limit`` random memories of one guild (for quiz questions).
 
@@ -325,10 +326,11 @@ class QdrantStore(VectorStoreInterface):
             limit: How many to return.
             channel_id: Only memories from this channel.
             since: Only memories that started at or after this UNIX time.
+            user_id: Only memories this member took part in.
         """
         from qdrant_client.models import Range, Sample, SampleQuery
 
-        conditions = self._metadata_conditions(user_id=None, channel_id=channel_id, guild_id=guild_id)
+        conditions = self._metadata_conditions(user_id=user_id, channel_id=channel_id, guild_id=guild_id)
         if since is not None:
             conditions.append(FieldCondition(key="metadata.start_timestamp", range=Range(gte=float(since))))
         search_filter = Filter(must=conditions)
