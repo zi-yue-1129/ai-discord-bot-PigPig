@@ -36,7 +36,9 @@ from .games_lib.chain import (
 )
 from .games_lib.discord_quiz import THREAD_TYPES, QuizAgainView, QuizGameMixin, StopView
 from .games_lib.discord_quiz import QuizView as QuizView
-from .games_lib.quiz import ANSWER_SECONDS, MAX_MODEL_CALLS, MAX_QUIZ_ROUNDS, QuizLimits, QuizScoreboard, QuizSession
+from .games_lib.quiz import (
+    ANSWER_SECONDS, MAX_MODEL_CALLS, MAX_QUIZ_ROUNDS, MAX_TOPIC_LENGTH, QuizLimits, QuizScoreboard, QuizSession, clean_topic,
+)
 from .games_lib import song_guess
 from .language_manager import LanguageManager
 from .music_lib.context import PlaybackContext
@@ -292,13 +294,23 @@ class GamesCog(QuizGameMixin, commands.Cog):
         send = "send_messages_in_threads" if in_thread else "send_messages"
         return all(getattr(permissions, name, False) for name in ("view_channel", send, "use_application_commands"))
 
+    def quiz_subject_problem(self, guild: Any, member_id: Optional[int]) -> Optional[str]:
+        """Why a quiz cannot be about ``member_id`` (a hidden member, a bot or a stranger all get the same answer), or None."""
+        if member_id is None:
+            return None
+        member = guild.get_member(int(member_id))
+        hidden = self._hidden_ids(guild)
+        if member is None or getattr(member, "bot", False) or hidden is None or member.id in hidden:
+            return self._t(guild.id, "topic_member_unavailable")
+        return None
+
     def _forget_offer(self, offer: GameOfferView) -> None:
         if self._offers.get(offer.host.id) is offer:
             del self._offers[offer.host.id]
 
     async def offer_game(
         self, game: str, guild: Any, channel: Any, host: Any, rounds: int = 5, *, homophones: bool = False,
-        days: Optional[int] = None, this_channel: bool = False,
+        days: Optional[int] = None, this_channel: bool = False, topic: str = "", member_id: Optional[int] = None,
     ) -> Optional[str]:
         """Posts a game offer with Start and Cancel buttons for ``host`` (the AI's ``start_server_game`` tool).
 
@@ -316,6 +328,10 @@ class GamesCog(QuizGameMixin, commands.Cog):
             options = {"homophones": bool(homophones)}
         elif game == "quiz":
             options.update(days=max(1, min(int(days), 3650)) if days else None, this_channel=bool(this_channel))
+            options.update(topic=clean_topic(topic), member_id=member_id)
+            subject_problem = self.quiz_subject_problem(guild, member_id)
+            if subject_problem is not None:
+                return subject_problem
         if not self.host_may_play(channel, host):
             return self._t(guild.id, "offer_denied")
         problem, _ = await self._start_problem(game, guild, channel, host)
@@ -350,7 +366,8 @@ class GamesCog(QuizGameMixin, commands.Cog):
 
     async def start_game(
         self, game: str, guild: Any, channel: Any, host: Any, rounds: int = 5, *, homophones: bool = False,
-        days: Optional[int] = None, this_channel: bool = False, play_in: Any = None,
+        days: Optional[int] = None, this_channel: bool = False, play_in: Any = None, topic: str = "",
+        member_id: Optional[int] = None,
     ) -> Optional[str]:
         """Starts a game hosted by ``host`` in ``channel`` in the background (Start on an offer of the AI).
 
@@ -370,6 +387,8 @@ class GamesCog(QuizGameMixin, commands.Cog):
         problem, pool = await self._start_problem(game, guild, channel, host)
         if problem is None and self._unloaded:
             problem = self._t(guild.id, "unavailable")
+        if problem is None and game == "quiz":
+            problem = self.quiz_subject_problem(guild, member_id)
         # Checked again after the reads above: the host's permissions may have changed meanwhile.
         if problem is None and not self.host_may_play(channel, host):
             problem = self._t(guild.id, "offer_denied")
@@ -383,6 +402,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
             return await announce_in.send(text, allowed_mentions=allowed_mentions or discord.AllowedMentions.none())
 
         days = max(1, min(int(days), 3650)) if days else None
+        topic = clean_topic(topic)
         started = False
         game_session = QuizSession(host.id, game=game)
 
@@ -401,7 +421,9 @@ class GamesCog(QuizGameMixin, commands.Cog):
                 if into is not None:
                     announce_in = into
                 if game == "quiz":
-                    await self._play_quiz(guild, channel, host, rounds, days, this_channel, announce, into)
+                    await self._play_quiz(
+                        guild, channel, host, rounds, days, this_channel, announce, into, topic=topic, member_id=member_id,
+                    )
                 elif game == "chain":
                     await self._play_chain(guild, channel, host, homophones, announce, into)
                 else:
@@ -432,6 +454,8 @@ class GamesCog(QuizGameMixin, commands.Cog):
         rounds="How many questions (3-30)",
         days="Only use memories from the last this many days",
         this_channel="Only use memories from this channel",
+        topic="Ask about this topic (free text)",
+        member="Ask about this member",
     )
     async def quiz(
         self,
@@ -439,12 +463,18 @@ class GamesCog(QuizGameMixin, commands.Cog):
         rounds: app_commands.Range[int, 3, MAX_QUIZ_ROUNDS] = 5,
         days: Optional[app_commands.Range[int, 1, 3650]] = None,
         this_channel: bool = False,
+        topic: Optional[app_commands.Range[str, 1, MAX_TOPIC_LENGTH]] = None,
+        member: Optional[discord.Member] = None,
     ) -> None:
         """Start a quiz in this channel using the supplied memory filters."""
         guild, channel, host = interaction.guild, interaction.channel, interaction.user
+        topic = clean_topic(topic)
+        member_id = member.id if member is not None else None
         problem, _ = await self._start_problem("quiz", guild, channel, host)
         if problem is None and self._unloaded:
             problem = self._t(guild.id, "unavailable")
+        if problem is None:
+            problem = self.quiz_subject_problem(guild, member_id)
         if problem is not None:
             await interaction.response.send_message(problem, ephemeral=True)
             return
@@ -452,6 +482,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
         self._quizzes[channel.id] = QuizSession(host.id, task=_current_task())
         await self._play_quiz(
             guild, channel, host, _clamp_rounds("quiz", rounds), days, this_channel, interaction.response.send_message,
+            topic=topic, member_id=member_id,
         )
 
     @game.command(name="stop", description="Stop the game running in this channel")

@@ -26,6 +26,7 @@ from .quiz import (
     QuizScoreboard,
     QuizSession,
     QuizLimits,
+    clean_topic,
     normalise_quiz_text,
     parse_question,
     similarity,
@@ -122,7 +123,8 @@ class QuizAgainView(discord.ui.View):
 
     def __init__(
         self, cog: GamesCog, guild: discord.Guild, origin: Any, rounds: int, days: int | None, this_channel: bool,
-        game: str = "quiz", homophones: bool = False, play_in: Any = None,
+        game: str = "quiz", homophones: bool = False, play_in: Any = None, topic: str = "",
+        member_id: int | None = None,
     ) -> None:
         """Remember the origin and options needed to start the next game.
 
@@ -138,6 +140,8 @@ class QuizAgainView(discord.ui.View):
         self.game = game
         self.homophones = homophones
         self.play_in = play_in
+        self.topic = topic
+        self.member_id = member_id
         self.message: discord.Message | None = None
         self.pending = False
         self.done = False
@@ -165,6 +169,7 @@ class QuizAgainView(discord.ui.View):
                 problem = await self.cog.start_game(
                     self.game, self.guild, self.origin, interaction.user, self.rounds,
                     homophones=self.homophones, days=self.days, this_channel=self.this_channel, play_in=self.play_in,
+                    **({"topic": self.topic, "member_id": self.member_id} if self.game == "quiz" else {}),
                 )
             except Exception:
                 # Leave the button available when admission itself fails.
@@ -230,6 +235,8 @@ class QuizGameMixin:
         since: float | None = None,
         here: int | None = None,
         host_id: int | None = None,
+        topic: str = "",
+        member_id: int | None = None,
     ) -> list[QuizQuestion]:
         """Collect a quiz stream for callers that need a prewritten list.
 
@@ -238,7 +245,9 @@ class QuizGameMixin:
         """
         questions: list[QuizQuestion] = []
         try:
-            async for question in self.question_stream(guild, count, channel_id, since, here, host_id):
+            async for question in self.question_stream(
+                guild, count, channel_id, since, here, host_id, topic=topic, member_id=member_id,
+            ):
                 questions.append(question)
         except QuotaExhausted:
             if not questions:
@@ -257,6 +266,8 @@ class QuizGameMixin:
         host_id: int | None = None,
         *,
         stopper: asyncio.Event | None = None,
+        topic: str = "",
+        member_id: int | None = None,
     ) -> AsyncGenerator[QuizQuestion, None]:
         """Yield unique questions as model replies arrive from eligible memories.
 
@@ -268,6 +279,8 @@ class QuizGameMixin:
             here: Origin channel whose memories may be shown to its own audience.
             host_id: Member to charge for model attempts.
             stopper: Signal that ends generation, including any quota wait.
+            topic: Free-text subject the host asked for; memories are searched for it.
+            member_id: Member the quiz is about (only memories they took part in); never a hidden member.
 
         Yields:
             A grounded question with a new question text and correct answer.
@@ -280,11 +293,29 @@ class QuizGameMixin:
         if store is None or orchestrator is None or count <= 0 or (stopper is not None and stopper.is_set()):
             return
         limits: QuizLimits = getattr(self, "quiz_limits", None) or QuizLimits()
-        memories = await store.sample_memories(
-            str(guild.id), count * limits.candidate_ratio, channel_id=channel_id, since=since,
-        )
+        topic = clean_topic(topic)
         hidden = list(self.store.optouts(guild.id))
         names, banned = self._quiz_member_names(guild)
+        focus = ""
+        if member_id is not None:
+            subject = guild.get_member(int(member_id))
+            hidden_ids = self._hidden_ids(guild)
+            # Fail closed: an unreadable opt-out list, a hidden member, a bot or a stranger gives no questions.
+            if subject is None or getattr(subject, "bot", False) or hidden_ids is None or subject.id in hidden_ids:
+                return
+            focus = f"questions about the member named {clean_topic(subject.display_name, 40)}"
+            member_id = subject.id
+        # A topic naming a hidden member would steer the quiz to them: no questions at all.
+        folded_topic = normalise_quiz_text(topic)
+        if topic and any(name in folded_topic for name in banned):
+            return
+        if topic:
+            focus = f"{focus}; topic: {topic}" if focus else f"topic: {topic}"
+        wanted = count * limits.candidate_ratio
+        if topic:
+            memories = await self._topic_memories(store, guild, topic, wanted, channel_id, since, member_id)
+        else:
+            memories = await self._sample_memories(store, guild, wanted, channel_id, since, member_id)
         prompt_names = random.sample(sorted(names.values()), min(PROMPT_NAME_COUNT, len(names)))
         language, cjk = self._quiz_language(guild.id)
         # Every model attempt (a fallback model's too) counts against the host's quota, so they are capped.
@@ -335,7 +366,7 @@ class QuizGameMixin:
                             return None
                         reply = await write_question(
                             orchestrator, str(guild.id), memory.content, charge, avoid=tuple(accepted_questions.values()),
-                            language=language, member_names=prompt_names, background=background,
+                            language=language, member_names=prompt_names, background=background, focus=focus,
                         )
                 except AttemptBudgetExhausted:
                     # No attempt left to charge: this candidate and the rest are skipped.
@@ -390,6 +421,31 @@ class QuizGameMixin:
                         self.logger.error("A quiz candidate failed", exception=result, exc_info=True)
         if out_of_quota is not None:
             raise out_of_quota
+
+    @staticmethod
+    async def _sample_memories(
+        store: Any, guild: discord.Guild, limit: int, channel_id: str | None, since: float | None, member_id: int | None,
+    ) -> list[Any]:
+        """Random memories, only those ``member_id`` took part in when given."""
+        extra = {"user_id": str(member_id)} if member_id is not None else {}
+        return await store.sample_memories(str(guild.id), limit, channel_id=channel_id, since=since, **extra)
+
+    @staticmethod
+    async def _topic_memories(
+        store: Any, guild: discord.Guild, topic: str, limit: int, channel_id: str | None, since: float | None,
+        member_id: int | None,
+    ) -> list[Any]:
+        """Memories that match ``topic`` (vector plus keyword search); none when the store cannot search."""
+        search = getattr(store, "search", None)
+        if search is None:
+            return []
+        found = await search(
+            vector_query=topic, keyword_query=topic, user_id=str(member_id) if member_id is not None else None,
+            channel_id=channel_id, guild_id=str(guild.id),
+        )
+        if since is not None:
+            found = [memory for memory in found if float((memory.metadata or {}).get("start_timestamp") or 0) >= since]
+        return list(found)[:limit]
 
     async def _quiz_knowledge(self, guild: discord.Guild, candidates: list[Any], limit: int) -> QuizKnowledge:
         """The server note and the notes of the candidates' channels, for the question writer's background.
@@ -891,7 +947,8 @@ class QuizGameMixin:
 
     async def _play_quiz(
         self, guild: discord.Guild, channel: Any, host: discord.Member, rounds: int, days: int | None,
-        this_channel: bool, announce: Callable[..., Awaitable[Any]], into: Any = None,
+        this_channel: bool, announce: Callable[..., Awaitable[Any]], into: Any = None, topic: str = "",
+        member_id: int | None = None,
     ) -> None:
         """Run an admitted quiz and release both channel claims when it ends."""
         quiet = discord.AllowedMentions.none()
@@ -904,10 +961,11 @@ class QuizGameMixin:
             since = self._now() - days * 86400 if days else None
             stream = self.question_stream(
                 guild, rounds, str(channel.id) if this_channel else None, since, here=channel.id, host_id=host.id,
-                stopper=session.stopped,
+                stopper=session.stopped, topic=topic, member_id=member_id,
             )
             replay = QuizAgainView(
                 self, guild, channel, rounds, days, this_channel, play_in=playing if playing.id != channel.id else None,
+                topic=topic, member_id=member_id,
             )
             await self.run_quiz(
                 playing, guild, QuestionFeed(stream, target=rounds), here=channel.id, session=session, replay=replay,

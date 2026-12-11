@@ -284,11 +284,41 @@ async def test_offer_options_are_kept_in_range(games: GamesCog) -> None:
     games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=None))
 
     await tool.coroutine(game="quiz", rounds=50, days=99999, this_channel=True)
-    assert channel.sent[-1][1]["view"].options == {"rounds": 30, "days": 3650, "this_channel": True}
+    assert channel.sent[-1][1]["view"].options == {
+        "rounds": 30, "days": 3650, "this_channel": True, "topic": "", "member_id": None,
+    }
     await tool.coroutine(game="quiz", rounds=1, days=0)
-    assert channel.sent[-1][1]["view"].options == {"rounds": 3, "days": None, "this_channel": False}
+    assert channel.sent[-1][1]["view"].options == {
+        "rounds": 3, "days": None, "this_channel": False, "topic": "", "member_id": None,
+    }
     await tool.coroutine(game="chain", rounds=7, homophones=True)
     assert channel.sent[-1][1]["view"].options == {"homophones": True}
+
+
+@pytest.mark.asyncio
+async def test_a_quiz_offer_can_name_a_topic_and_a_member(games: GamesCog) -> None:
+    channel = FakeChannel()
+    members = {
+        HOST_ID: _member(HOST_ID), 5: _member(5, name="小明"), 6: _member(6, name="機器人", bot=True), 7: _member(7, name="隱藏者"),
+    }
+    guild = SimpleNamespace(id=GUILD_ID, get_member=members.get, voice_client=None, members=list(members.values()))
+    for member in members.values():
+        member.name, member.global_name = member.display_name, None
+    tool = _tool(GameTools, _runtime({"GamesCog": games}, channel, members, guild))
+    games.bot.orchestrator = object()
+    games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=None))
+
+    games.store.set_optout(GUILD_ID, 7, True)  # creates the community database; member 7 is hidden
+    await tool.coroutine(game="quiz", rounds=5, topic=" 火鍋 ", about_member="<@5>")
+    assert channel.sent[-1][1]["view"].options["topic"] == "火鍋"
+    assert channel.sent[-1][1]["view"].options["member_id"] == 5
+    await tool.coroutine(game="quiz", rounds=5, about_member="小明")
+    assert channel.sent[-1][1]["view"].options["member_id"] == 5
+    posted = len(channel.sent)
+    # A bot, a stranger or an ambiguous name is refused without posting an offer.
+    for who in ("機器人", "nobody", "<@12345>", "<@7>"):
+        assert (await tool.coroutine(game="quiz", about_member=who)).startswith("The game could not start:")
+    assert len(channel.sent) == posted
 
 
 @pytest.mark.asyncio
