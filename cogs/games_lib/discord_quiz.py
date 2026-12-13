@@ -359,6 +359,8 @@ class QuizGameMixin:
             """Write and validate a candidate with the bot-wide model limit."""
             nonlocal out_of_quota, calls_left
             background = compose_background(memory, candidates, knowledge, banned, background_chars)
+            # A rejected reply gets one more try on the same memory (it costs another model attempt).
+            rejected = 0
             while writing_allowed():
                 try:
                     async with self.limits.model_slots:
@@ -383,10 +385,13 @@ class QuizGameMixin:
                 else:
                     if not reply:
                         return None
-                    return parse_question(
+                    question = parse_question(
                         reply, memory.content, memory.metadata or {}, names=names, banned=banned, cjk_language=cjk,
                         extra_text=background,
                     )
+                    rejected += 1
+                    if question is not None or rejected > 1:
+                        return question
             return None
 
         while candidates and len(accepted_questions) < count and writing_allowed():

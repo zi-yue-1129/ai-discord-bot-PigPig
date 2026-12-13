@@ -214,3 +214,13 @@ def test_hidden_members_mentions_are_banned_as_well_as_their_names(cog: GamesCog
     note = "<@13> 也負責聚餐"
     reply = _people_reply(["小華", "小明", "<@13>", "小芳"])
     assert parse_question(reply, PEOPLE_MEMORY, META, names=NAMES, banned=banned, extra_text=note) is None
+
+
+def test_a_rejected_reply_logs_why(caplog) -> None:
+    from cogs.games_lib.quiz import parse_question
+
+    with caplog.at_level("WARNING"):
+        assert parse_question("not json", "some memory text here", {}) is None
+        assert parse_question('{"question":"q","options":["a","b","c","d"],"answer":0}', "memory without it", {}) is None
+    text = caplog.text
+    assert "no JSON object in reply" in text and "correct option not found in memory" in text
