@@ -1512,8 +1512,9 @@ class SearchStore(FakeVectorStore):
         self.calls.append((guild_id, limit, channel_id, since, user_id))
         return self.memories[:limit]
 
-    async def search(self, vector_query: Any = None, keyword_query: Any = None, user_id: Any = None, channel_id: Any = None, guild_id: Any = None) -> list:
+    async def search(self, vector_query: Any = None, keyword_query: Any = None, user_id: Any = None, channel_id: Any = None, guild_id: Any = None, vector_k: Any = None, keyword_k: Any = None) -> list:
         self.searches.append((vector_query, keyword_query, user_id, channel_id, guild_id))
+        self.ks = (vector_k, keyword_k)
         return self.memories
 
 
@@ -1536,6 +1537,8 @@ async def test_a_free_text_topic_searches_memories_and_reaches_the_writer(cog: G
     assert len(questions) == 1
     assert cog.bot.vector_manager.store.searches == [("拉麵 店", "拉麵 店", None, None, str(GUILD_ID))]
     assert seen == ["topic: 拉麵 店"]
+    # Ask for as many candidates as a normal quiz samples, not the chat-sized default of 5 + 3.
+    assert cog.bot.vector_manager.store.ks == (3, 3)
 
 
 @pytest.mark.asyncio

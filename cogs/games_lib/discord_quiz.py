@@ -441,7 +441,7 @@ class QuizGameMixin:
             return []
         found = await search(
             vector_query=topic, keyword_query=topic, user_id=str(member_id) if member_id is not None else None,
-            channel_id=channel_id, guild_id=str(guild.id),
+            channel_id=channel_id, guild_id=str(guild.id), vector_k=limit, keyword_k=limit,
         )
         if since is not None:
             found = [memory for memory in found if float((memory.metadata or {}).get("start_timestamp") or 0) >= since]

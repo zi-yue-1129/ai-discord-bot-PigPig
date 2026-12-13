@@ -158,9 +158,13 @@ class VectorStoreInterface(ABC):
         user_id: Optional[str] = None,
         channel_id: Optional[str] = None,
         guild_id: Optional[str] = None,
+        vector_k: Optional[int] = None,
+        keyword_k: Optional[int] = None,
     ) -> List[MemoryFragment]:
         """
         Performs a hybrid search using separate vector and keyword queries.
+
+        `vector_k` / `keyword_k` override the configured result counts for this call.
 
         At least one of `vector_query` or `keyword_query` must be provided.
         Implementations should handle the following cases:

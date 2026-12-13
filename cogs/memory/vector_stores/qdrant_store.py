@@ -456,13 +456,18 @@ class QdrantStore(VectorStoreInterface):
         user_id: Optional[str] = None,
         channel_id: Optional[str] = None,
         guild_id: Optional[str] = None,
+        vector_k: Optional[int] = None,
+        keyword_k: Optional[int] = None,
     ) -> List[MemoryFragment]:
-        """Hybrid search combining vector and keyword results."""
+        """Hybrid search combining vector and keyword results.
+
+        ``vector_k`` and ``keyword_k`` override the configured result counts for this call.
+        """
         if not vector_query and not keyword_query:
             raise ValueError("At least one query type required")
 
-        vector_k = getattr(self.settings, "vector_search_k", 5)
-        keyword_k = getattr(self.settings, "keyword_search_k", 3)
+        vector_k = vector_k or getattr(self.settings, "vector_search_k", 5)
+        keyword_k = keyword_k or getattr(self.settings, "keyword_search_k", 3)
 
         if vector_query and not keyword_query:
             return await self.search_memories_by_vector(
