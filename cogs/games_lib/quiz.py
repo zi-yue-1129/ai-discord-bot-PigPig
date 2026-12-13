@@ -62,7 +62,7 @@ class QuizLimits:
 
     similarity_threshold: float = 0.6
     candidate_ratio: int = 3
-    max_call_ratio: float = 2.0
+    max_call_ratio: float = 3.0
     background_chars: int = 1500
 
     @classmethod
@@ -134,6 +134,11 @@ def normalise_quiz_text(text: str) -> str:
     return _SPACES_RE.sub("", str(text)).casefold()
 
 
+def _reject(reason: str, reply: str) -> None:
+    """Log why a model reply was not used as a question (so failing quizzes can be diagnosed) and return None."""
+    _LOGGER.warning("Quiz question rejected: %s | reply: %s", reason, _SPACES_RE.sub(" ", str(reply or ""))[:300])
+
+
 def parse_question(
     reply: str,
     memory_text: str,
@@ -162,30 +167,30 @@ def parse_question(
     names = names or {}
     match = _JSON_RE.search(reply or "")
     if not match:
-        return None
+        return _reject("no JSON object in reply", reply)
     try:
         data = json.loads(match.group(0))
     except json.JSONDecodeError:
-        return None
+        return _reject("invalid JSON", reply)
     if not isinstance(data, dict):
-        return None
+        return _reject("JSON is not an object", reply)
     question = str(data.get("question") or "").strip()
     options = data.get("options")
     answer = data.get("answer")
     if not question or not isinstance(options, list) or len(options) != OPTION_COUNT:
-        return None
+        return _reject("missing question or not exactly 4 options", reply)
     options = [str(option).strip()[:80] for option in options]
     if any(not option for option in options) or len({normalise_quiz_text(o) for o in options}) != OPTION_COUNT:
-        return None
+        return _reject("empty or duplicate options", reply)
     if not isinstance(answer, int) or isinstance(answer, bool) or not 0 <= answer < OPTION_COUNT:
-        return None
+        return _reject("answer index invalid", reply)
     memory = normalise_quiz_text(memory_text)
     known_text = memory + normalise_quiz_text(extra_text)
     correct = normalise_quiz_text(options[answer])
     if correct not in memory:
-        return None
+        return _reject("correct option not found in memory", reply)
     if cjk_language and not _CJK_RE.search(question):
-        return None
+        return _reject("question not in the quiz language", reply)
     numeric = bool(_NUMBER_RE.match(correct))
     pool = [name for key, name in names.items() if key != correct and key not in {normalise_quiz_text(o) for o in options}]
     random.shuffle(pool)
@@ -196,11 +201,11 @@ def parse_question(
         if correct in names and pool and _PERSON_QUESTION_RE.search(question):
             options[index] = pool.pop()
             continue
-        return None
+        return _reject("wrong option not found in memory, background or members", reply)
     if banned:
         shown = normalise_quiz_text(question) + "\n" + "\n".join(normalise_quiz_text(o) for o in options)
         if any(name and name in shown for name in banned):
-            return None
+            return _reject("mentions a hidden member", reply)
     if len({normalise_quiz_text(o) for o in options}) != OPTION_COUNT:
         return None
     timestamp = metadata.get("start_timestamp") or metadata.get("timestamp")

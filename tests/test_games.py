@@ -1587,3 +1587,18 @@ async def test_a_topic_without_matching_memories_does_not_fall_back_to_random_on
 
     assert await cog.make_questions(TopicGuild(), 3, topic="不存在的東西") == []
     assert store.searches and not store.calls
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_reply_is_retried_once_on_the_same_memory(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    cog.bot.vector_manager = SimpleNamespace(store=SearchStore([_memory(MEMORY)]))
+    replies = ["not json", _reply()]
+
+    async def write(orchestrator: Any, guild_id: str, memory_text: str, charge: Any = None, **kwargs: Any) -> str:
+        return replies.pop(0)
+
+    monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
+
+    questions = await cog.make_questions(TopicGuild(), 1)
+
+    assert len(questions) == 1 and not replies
