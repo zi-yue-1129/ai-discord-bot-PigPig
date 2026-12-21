@@ -386,10 +386,8 @@ class YouTubeManager:
             'noplaylist': True,
             'quiet': True,
             'no_warnings': True,
-            'extractor_args': {'youtube': {
-                'player_client': ['android_music', 'android', 'ios', 'web'],
-                'player_skip': ['webpage'],
-            }},
+            # No player_client override: YouTube stopped returning audio formats to the old
+            # android/ios clients, so yt-dlp's own default choice is the one that works.
         }
         cookies_path = self.settings.youtube_cookies_path
         if os.path.exists(cookies_path):
@@ -524,9 +522,10 @@ class YouTubeManager:
 
             # Each strategy creates a fresh YoutubeDL instance so extractor_args
             # actually take effect (modifying opts on an existing instance is a no-op).
+            # None = yt-dlp's default clients, which currently are the ones that return audio formats.
             player_client_strategies = [
+                None,
                 ['android_music', 'android', 'ios', 'web'],
-                ['android_music'],
                 ['ios'],
             ]
 
@@ -536,15 +535,14 @@ class YouTubeManager:
             info_dict = None
 
             for strategy_idx, player_clients in enumerate(player_client_strategies):
-                ydl_opts = {
-                    **base_opts,
-                    'extractor_args': {
+                ydl_opts = {**base_opts}
+                if player_clients is not None:
+                    ydl_opts['extractor_args'] = {
                         'youtube': {
                             'player_client': player_clients,
                             'player_skip': ['webpage'],
                         }
-                    },
-                }
+                    }
 
                 try:
                     # Single context: probe info and download in one YoutubeDL instance.

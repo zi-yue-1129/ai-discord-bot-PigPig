@@ -428,8 +428,9 @@ class FakeMusic:
     def __init__(self, songs: dict) -> None:
         self.songs = songs
         self.state_manager = SimpleNamespace(get_state=lambda guild_id: SimpleNamespace(volume=0.4))
-        self.audio_manager = SimpleNamespace(create_audio_source=self._source)
-        self.youtube = SimpleNamespace(resolve_stream=self._resolve)
+        self.audio_manager = SimpleNamespace(create_audio_source=self._source, delete_file=self._delete)
+        self.downloads: list = []
+        self.youtube = SimpleNamespace(resolve_stream=self._resolve, download_audio=self._download)
         self.queue: list = []
         self.queue_manager = SimpleNamespace(is_queue_empty=lambda guild_id: not self.queue)
         self.sources: list = []
@@ -441,6 +442,16 @@ class FakeMusic:
     def _source(self, song: dict, volume: float, start_offset: float) -> tuple:
         self.sources.append((song["video_id"], volume, start_offset))
         return ("source", song["video_id"])
+
+    async def _delete(self, guild_id: int, path: str) -> None:
+        self.deleted = getattr(self, "deleted", []) + [path]
+
+    def _get_guild_folder(self, guild_id: int) -> tuple:
+        return None, "downloads"
+
+    async def _download(self, url: str, folder: str, ctx: Any) -> tuple:
+        self.downloads.append(url.rsplit("=", 1)[1])
+        return None, "download failed"
 
     async def _resolve(self, url: str, ctx: Any) -> tuple:
         video_id = url.rsplit("=", 1)[1]
@@ -1602,3 +1613,35 @@ async def test_a_rejected_reply_is_retried_once_on_the_same_memory(cog: GamesCog
     questions = await cog.make_questions(TopicGuild(), 1)
 
     assert len(questions) == 1 and not replies
+
+
+@pytest.mark.asyncio
+async def test_guess_the_song_downloads_a_clip_when_streaming_fails(cog: GamesCog) -> None:
+    music = FakeMusic({})
+
+    async def stream_fails(url: str, ctx: Any) -> tuple:
+        return None, None
+
+    async def download(url: str, folder: str, ctx: Any) -> tuple:
+        video_id = url.rsplit("=", 1)[1]
+        return {"title": TITLE_EN, "duration": 200, "url": "https://youtu.be/a", "video_id": video_id, "file_path": f"{folder}/{video_id}.mp3"}, None
+
+    music.youtube = SimpleNamespace(resolve_stream=stream_fails, download_audio=download)
+    cog.clip_seconds, cog.guess_seconds = 0.05, 0.1
+    channel = GuessChannel(cog, [])
+
+    await cog.run_song_game(channel, SimpleNamespace(id=GUILD_ID), FakeVoiceClient(), music, [("a", TITLE_EN)], 1, SimpleNamespace(id=1))
+
+    assert [video for video, _, _ in music.sources] == ["a"]
+    assert music.deleted == ["downloads/a.mp3"]
+
+
+@pytest.mark.asyncio
+async def test_guess_the_song_says_so_when_no_song_can_be_loaded(cog: GamesCog) -> None:
+    music = FakeMusic({})
+    channel = GuessChannel(cog, [])
+
+    await cog.run_song_game(channel, SimpleNamespace(id=GUILD_ID), FakeVoiceClient(), music, [("a", "A"), ("b", "B")], 1, SimpleNamespace(id=1))
+
+    assert music.downloads == ["a", "b"] and not music.sources
+    assert "song_no_clips|" in channel.sent

@@ -44,6 +44,7 @@
         "song_winner": "{user} が {seconds} 秒で正解！",
         "song_nobody": "だれも当てられませんでした！",
         "song_interrupted": "音楽の再生が始まったため、曲当てはここで終了します。",
+        "song_no_clips": "現在 YouTube から曲を取得できないため、曲当てを始められません。しばらくしてからもう一度お試しください。",
         "offer": "🎮 {user} が{game}を始めようとしています。「スタート」を押すと始まります（{seconds} 秒以内、押せるのは {user} だけです）。",
         "offer_start": "スタート",
         "offer_cancel": "キャンセル",

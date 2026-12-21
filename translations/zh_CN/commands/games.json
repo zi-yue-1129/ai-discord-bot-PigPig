@@ -44,6 +44,7 @@
         "song_winner": "{user} 用了 {seconds} 秒猜中！",
         "song_nobody": "没有人猜中！",
         "song_interrupted": "有人开始放音乐了，猜歌到这里结束。",
+        "song_no_clips": "目前无法从 YouTube 获取任何歌曲，猜歌无法开始，请稍后再试。",
         "offer": "🎮 {user} 想开一场{game}。按「开始」就开始（{seconds} 秒内有效，只有 {user} 能按）。",
         "offer_start": "开始",
         "offer_cancel": "取消",

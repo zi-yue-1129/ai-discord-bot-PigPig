@@ -817,14 +817,16 @@ class GamesCog(QuizGameMixin, commands.Cog):
         context = PlaybackContext(guild=guild, channel=channel, user=user)
         stop = session.stopped if session is not None else None
         number = 0
+        skipped = 0
         for video_id, _ in pool[: rounds * 2]:  # a few songs may not be playable any more
             if number >= rounds or (stop is not None and stop.is_set()):
                 break
             if self._music_busy(voice_client, music, guild.id):
                 await channel.send(self._t(guild.id, "song_interrupted"), allowed_mentions=quiet)
                 break
-            song, _ = await music.youtube.resolve_stream(f"https://www.youtube.com/watch?v={video_id}", context)
+            song = await self._song_for_round(music, guild.id, f"https://www.youtube.com/watch?v={video_id}", context)
             if not song:
+                skipped += 1
                 continue
             number += 1
             view = StopView(self, guild.id, session) if session is not None else None
@@ -846,6 +848,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
                 if view is not None:
                     view.stop()
                     await self._remove_view(round_message)
+                await self._drop_downloaded_clip(music, guild.id, song)
             interrupted = stop is not None and stop.is_set() and guess_round.winner is None
             if guess_round.winner is not None:
                 user_id, elapsed = guess_round.winner
@@ -858,6 +861,9 @@ class GamesCog(QuizGameMixin, commands.Cog):
                 break
             if number < rounds:
                 await _pause(stop, self.pause_seconds)
+        if not number and skipped:
+            self.logger.warning("games: guess the song could not load any of %d songs", skipped)
+            await channel.send(self._t(guild.id, "song_no_clips"), allowed_mentions=quiet)
         self.store.add_game_scores(guild.id, "guess_song", scoreboard.totals, self._now())
         stopped_by = session.stopped_by if session is not None else None
         final = discord.Embed(
@@ -872,6 +878,24 @@ class GamesCog(QuizGameMixin, commands.Cog):
         else:
             await channel.send(embed=final, allowed_mentions=quiet)
         return scoreboard
+
+    async def _song_for_round(self, music: Any, guild_id: int, url: str, context: PlaybackContext) -> Optional[dict]:
+        """A playable song entry: the stream if YouTube gives one, else the downloaded file (None when neither works)."""
+        song, error = await music.youtube.resolve_stream(url, context)
+        if song or error:
+            return song
+        # Streaming is only an optimisation; the download path tries more player clients.
+        _, folder = music._get_guild_folder(guild_id)
+        song, error = await music.youtube.download_audio(url, folder, context)
+        if error:
+            self.logger.warning("games: guess the song could not download %s: %s", url, error)
+        return song
+
+    @staticmethod
+    async def _drop_downloaded_clip(music: Any, guild_id: int, song: dict) -> None:
+        """Deletes a clip's file once its round is over (streamed songs have none)."""
+        if song.get("file_path"):
+            await music.audio_manager.delete_file(guild_id, song["file_path"])
 
     @game.command(name="guess_song", description="Guess the song from a short clip of what this server listened to")
     @app_commands.describe(rounds="How many songs (3-10)")
