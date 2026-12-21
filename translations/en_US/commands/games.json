@@ -44,6 +44,7 @@
         "song_winner": "{user} got it in {seconds} s!",
         "song_nobody": "Nobody got it!",
         "song_interrupted": "Someone started the music, so guess the song stops here.",
+        "song_no_clips": "Couldn't load any songs from YouTube right now, so guess the song can't start. Please try again later.",
         "offer": "🎮 {user} wants to start {game}. Press Start to begin (valid for {seconds} seconds; only {user} can press it).",
         "offer_start": "Start",
         "offer_cancel": "Cancel",
