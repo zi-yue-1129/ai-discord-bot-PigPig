@@ -11,7 +11,7 @@ import sys
 import asyncio
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from queue import Empty, Full, Queue
+from queue import Empty, SimpleQueue
 from typing import Any, Dict, Iterable, List, Optional
 
 from loguru import logger as loguru_logger
@@ -228,7 +228,9 @@ class BackgroundWriter:
         self.batch_size: int = int(async_cfg.get("batch_size", 500))
         self.flush_interval: float = float(async_cfg.get("flush_interval", 2.0))
         self.queue_maxsize: int = max(8, self.batch_size * 4)
-        self._queue: "Queue[Dict[str, Any]]" = Queue(maxsize=self.queue_maxsize)
+        # SimpleQueue.put is reentrant: garbage collection can run a logging finalizer on the worker
+        # thread while it is inside get(), and a lock-based Queue would then wait on its own lock forever.
+        self._queue: "SimpleQueue[Dict[str, Any]]" = SimpleQueue()
         self._thread = threading.Thread(target=self._worker, name="logging-writer", daemon=True)
         self._stop_event = threading.Event()
         self._metrics = {"emitted": 0, "dropped": 0}
@@ -244,10 +246,11 @@ class BackgroundWriter:
     def enqueue(self, server_id: str, level: str, json_line: str, timestamp_iso: str) -> None:
         """Attempt to enqueue a log event non-blocking. On full queue, drop and report."""
         item = {"server_id": str(server_id), "level": level, "json_line": json_line, "timestamp": timestamp_iso}
-        try:
-            self._queue.put_nowait(item)
+        # SimpleQueue is unbounded, so the size limit is enforced here (the count is approximate under races).
+        if self._queue.qsize() < self.queue_maxsize:
+            self._queue.put(item)
             self._metrics["emitted"] += 1
-        except Full:
+        else:
             # Drop the record and report asynchronously
             self._metrics["dropped"] += 1
             err = Exception(f"Logging queue full (maxsize={self.queue_maxsize}). Dropping log for server_id={server_id}")
