@@ -722,10 +722,12 @@ class QuizGameMixin:
             return
 
         title = (
-            self._t(guild_id, "stopped_title", user=f"<@{stopper_id}>")
+            self._t(guild_id, "stopped_title")
             if stopper_id is not None else self._t(guild_id, "final_title")
         )
         notes = [self.standings_text(scoreboard) or self._t(guild_id, "final_none")]
+        if stopper_id is not None:  # embed titles do not render mentions, descriptions do
+            notes.insert(0, self._t(guild_id, "stopped_by", user=f"<@{stopper_id}>"))
         mvp = scoreboard.mvp() if stopper_id is None else None
         if mvp is not None:
             notes.append(self._t(

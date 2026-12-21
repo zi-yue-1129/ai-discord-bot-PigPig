@@ -628,13 +628,13 @@ class GamesCog(QuizGameMixin, commands.Cog):
     def chain_result_embed(self, guild_id: int, chain: WordChain, stopped_by: Optional[int] = None) -> discord.Embed:
         played = len(chain.words) - 1
         title = (
-            self._game_text(guild_id, "stopped_title", "chain", user=f"<@{stopped_by}>")
+            self._game_text(guild_id, "stopped_title", "chain")
             if stopped_by is not None else self._t(guild_id, "chain_over_title")
         )
-        embed = discord.Embed(
-            title=title,
-            description=self._t(guild_id, "chain_over", count=played, last=chain.last_word),
-        )
+        description = self._t(guild_id, "chain_over", count=played, last=chain.last_word)
+        if stopped_by is not None:  # embed titles do not render mentions, descriptions do
+            description = self._t(guild_id, "stopped_by", user=f"<@{stopped_by}>") + "\n" + description
+        embed = discord.Embed(title=title, description=description)
         if played:
             shown = chain.words[-20:]
             text = " → ".join(shown)
@@ -783,6 +783,28 @@ class GamesCog(QuizGameMixin, commands.Cog):
         playing = voice_client is not None and (voice_client.is_playing() or voice_client.is_paused())
         return playing or not music.queue_manager.is_queue_empty(guild_id)
 
+    def song_round_embed(self, guild_id: int, number: int, total: int, song: dict, host: Any) -> discord.Embed:
+        """The question: a Discord-native countdown, the song's length (not its title), the clip and the scoring."""
+        deadline = f"<t:{int(self._now() + self.guess_seconds)}:R>"
+        embed = discord.Embed(
+            title=self._t(guild_id, "song_round_title", number=number, total=total),
+            description=self._t(guild_id, "song_round", time=deadline),
+        )
+        if song.get("duration"):
+            embed.add_field(name=self._t(guild_id, "song_length"), value=_clock(song["duration"]), inline=True)
+        embed.add_field(
+            name=self._t(guild_id, "song_clip"),
+            value=self._t(guild_id, "song_clip_value", clip=int(self.clip_seconds)),
+            inline=True,
+        )
+        mention = getattr(host, "mention", None)
+        if mention:
+            embed.add_field(name=self._t(guild_id, "song_host"), value=mention, inline=True)
+        embed.set_footer(text=self._t(
+            guild_id, "song_round_footer", points=song_guess.points_for(0.0)
+        ))
+        return embed
+
     def song_answer_embed(
         self, guild_id: int, number: int, total: int, song: dict, guess_round: "GuessRound", scoreboard: QuizScoreboard,
         *, interrupted: bool = False,
@@ -800,6 +822,17 @@ class GamesCog(QuizGameMixin, commands.Cog):
         else:
             result = self._t(guild_id, "song_nobody")
         embed.add_field(name=self._t(guild_id, "result"), value=result, inline=False)
+        details = [
+            text for text in (
+                song.get("author") if song.get("author") not in (None, "未知上傳者") else None,
+                _clock(song["duration"]) if song.get("duration") else None,
+            ) if text
+        ]
+        views = song.get("views")
+        if isinstance(views, int) and views > 0:
+            details.append(self._t(guild_id, "song_views", views=f"{views:,}"))
+        if details:
+            embed.add_field(name=self._t(guild_id, "song_info"), value=" · ".join(str(d) for d in details)[:1024], inline=False)
         standings = self.standings_text(scoreboard)
         if standings:
             embed.add_field(name=self._t(guild_id, "standings"), value=standings, inline=False)
@@ -832,10 +865,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
             view = StopView(self, guild.id, session) if session is not None else None
             extra = {"view": view} if view is not None else {}
             round_message = await channel.send(
-                embed=discord.Embed(
-                    title=self._t(guild.id, "song_round_title", number=number, total=rounds),
-                    description=self._t(guild.id, "song_round", seconds=int(self.guess_seconds)),
-                ),
+                embed=self.song_round_embed(guild.id, number, rounds, song, user),
                 allowed_mentions=quiet,
                 **extra,
             )
@@ -866,12 +896,15 @@ class GamesCog(QuizGameMixin, commands.Cog):
             await channel.send(self._t(guild.id, "song_no_clips"), allowed_mentions=quiet)
         self.store.add_game_scores(guild.id, "guess_song", scoreboard.totals, self._now())
         stopped_by = session.stopped_by if session is not None else None
+        description = self.standings_text(scoreboard) or self._t(guild.id, "final_none")
+        if stopped_by is not None:  # embed titles do not render mentions, descriptions do
+            description = self._t(guild.id, "stopped_by", user=f"<@{stopped_by}>") + "\n" + description
         final = discord.Embed(
             title=(
-                self._game_text(guild.id, "stopped_title", "guess_song", user=f"<@{stopped_by}>")
+                self._game_text(guild.id, "stopped_title", "guess_song")
                 if stopped_by is not None else self._t(guild.id, "final_title")
             ),
-            description=self.standings_text(scoreboard) or self._t(guild.id, "final_none"),
+            description=description,
         )
         if replay is not None and number:
             await self._post_final(channel, final, replay)
@@ -1041,6 +1074,14 @@ class GamesCog(QuizGameMixin, commands.Cog):
 def _clamp_rounds(game: str, rounds: int) -> int:
     """Keep rounds within the requested game's allowed range."""
     return max(3, min(int(rounds), MAX_QUIZ_ROUNDS if game == "quiz" else MAX_OTHER_ROUNDS))
+
+
+def _clock(seconds: Any) -> str:
+    """``125`` -> ``2:05`` (``1:02:05`` from an hour)."""
+    total = max(0, int(seconds or 0))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
 async def _pause(stop: Optional[asyncio.Event], seconds: float) -> None:
