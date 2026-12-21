@@ -12,7 +12,7 @@ import discord
 import pytest
 
 from cogs.community_lib.store import CommunityStore
-from cogs.games import GamesCog
+from cogs.games import GamesCog, GuessRound
 from cogs.games_lib.quiz import BASE_POINTS, STREAK_CAP, STREAK_POINTS, QuizQuestion, QuizRound, QuizScoreboard, parse_question, points_for, usable_memory
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -470,7 +470,7 @@ class GuessChannel(ChainChannel):
 
     async def send(self, content: Any = None, embed: Any = None, allowed_mentions: Any = None) -> None:
         await super().send(content, embed, allowed_mentions)
-        if embed is not None and embed.description == "song_round|seconds=0" and self.guesses:
+        if embed is not None and embed.description.startswith("song_round|") and self.guesses:
             for author, text in self.guesses.pop(0):
                 message = ChainMessage(self, author, text)
                 message.raw_mentions = []
@@ -1157,7 +1157,7 @@ async def test_quiz_skip_checks_permission_and_scores_answers(cog: GamesCog, ski
         board = await asyncio.wait_for(quiz, timeout=1)
     assert board.totals == {11: points_for(0)}
     assert "✅ **A.** a" in message.edits[0][0].description
-    assert channel.sent[-1].embed.title == ("stopped_title|user=<@10>" if then_stop else "final_title|")
+    assert channel.sent[-1].embed.title == ("stopped_title|" if then_stop else "final_title|")
 
 
 @pytest.mark.asyncio
@@ -1224,7 +1224,8 @@ async def test_stopping_a_question_reveals_the_answer_and_saves_only_completed_r
     assert board.totals == {10: points_for(2)}
     assert cog.store.game_points(GUILD_ID) == [(10, points_for(2))]
     assert "✅ **A.** a" in channel.sent[1].edits[0][0].description
-    assert channel.sent[-1].embed.title == "stopped_title|user=<@10>"
+    assert channel.sent[-1].embed.title == "stopped_title|"
+    assert channel.sent[-1].embed.description.startswith("stopped_by|user=<@10>")
 
 
 @pytest.mark.asyncio
@@ -1352,7 +1353,8 @@ async def test_a_word_chain_can_be_stopped_and_offers_play_again(cog: GamesCog, 
 
     assert session.stopped.is_set() and session.stopped_by == 10
     result = channel.sent[-1]
-    assert result.title == "stopped_title_game|game=name_chain||user=<@10>"
+    assert result.title == "stopped_title_game|game=name_chain|"
+    assert result.description.startswith("stopped_by|user=<@10>")
     assert channel.views[-1] is replay and replay in cog._quiz_replays
     assert chain.words == ["蘋果"] and cog._chains == {}
     replay.close()
@@ -1388,7 +1390,8 @@ async def test_guess_the_song_stops_without_scoring_the_round_in_progress(cog: G
     assert voice.playing is False
     answer = [e for e in channel.sent if getattr(e, "title", None) == "song_round_title|number=1|total=2"][-1]
     assert {f.name: f.value for f in answer.fields}["result|"] == "round_stopped|"
-    assert channel.sent[-1].title == "stopped_title_game|game=name_guess_song||user=<@10>"
+    assert channel.sent[-1].title == "stopped_title_game|game=name_guess_song|"
+    assert channel.sent[-1].description.startswith("stopped_by|user=<@10>")
     assert channel.views[-1] is replay
     replay.close()
 
@@ -1645,3 +1648,19 @@ async def test_guess_the_song_says_so_when_no_song_can_be_loaded(cog: GamesCog) 
 
     assert music.downloads == ["a", "b"] and not music.sources
     assert "song_no_clips|" in channel.sent
+
+
+@pytest.mark.asyncio
+async def test_the_song_round_shows_a_countdown_and_details_without_naming_the_song(cog: GamesCog) -> None:
+    song = {"title": TITLE_EN, "duration": 3725, "author": "Ed", "views": 1234567}
+    host = SimpleNamespace(mention="<@1>")
+
+    question = cog.song_round_embed(GUILD_ID, 1, 3, song, host)
+    answer = cog.song_answer_embed(GUILD_ID, 1, 3, song, GuessRound(TITLE_EN, 0.0), QuizScoreboard())
+
+    assert "<t:" in question.description and ":R>" in question.description
+    assert {f.value for f in question.fields} >= {"1:02:05", "<@1>"}
+    assert question.footer.text.startswith("song_round_footer|")
+    assert TITLE_EN not in question.description + "".join(f.value for f in question.fields)
+    info = {f.name: f.value for f in answer.fields}["song_info|"]
+    assert info == "Ed · 1:02:05 · song_views|views=1,234,567"
