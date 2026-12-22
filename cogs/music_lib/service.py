@@ -287,7 +287,9 @@ class MusicService:
         if error or not video_infos:
             return None, 0, _fail("lookup_failed", str(error or "The playlist is empty."))
         if cog.queue_manager.is_shuffle_enabled(guild_id):
-            video_infos = cog.queue_manager.shuffled(video_infos)
+            # The video the link points at still starts; the rest of the list is shuffled.
+            keep = 1 if video_infos[0].get("video_id") == extract_youtube_id(url) else 0
+            video_infos = video_infos[:keep] + cog.queue_manager.shuffled(video_infos[keep:])
 
         queue_size = cog.queue_manager.get_queue(guild_id).qsize()
         slots = max(0, min(_PLAYLIST_INITIAL_SLOTS - queue_size, len(video_infos)))

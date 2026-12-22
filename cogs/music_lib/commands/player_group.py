@@ -6,6 +6,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+import asyncio
+import time as clock
+from types import SimpleNamespace
 from typing import Any, List, Optional
 
 from addons.settings import music_config
@@ -26,6 +29,8 @@ _FILTER_CHOICE_NAMES = {
 # Longest jump one forward/rewind command may make.
 MAX_STEP_SECONDS = 600
 HISTORY_TITLE_WIDTH = 50
+TOP_SONGS = 10
+_TOP_PERIOD_DAYS = {"week": 7, "month": 30, "all": 180}
 
 
 @app_commands.guild_only()
@@ -143,6 +148,43 @@ class MusicGroup(MusicCommandBase, commands.GroupCog, group_name="music", group_
         description = "\n".join(lines)[:4000]
         await self.ok(interaction, self.t(guild_id, "commands", "music", "responses", "history_title", count=len(songs)),
                       emoji="🕘", description=description, ephemeral=True)
+
+    @app_commands.command(name="top", description="The songs played most on this server")
+    @app_commands.describe(period="Time range")
+    @app_commands.choices(period=[
+        app_commands.Choice(name="Past week", value="week"),
+        app_commands.Choice(name="Past month", value="month"),
+        app_commands.Choice(name="Past six months", value="all"),
+    ])
+    async def top(self, interaction: discord.Interaction, period: str = "week") -> None:
+        music = await self.require_music(interaction)
+        if music is None:
+            return
+        # Imported here: the AI tools package loads much more than the player needs.
+        from llm.tools.activity_tools import rank_public_plays
+        from llm.tools.user_stats import hidden_member_ids
+
+        guild = interaction.guild
+        await interaction.response.defer()
+        days = _TOP_PERIOD_DAYS.get(period, 7)
+        now = clock.time()
+        rows = await asyncio.to_thread(music._taste_store.plays_with_places, guild.id, now - days * 86400, now + 1)
+        # Read last, so someone who just hid is left out; unreadable means show nothing.
+        hidden = await asyncio.to_thread(hidden_member_ids, SimpleNamespace(bot=self.bot), guild.id)
+        if hidden is None:
+            await self.fail(interaction, self.t(guild.id, "commands", "music", "errors", "top_unavailable"))
+            return
+        # The reply is posted here for everyone who reads this channel, so only public places count.
+        songs = rank_public_plays(rows, guild, hidden, None, TOP_SONGS)
+        if not songs:
+            await self.fail(interaction, self.t(guild.id, "commands", "music", "errors", "top_empty"))
+            return
+        lines = []
+        for index, (video_id, title, plays, skips) in enumerate(songs, 1):
+            name = discord.utils.escape_markdown(shorten(title or video_id, HISTORY_TITLE_WIDTH))
+            lines.append(f"{index}. {name} · " + self.t(guild.id, "commands", "music", "responses", "top_plays", count=plays))
+        await self.ok(interaction, self.t(guild.id, "commands", "music", "responses", f"top_title_{period}"),
+                      emoji="🏆", description="\n".join(lines))
 
 
 class LyricsPages(discord.ui.View):

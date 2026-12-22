@@ -209,6 +209,46 @@ class PlayingTools:
         ]
 
 
+def rank_public_plays(rows: list, guild: Any, hidden: set, here_id: Any, limit: int) -> list:
+    """The most played songs among those everyone could hear, without hidden members' requests.
+
+    Args:
+        rows: ``TasteStore.plays_with_places`` rows, newest first.
+        guild: The guild they were played in.
+        hidden: Members whose requests are not counted.
+        here_id: The text channel the answer is read in (it need not be public).
+        limit: How many songs.
+
+    Returns:
+        ``(video_id, title, plays, skips)``, most played first.
+    """
+    lookup = getattr(guild, "get_channel_or_thread", None) or guild.get_channel
+    places: Dict[int, bool] = {}
+
+    def public(channel_id: Any) -> bool:
+        # Songs logged before the channels were recorded have none and are left out.
+        if channel_id is None:
+            return False
+        if channel_id not in places:
+            places[channel_id] = heard_by_everyone(lookup(int(channel_id)))
+        return places[channel_id]
+
+    counts: Dict[str, List[Any]] = {}
+    for video_id, title, requester_id, skipped, text_id, voice_id in rows:
+        # Songs played in a voice channel not everyone can join, or shown in a text channel not
+        # everyone can read (or either one NSFW), are left out.
+        if requester_id is not None and int(requester_id) in hidden:
+            continue
+        if not (public(voice_id) and (text_id == here_id or public(text_id))):
+            continue
+        entry = counts.setdefault(video_id, [title, 0, 0])
+        entry[1] += 1
+        entry[2] += int(skipped or 0)
+    # Rows come newest first, so ties go to the song played last.
+    top = sorted(counts.items(), key=lambda item: -item[1][1])[:limit]
+    return [(video_id, title, plays, skips) for video_id, (title, plays, skips) in top]
+
+
 class PopularSongTools:
     """The songs played most on this server, from the music player's play log."""
 
@@ -254,36 +294,12 @@ class PopularSongTools:
             hidden = await asyncio.to_thread(hidden_member_ids, runtime, guild.id)
             if hidden is None:
                 return UNAVAILABLE
-            lookup = getattr(guild, "get_channel_or_thread", None) or guild.get_channel
-            places: Dict[int, bool] = {}
-
-            def public(channel_id: Any) -> bool:
-                # Songs logged before the channels were recorded have none and are left out.
-                if channel_id is None:
-                    return False
-                if channel_id not in places:
-                    places[channel_id] = heard_by_everyone(lookup(int(channel_id)))
-                return places[channel_id]
-
-            counts: Dict[str, List[Any]] = {}
-            for video_id, title, requester_id, skipped, text_id, voice_id in rows:
-                # Hidden members' requests are not counted; neither are songs played in a voice
-                # channel not everyone can join, or shown in a text channel not everyone can read
-                # (or either one NSFW).
-                if requester_id is not None and int(requester_id) in hidden:
-                    continue
-                if not (public(voice_id) and (text_id == here_id or public(text_id))):
-                    continue
-                entry = counts.setdefault(video_id, [title, 0, 0])
-                entry[1] += 1
-                entry[2] += int(skipped or 0)
-            if not counts:
+            top = rank_public_plays(rows, guild, hidden, here_id, limit)
+            if not top:
                 return f"No songs were played for everyone on this server in the last {days} days."
-            # Most plays first; rows come newest first, so ties go to the song played last.
-            top = sorted(counts.items(), key=lambda item: -item[1][1])[:limit]
             lines = [
                 f"{index}. {user_text(title or video_id)} — {plays} plays" + (f", skipped {skips}" if skips else "")
-                for index, (video_id, (title, plays, skips)) in enumerate(top, 1)
+                for index, (video_id, title, plays, skips) in enumerate(top, 1)
             ]
             return f"Most played in the last {days} days:\n" + "\n".join(lines)
 

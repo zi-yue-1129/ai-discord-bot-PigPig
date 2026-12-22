@@ -11,7 +11,7 @@ from youtube_search import YoutubeSearch
 from addons.settings import music_config
 from addons.logging import get_logger
 from .context import PlaybackContext
-from .sources import is_preview_only, thumbnail_of
+from .sources import extract_youtube_id, is_preview_only, thumbnail_of
 from .recommender import TasteMemory, filter_candidates, rank_candidates
 
 log = get_logger(source=__name__, server_id="system")
@@ -219,8 +219,18 @@ class YouTubeManager:
             video_infos = []
             remaining_infos = []
             
-            if info_dict['entries']:
-                first_entry = info_dict['entries'][0]
+            entries = list(info_dict['entries'] or [])
+            # A link to a video inside a list starts there, not at the top of the list.
+            pasted = extract_youtube_id(url)
+            if pasted:
+                start = next((index for index, entry in enumerate(entries) if entry.get('id') == pasted), None)
+                if start is None:
+                    entries.insert(0, {'url': f'https://www.youtube.com/watch?v={pasted}', 'id': pasted})
+                else:
+                    entries = entries[start:] + entries[:start]
+
+            if entries:
+                first_entry = entries[0]
                 video_url = first_entry['url']
                 
                 other_songs_info = [
@@ -236,7 +246,7 @@ class YouTubeManager:
                         "file_path": None,
                         "is_live": entry.get('is_live', False)
                     }
-                    for entry in info_dict['entries'][1:]
+                    for entry in entries[1:]
                 ]
                 
                 first_song_download = self.download_audio(video_url, folder, ctx)

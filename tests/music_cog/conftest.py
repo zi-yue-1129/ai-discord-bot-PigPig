@@ -60,6 +60,8 @@ def cog(
         return None
 
     monkeypatch.setattr("cogs.music.func.report_error", _no_report)
+    # Tests compare the effect chains on their own; loudness normalisation has its own test.
+    monkeypatch.setattr("cogs.music_lib.filters.NORMALIZE_CHAIN", None)
 
     ui_manager = SimpleNamespace(
         views={},

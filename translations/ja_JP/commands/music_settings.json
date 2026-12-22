@@ -6,7 +6,8 @@
         "default_volume": "既定の音量",
         "stay_247": "24/7 モード",
         "request_channel": "リクエストチャンネル",
-        "stage_announce": "ステージにタイトル表示"
+        "stage_announce": "ステージにタイトル表示",
+        "normalize": "音量の均一化"
     },
     "values": {
         "on": "オン",
@@ -23,7 +24,8 @@
         "stay_247_off": "24/7 モードをオフにしました",
         "request_channel_set": "リクエストチャンネルを {channel} にしました",
         "request_channel_cleared": "リクエストチャンネルを解除しました",
-        "stage_announce_set": "ステージへのタイトル表示：{status}"
+        "stage_announce_set": "ステージへのタイトル表示：{status}",
+        "normalize_set": "音量の均一化：{status}"
     },
     "errors": {
         "no_permission": "音楽設定の変更には「サーバー管理」権限が必要です。",
