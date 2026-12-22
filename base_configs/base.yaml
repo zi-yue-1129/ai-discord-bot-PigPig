@@ -12,7 +12,7 @@ version: "v3.8.0"
 # Each limit allows max_requests uses per per_seconds seconds; max_requests: 0 turns it off.
 rate_limits:
   exempt_owner: true   # the bot owner (BOT_OWNER_ID) is never limited
-  chat:                # AI replies (mentions, replies to the bot, auto-response channels, story turns, /summarize)
+  chat:                # AI replies (mentions, replies to the bot, auto-response channels, story turns, /summarize, restaurant AI reviews)
     max_requests: 10
     per_seconds: 60
   chat_daily:          # also counted with every chat use: one member over a day

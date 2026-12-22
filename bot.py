@@ -54,6 +54,7 @@ import json
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from discord.ext import commands, tasks
 from itertools import cycle
 from cogs.music_lib.state_manager import StateManager
@@ -320,9 +321,8 @@ class PigPig(commands.Bot):
                 # Check if it's a story mode channel
                 if channel_mode == 'story':
                     story_manager_cog = self.get_cog('StoryManagerCog')
-                    # Every story turn runs several model calls, so it counts like a chat message.
-                    if story_manager_cog and await self._charge_chat(message):
-                        await story_manager_cog.handle_story_message(message)
+                    if story_manager_cog:
+                        await self._story_turn(message, story_manager_cog, hint=True)
                     return  # In story mode, don't continue with general message processing
 
                 # Only trigger handle_message if in allowed channel and mentioned or auto-response enabled
@@ -384,6 +384,28 @@ class PigPig(commands.Bot):
         except Exception as e:
             await func.report_error(e, f"on_message: {e}")
             
+    async def _story_turn(self, message: discord.Message, story_manager_cog: Any, hint: bool = False) -> None:
+        """Runs a story turn when the channel has a running story; otherwise nothing is charged.
+
+        With ``hint``, someone who mentions the bot there is told why it does not answer.
+        """
+        story = story_manager_cog.channel_story(message.guild.id, message.channel.id)
+        if story is not None and story.is_active:
+            # Every story turn runs several model calls, so it counts like a chat message.
+            if await self._charge_chat(message):
+                await story_manager_cog.handle_story_message(message)
+            return
+        lang_manager = self.get_cog("LanguageManager")
+        if not hint or lang_manager is None or message.mention_everyone or self.user.id not in message.raw_mentions:
+            return
+        key = "paused_hint" if story is not None else "no_story_hint"
+        try:
+            await message.reply(
+                lang_manager.translate(str(message.guild.id), "story", "menu", key), mention_author=False
+            )
+        except discord.HTTPException:
+            pass
+
     async def _charge_chat(self, message: discord.Message) -> bool:
         """Charges a message to its author's chat quota; when over it, says so and returns False."""
         retry_after = self.rate_limiter.hit("chat", message.author.id, message.guild.id)
@@ -476,8 +498,8 @@ class PigPig(commands.Bot):
         is_allowed, _auto, channel_mode = channel_manager.is_allowed_channel(after.channel, guild_id)
         if channel_mode == 'story':
             story_manager_cog = self.get_cog('StoryManagerCog')
-            if story_manager_cog and await self._charge_chat(after):
-                await story_manager_cog.handle_story_message(after)
+            if story_manager_cog:
+                await self._story_turn(after, story_manager_cog)
             return
         if not is_allowed:
             return

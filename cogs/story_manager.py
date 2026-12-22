@@ -146,6 +146,13 @@ class StoryManagerCog(commands.Cog, name="StoryManagerCog"):
                 ephemeral=True
             )
 
+    def channel_story(self, guild_id: Optional[int], channel_id: Optional[int]) -> Any:
+        """The channel's running or paused story, or None."""
+        if not self.story_manager or guild_id is None or channel_id is None:
+            return None
+        instance = self.story_manager._get_db(guild_id).get_story_instance(channel_id)
+        return instance if instance and (instance.is_active or instance.is_paused) else None
+
     # ------------------------------------------------------------------ dice
     def _active_story(self, guild_id: Optional[int], channel_id: Optional[int]) -> Any:
         """The channel's running story, or None."""

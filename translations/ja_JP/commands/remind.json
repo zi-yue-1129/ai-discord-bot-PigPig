@@ -3,7 +3,7 @@
         "received": "リマインダーを受信しました",
         "confirm_setup": "✅ リマインダーを設定しました：{duration}後に {user} へ「{message}」",
         "future_time_required": "将来の時間が必要です",
-        "invalid_format": "無効な形式",
+        "invalid_format": "時間を読み取れませんでした。「明日の午後8時」「30分後」「2026-12-31 20:00」のように入力してください。",
         "reminder_message": "リマインダー: {message}",
         "fallback_user": "ユーザー",
         "error_setting": "リマインダー設定エラー",

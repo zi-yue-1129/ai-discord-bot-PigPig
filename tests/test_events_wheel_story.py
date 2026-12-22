@@ -441,7 +441,7 @@ async def test_creating_an_event_checks_the_time_and_limits(store: EventStore) -
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: None if text == "?" else datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: None if text == "?" else datetime.fromtimestamp(NOW + float(text))
 
     for when, expected in (("?", "invalid_time|"), ("-5", "past_time|"), (str(400 * 86400), "too_far|")):
         interaction = FakeInteraction()
@@ -1397,17 +1397,18 @@ async def test_the_audience_is_decided_after_the_requester_is_looked_up_again(mo
 
 @pytest.mark.asyncio
 async def test_ending_a_story_forgets_its_pending_rolls() -> None:
+    from cogs.story.models import StoryInstance
     from cogs.story.ui import views
 
     saved: list = []
     manager = SimpleNamespace(
         language_manager=FakeLang(), character_db=SimpleNamespace(), interventions={}, bot=SimpleNamespace(),
         dice_results={500: ["left over"], 501: ["elsewhere"]}, dice_generation={},
-        _get_db=lambda guild_id: SimpleNamespace(save_story_instance=saved.append),
+        _get_db=lambda guild_id: SimpleNamespace(save_story_instance=saved.append, get_story_instance=lambda channel_id: None),
     )
     manager.clear_dice_results = lambda channel_id: StoryManager.clear_dice_results(manager, channel_id)
-    instance = SimpleNamespace(
-        guild_id=GUILD_ID, channel_id=500, is_active=True, narration_enabled=True, active_character_ids=[], world_name="w"
+    instance = StoryInstance(
+        channel_id=500, guild_id=GUILD_ID, world_name="w", current_date=None, current_time=None, current_location=""
     )
     view = views.ActiveStoryView(manager=manager, story_instance=instance)
 
@@ -1625,7 +1626,7 @@ async def test_an_event_whose_message_cannot_be_found_is_taken_back(store: Event
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     interaction = FakeInteraction(user_id=1)
 
     async def posted(**kwargs: Any) -> Any:
@@ -1747,7 +1748,7 @@ async def test_an_announcement_that_cannot_be_removed_loses_its_buttons(store: E
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     interaction = FakeInteraction(user_id=2)
 
     async def posted_without_id(**kwargs: Any) -> Any:
@@ -1816,7 +1817,7 @@ async def test_a_press_while_the_event_is_still_being_created_keeps_the_buttons_
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     posted = SimpleNamespace(id=next(_MESSAGE_IDS))
     lookup_may_finish = asyncio.Event()
 

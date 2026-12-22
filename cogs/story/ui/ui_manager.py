@@ -69,9 +69,10 @@ class UIManager:
             db.initialize()
             
             story_instance = db.get_story_instance(interaction.channel_id)
-            has_active_story = story_instance and story_instance.is_active
+            # 暫停中的故事也顯示管理介面，才按得到「繼續」
+            has_story = story_instance and (story_instance.is_active or story_instance.is_paused)
             
-            if has_active_story:
+            if has_story:
                 # 顯示正在進行故事的管理介面
                 view = ActiveStoryView(manager=self.story_manager, story_instance=story_instance)
                 embed = self._create_active_story_embed(story_instance, interaction.guild_id)

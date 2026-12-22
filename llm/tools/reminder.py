@@ -84,7 +84,10 @@ class ReminderTools:
                 time_str: Time specification string. MUST be one of the following formats:
                     - Relative: "X minutes/hours/days" (e.g. "10 minutes", "2 hours", "1 day")
                     - Absolute: "YYYY-MM-DD HH:MM:SS" (e.g. "2024-12-31 15:30:00")
-                    - Natural: "tomorrow at 3pm", "next monday at 9am"
+                    - Natural: "tomorrow at 3pm", "next monday at 9am", or the user's own
+                      Chinese or Japanese words ("明天早上8點", "半小時後")
+                    Absolute and clock times are read in this server's time zone. Message
+                    timestamps are UTC, so add "+00:00" to a time you worked out from them.
                     Do not use abstract times like "later" or "someday" or the system will fail to parse them.
                 message: The reminder message content to be sent.
                 user_id: Optional Discord user ID to remind. If not provided,

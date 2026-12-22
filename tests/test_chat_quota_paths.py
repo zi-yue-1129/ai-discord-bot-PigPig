@@ -73,6 +73,9 @@ class _Story:
     def __init__(self) -> None:
         self.turns: List[Any] = []
 
+    def channel_story(self, guild_id: int, channel_id: int) -> Any:
+        return SimpleNamespace(is_active=True)
+
     async def handle_story_message(self, message: Any) -> None:
         self.turns.append(message)
 
@@ -107,6 +110,7 @@ def _bot(mode: str, chat_limit: int = 1) -> Any:
     fake._answer_edit = lambda after, log: PigPig._answer_edit(fake, after, log)
     fake._find_previous_reply = lambda message: PigPig._find_previous_reply(fake, message)
     fake._charge_chat = lambda message: PigPig._charge_chat(fake, message)
+    fake._story_turn = lambda message, cog, hint=False: PigPig._story_turn(fake, message, cog, hint)
     fake._tell_rate_limited = lambda message, bucket, wait: PigPig._tell_rate_limited(fake, message, bucket, wait)
     return fake
 
