@@ -22,7 +22,7 @@ from llm.model_circuit_breaker import get_model_circuit_breaker
 from llm.utils.model_init import create_model_instance
 from cogs.memory.services.attachment_context import AttachmentDescriber
 
-log = get_logger(__name__)
+log = get_logger(server_id="Bot", source=__name__)
 
 T = TypeVar('T', bound=BaseModel)
 

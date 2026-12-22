@@ -21,9 +21,11 @@ CATEGORY_COGS: Dict[str, Tuple[str, ...]] = {
         "MathCalculatorCog", "SystemPromptCommands", "SystemPromptManagerCog", "EpisodicMemoryService",
     ),
     "music": ("YTMusic", "PlaylistGroup", "MusicGroup", "MusicFilter", "QueueGroup", "MusicSettingsGroup"),
-    "community": ("CommunityCog", "EventsCog", "ReminderCog", "ScheduleManager", "LeaderboardCog", "StatsCog"),
+    "community": (
+        "CommunityCog", "EventsCog", "ReminderCog", "ScheduleManager", "LeaderboardCog", "StatsCog", "QuotesCog",
+    ),
     "games": ("GamesCog", "WheelCog", "StoryManagerCog", "PlayingCog"),
-    "admin": ("ChannelManager", "LanguageManager", "UpdateManagerCog", "BotInfo", "HelpCog"),
+    "admin": ("ChannelManager", "LanguageManager", "UpdateManagerCog", "BotInfo", "HelpCog", "SetupCog"),
     "other": (),
 }
 _DEFAULT_CATEGORY_NAMES = {

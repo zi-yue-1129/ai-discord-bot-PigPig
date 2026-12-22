@@ -32,7 +32,7 @@ from addons.logging import get_logger
 from addons.rate_limiter import Use
 from addons.visibility import audience_can_read
 
-log = get_logger(__name__)
+log = get_logger(server_id="Bot", source=__name__)
 
 MAX_IMAGES_PER_BATCH = 5
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
