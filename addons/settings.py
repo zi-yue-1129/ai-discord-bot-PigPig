@@ -667,6 +667,15 @@ class _AttachmentVideoConfig:
         self.similarity_threshold: float = float(data.get("similarity_threshold", 0.02))
 
 
+class _AttachmentTextConfig:
+    def __init__(self, data: dict) -> None:
+        self.enabled: bool = bool(data.get("enabled", True))
+        # Characters of one file the model sees, and of all files in the chat history together.
+        self.max_chars: int = max(100, int(data.get("max_chars", 6000)))
+        self.history_max_chars: int = max(self.max_chars, int(data.get("history_max_chars", 12000)))
+        self.max_bytes: int = int(data.get("max_bytes", 2097152))
+
+
 class _AttachmentEmbedsConfig:
     def __init__(self, data: dict) -> None:
         self.enabled: bool = bool(data.get("enabled", True))
@@ -686,6 +695,7 @@ class AttachmentConfig:
         self.image = _AttachmentImageConfig(cfg.get("image", {}))
         self.pdf = _AttachmentPdfConfig(cfg.get("pdf", {}))
         self.video = _AttachmentVideoConfig(cfg.get("video", {}))
+        self.text = _AttachmentTextConfig(cfg.get("text", {}))
         self.embeds = _AttachmentEmbedsConfig(cfg.get("embeds", {}))
 
 
