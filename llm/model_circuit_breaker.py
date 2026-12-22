@@ -51,6 +51,21 @@ COOLDOWN_SECONDS: Dict[ErrorCategory, float] = {
     ErrorCategory.UNKNOWN: 60.0,            # 1 minute for unknown errors
 }
 
+# How far repeated failures may multiply the cooldown. A server that hangs costs every caller a
+# full timeout, so it is left alone for longer (up to 5 minutes); categories that already wait
+# for hours are not multiplied.
+MAX_COOLDOWN_MULTIPLIER: Dict[ErrorCategory, int] = {
+    ErrorCategory.QUOTA_EXHAUSTED: 1,
+    ErrorCategory.MODEL_NOT_FOUND: 1,
+    ErrorCategory.RATE_LIMITED: 4,
+    ErrorCategory.AUTHENTICATION: 1,
+    ErrorCategory.TRANSIENT: 30,
+    ErrorCategory.UNKNOWN: 4,
+}
+
+# A failure this long after the previous cooldown ended starts a new count.
+FAILURE_MEMORY_SECONDS = 600.0
+
 
 @dataclass
 class FailureRecord:
@@ -136,12 +151,8 @@ class ModelCircuitBreaker:
             current_time = time.monotonic()
             
             if current_time >= record.cooldown_until:
-                # Cooldown expired, remove record and allow retry
-                logger.info(
-                    f"Circuit breaker reset for model '{model_name}' "
-                    f"(was {record.category.name})"
-                )
-                del self._failures[model_name]
+                # Cooldown expired: allow a retry. The record stays until a success, so another
+                # failure waits longer than the last one.
                 return True
             
             remaining = record.cooldown_until - current_time
@@ -176,11 +187,10 @@ class ModelCircuitBreaker:
             
             # Check for existing failure and increment consecutive count
             consecutive = 1
-            if model_name in self._failures:
-                old_record = self._failures[model_name]
+            old_record = self._failures.get(model_name)
+            if old_record is not None and current_time - old_record.cooldown_until < FAILURE_MEMORY_SECONDS:
                 consecutive = old_record.consecutive_failures + 1
-                # Increase cooldown for repeated failures (exponential backoff)
-                cooldown_duration *= min(consecutive, 4)  # Cap at 4x
+                cooldown_duration *= min(consecutive, MAX_COOLDOWN_MULTIPLIER.get(category, 4))
             
             cooldown_until = current_time + cooldown_duration
             
@@ -200,7 +210,35 @@ class ModelCircuitBreaker:
             )
             return category
 
-    
+    def record_success(self, model_name: str) -> None:
+        """Forgets a model's failures after it answered.
+
+        Args:
+            model_name: The model identifier that succeeded.
+        """
+        with self._lock:
+            record = self._failures.pop(model_name, None)
+        if record is not None:
+            logger.info(f"Circuit breaker reset for model '{model_name}' (answered again)")
+
+    def retry_anyway(self, model_list: list[str]) -> list[str]:
+        """The models worth trying when every model of a list is in cooldown.
+
+        Skipping them all would fail the reply without asking anyone, so models that only failed
+        to connect or answer in time are tried again. Quota, authentication and missing-model
+        failures are still skipped.
+
+        Args:
+            model_list: List of model identifiers, all in cooldown.
+
+        Returns:
+            The models of the list whose last failure was transient, in the same order.
+        """
+        with self._lock:
+            return [
+                m for m in model_list
+                if m in self._failures and self._failures[m].category is ErrorCategory.TRANSIENT
+            ]
     def get_available_models(self, model_list: list[str]) -> list[str]:
         """Filter a model list to only include available models.
         
@@ -269,4 +307,6 @@ __all__ = [
     "get_model_circuit_breaker",
     "ErrorCategory",
     "COOLDOWN_SECONDS",
+    "MAX_COOLDOWN_MULTIPLIER",
+    "FAILURE_MEMORY_SECONDS",
 ]

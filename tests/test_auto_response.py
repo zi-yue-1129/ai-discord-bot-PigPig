@@ -212,7 +212,8 @@ async def _judge_with(monkeypatch, lists: dict) -> list:
 
     monkeypatch.setattr(rj, "create_model_instance", lambda name, **kw: _Model(name))
     monkeypatch.setattr(rj, "get_model_circuit_breaker",
-                        lambda: SimpleNamespace(is_available=lambda n: True, record_failure=lambda n, e: None))
+                        lambda: SimpleNamespace(is_available=lambda n: True, record_failure=lambda n, e: None,
+                                                record_success=lambda n: None))
     author = SimpleNamespace(id=7, display_name="Al")
     message = SimpleNamespace(
         content="anyone know asyncio?", author=author,

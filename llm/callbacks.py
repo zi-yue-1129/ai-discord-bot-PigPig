@@ -17,8 +17,11 @@ class ToolFeedbackCallbackHandler(AsyncCallbackHandler):
         self,
         message_edit: Any,
         language_manager: Any,
-        guild_id: str
+        guild_id: str,
+        publisher: Optional[Any] = None,
     ):
+        """``publisher`` (a ``StatusPublisher``) shows the text without delaying the tool."""
+        self.publisher = publisher
         self.message_edit = message_edit
         self.language_manager = language_manager
         self.guild_id = guild_id
@@ -55,6 +58,10 @@ class ToolFeedbackCallbackHandler(AsyncCallbackHandler):
             else:
                 status_msg = msg
             
+            if self.publisher is not None:
+                self.publisher.show(status_msg)
+                return
+
             # Use asyncio.shield to protect from cancellation and ensure proper loop context
             try:
                 await asyncio.shield(safe_edit_message(self.message_edit, status_msg))

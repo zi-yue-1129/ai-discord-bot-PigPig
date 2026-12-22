@@ -1,4 +1,5 @@
 from typing import List, Any, Dict, Optional
+import asyncio
 import re
 from collections import OrderedDict
 
@@ -45,13 +46,19 @@ class ShortTermMemoryProvider:
     each Discord message to a LangChain HumanMessage or AIMessage.
     """
 
-    def __init__(self, bot: Any, limit: int = 10, max_cache_size: int = 100):
+    # Channels whose history start is remembered.
+    _MAX_WINDOWS = 1000
+
+    def __init__(self, bot: Any, limit: int = 10, max_cache_size: int = 100, trim_step: Optional[int] = None):
         """
         Initialize the provider.
 
         Args:
             limit: maximum number of recent messages to fetch from channel.
             max_cache_size: Maximum number of attachment results to retain in the cache.
+            trim_step: How many messages the history of a channel drops at once when it outgrows
+                ``limit``. Between drops it starts at the same message, so a model server can reuse
+                its prompt cache. None uses a third of ``limit``; 0 drops one message at a time.
         """
         if not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
@@ -61,6 +68,33 @@ class ShortTermMemoryProvider:
         self.max_cache_size = max_cache_size
         self.bot = bot
         self._attachment_cache: OrderedDict = OrderedDict()
+        self.trim_step = limit // 3 if trim_step is None else max(0, min(int(trim_step), limit - 1))
+        # channel id -> id of the oldest message of that channel's history
+        self._window_start: OrderedDict = OrderedDict()
+
+    def _select_window(self, channel_id: Any, newest_first: List[Any]) -> List[Any]:
+        """Picks the history from the fetched messages (newest first) and returns it newest first.
+
+        The history starts at the same message as last time until it would exceed ``limit``; then
+        ``trim_step`` messages more than needed are dropped, leaving room for the next ones.
+        """
+        if not self.trim_step or channel_id is None:
+            return newest_first[: self.limit]
+        start = self._window_start.pop(channel_id, None)
+        window = [msg for msg in newest_first if start is None or msg.id >= start]
+        if start is None:
+            window = window[: self.limit]
+        elif len(window) > self.limit or (window and window == newest_first and window[-1].id > start
+                                          and len(window) >= self.limit):
+            # Too long, or the start is further back than what was fetched.
+            window = window[: self.limit - self.trim_step]
+        elif not window:
+            window = newest_first[: self.limit]
+        if window:
+            self._window_start[channel_id] = window[-1].id
+            if len(self._window_start) > self._MAX_WINDOWS:
+                self._window_start.popitem(last=False)
+        return window
 
     async def get(self, message: discord.Message) -> List[BaseMessage]:
         """
@@ -69,7 +103,7 @@ class ShortTermMemoryProvider:
         The returned order is oldest -> newest.
         """
         try:
-            from llm.utils.attachment_processor import shrink_content_part
+            from llm.utils.attachment_processor import shrink_content_parts
             from llm.utils.embed_processor import process_embed
             from addons.settings import attachment_config as _att_cfg
 
@@ -83,7 +117,7 @@ class ShortTermMemoryProvider:
             ]
             if answered_id is not None:
                 fetched = [msg for msg in fetched if msg.id <= answered_id]
-            history = fetched[: self.limit]
+            history = self._select_window(getattr(message.channel, "id", None), fetched)
             history.reverse()
 
             # The message being answered may reply to something older than the history.
@@ -165,7 +199,11 @@ class ShortTermMemoryProvider:
                     content_parts.append({"type": "text", "text": forwarded})
 
                 factor = picture_scale.get(msg.id, 1.0)
-                content_parts.extend(shrink_content_part(p, factor) for p in media.get(msg.id, []))
+                parts = media.get(msg.id, [])
+                if factor < 1.0 and any(p.get("type") == "image_url" for p in parts):
+                    # Resizing and re-encoding pictures takes long enough to stall the bot.
+                    parts = await asyncio.to_thread(shrink_content_parts, parts, factor)
+                content_parts.extend(parts)
 
                 if _att_cfg.embeds.enabled:
                     for embed in all_embeds(msg):

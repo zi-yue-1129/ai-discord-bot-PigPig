@@ -424,6 +424,9 @@ class _Breaker:
     def __init__(self) -> None:
         self.failures: List[str] = []
 
+    def record_success(self, name: str) -> None:
+        pass
+
     def is_available(self, name: str) -> bool:
         return True
 

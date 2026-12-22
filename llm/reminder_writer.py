@@ -146,6 +146,7 @@ async def compose_reminder(orchestrator: Any, bot: Any, channel: Any, request: R
             breaker.record_failure(model_name, error)
             logger.error(f"Reminder model {model_name} failed", exc_info=True)
             continue
+        breaker.record_success(model_name)
         text = sanitize_reply(_content_text(reply.content))
         if not text:
             logger.warning(f"Reminder model {model_name} returned no usable text")

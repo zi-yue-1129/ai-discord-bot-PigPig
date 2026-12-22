@@ -100,7 +100,7 @@ _CONFIG_ALLOWED_KEYS: dict[str, set[str]] = {
     },
     "llm": {
         "model_priorities", "google_search_agent", "image_model",
-        "llm_call_timeout", "reasoning_optimization_prompt", "ollama_url", "vllm_url",
+        "llm_call_timeout", "llm_first_token_timeout", "info_model_call_timeout", "reasoning_optimization_prompt", "ollama_url", "vllm_url",
         "max_output_tokens", "openai_endpoints", "tool_groups", "info_agent_max_tool_calls",
         "info_agent_max_identical_calls", "vllm_enable_thinking",
     },
@@ -112,6 +112,7 @@ _CONFIG_ALLOWED_KEYS: dict[str, set[str]] = {
         "fetch_batch_size", "process_batch_size",
         "message_threshold", "time_threshold", "processing_concurrency", "processing_delay",
         "procedural_max_cache_size", "episodic_recent_ttl", "episodic_recent_max",
+        "short_term_limit", "short_term_trim_step",
     },
     "music": {
         "music_temp_base", "ffmpeg", "youtube_cookies_path",
