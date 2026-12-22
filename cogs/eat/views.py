@@ -63,6 +63,34 @@ class DislikeModal(discord.ui.Modal):
         await interaction.followup.send(success_msg, ephemeral=True)
 
 
+class GoTogetherModal(discord.ui.Modal):
+    """Asks when to go, then posts an event others can join."""
+
+    when = discord.ui.TextInput(max_length=50, required=True)
+
+    def __init__(self, restaurant: str, lang_manager=None, guild_id: str = "0"):
+        def text(key: str, default: str, **kwargs) -> str:
+            if not lang_manager:
+                return default.format(**kwargs)
+            return lang_manager.translate(guild_id, "commands", "eat", "views", "together", key, **kwargs)
+
+        super().__init__(title=text("modal_title", "Go together")[:45])
+        self.when.label = text("label", "When?")[:45]
+        self.when.placeholder = text("placeholder", "e.g. tomorrow 19:00, in 2 hours")[:100]
+        self.event_title = text("event_title", "Eat together: {name}", name=restaurant)
+        self.unavailable = text("unavailable", "Events are not available right now.")
+
+    async def on_submit(self, interaction: discord.Interaction):
+        events = interaction.client.get_cog("EventsCog")
+        if events is None:
+            await interaction.response.send_message(self.unavailable, ephemeral=True)
+            return
+        try:
+            await events.create_for_member(interaction, self.event_title, str(self.when.value))
+        except Exception as e:
+            await func.report_error(e, "GoTogetherModal.on_submit")
+
+
 # ──────────────────────────────────────────────
 # EatDetailView (Operations after selecting a restaurant)
 # ──────────────────────────────────────────────
@@ -94,6 +122,7 @@ class EatDetailView(discord.ui.View):
             self.menu_button.label = self.lang_manager.translate(self.guild_id, "commands", "eat", "views", "detail", "buttons", "menu")
             self.review_button.label = self.lang_manager.translate(self.guild_id, "commands", "eat", "views", "detail", "buttons", "review")
             self.back_button.label = self.lang_manager.translate(self.guild_id, "commands", "eat", "views", "detail", "buttons", "back")
+            self.together_button.label = self.lang_manager.translate(self.guild_id, "commands", "eat", "views", "together", "button")
 
     @discord.ui.button(label="Map", emoji="🗺️", style=discord.ButtonStyle.secondary, row=0)
     async def map_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -216,6 +245,14 @@ class EatDetailView(discord.ui.View):
 
         except Exception as e:
             await func.report_error(e, "EatDetailView.review_button")
+
+    @discord.ui.button(label="Go together", emoji="🙌", style=discord.ButtonStyle.success, row=0)
+    async def together_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        """Invite others to this restaurant with an event they can sign up for."""
+        modal = GoTogetherModal(
+            str(self.result.get("name") or "?")[:60], lang_manager=self.lang_manager, guild_id=self.guild_id
+        )
+        await interaction.response.send_modal(modal)
 
     @discord.ui.button(emoji="👍", style=discord.ButtonStyle.success, row=1)
     async def like_button(self, interaction: discord.Interaction, button: discord.ui.Button):

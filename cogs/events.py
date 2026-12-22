@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sqlite3
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
@@ -25,8 +26,9 @@ from addons.logging import get_logger
 from function import func
 
 from addons.confirm import ConfirmView, ask, close_late
-from addons.visibility import audience_can_read, can_read, current_member
+from addons.visibility import audience_can_read, can_post, can_read, current_member, is_public
 
+from .community_lib.store import CommunityStore
 from .events_lib.store import CANCELLED, GOING, MAYBE, OPEN, Event, EventStore, Roster
 from .language_manager import LanguageManager
 
@@ -49,6 +51,13 @@ MESSAGE_LIMIT = 2000
 DRAFT_SECONDS = 180
 # Events the AI proposed that may wait for confirmation at once in one server (one per member).
 MAX_PENDING_DRAFTS_PER_GUILD = 5
+COMMUNITY_DB_PATH = "data/community.db"
+# An event can be moved this often; each move pings the people going.
+RESCHEDULE_COOLDOWN_SECONDS = 600
+# Moves that ping, per member per hour.
+RESCHEDULE_NOTICES_PER_HOUR = 3
+# How long an entry in Discord's event list lasts (events have no end time of their own).
+NATIVE_DURATION = timedelta(hours=2)
 
 
 def mention_lines(user_ids: List[int], limit: int = FIELD_LIMIT, more: str = "+{count}") -> str:
@@ -183,9 +192,14 @@ class EventsCog(commands.Cog):
 
     event = app_commands.Group(name="event", description="Plan an event people can sign up for", guild_only=True)
 
-    def __init__(self, bot: commands.Bot, store: Optional[EventStore] = None) -> None:
+    def __init__(
+        self, bot: commands.Bot, store: Optional[EventStore] = None, community: Optional[CommunityStore] = None
+    ) -> None:
         self.bot = bot
         self.store = store or EventStore(EVENTS_DB_PATH)
+        self.community = community or CommunityStore(COMMUNITY_DB_PATH)
+        # member -> when their recent moves pinged the people going.
+        self._notice_times: Dict[Tuple[int, int], List[float]] = {}
         self.lang_manager: Optional[LanguageManager] = None
         self.logger = get_logger(server_id="Bot", source="events")
         self._now = time.time
@@ -330,6 +344,86 @@ class EventsCog(commands.Cog):
             await message.edit(embed=self.render(event, self.store.roster(event), hidden), view=view)
         except discord.HTTPException:
             self.logger.warning(f"events: could not update the message of event {event.id}", exc_info=True)
+
+    # ------------------------------------------------- Discord's event list
+    def _sync_enabled(self, guild_id: int) -> bool:
+        """Whether an admin turned the event list on; off when the settings cannot be read."""
+        try:
+            return self.community.read_settings(guild_id).event_sync_enabled
+        except sqlite3.Error:
+            return False
+
+    async def sync_native(self, event_id: int) -> None:
+        """Creates, updates or removes the event's entry in Discord's event list.
+
+        The list is seen by the whole server, so only events announced in a public channel
+        (see ``addons.visibility.is_public``) are listed, and only while the server has the
+        option on. Nobody is named in the entry. Failures only leave the entry out.
+        """
+        async with self._lock(event_id):
+            event = self.store.get(event_id)
+            if event is None or event.message_id is None:
+                return
+            guild = self.bot.get_guild(event.guild_id) if hasattr(self.bot, "get_guild") else None
+            if guild is None:
+                return
+            channel = guild.get_channel_or_thread(event.channel_id)
+            wanted = (
+                event.status != CANCELLED and event.starts_at > self._now()
+                and self._sync_enabled(event.guild_id) and is_public(channel)
+            )
+            try:
+                if not wanted:
+                    await self._remove_native(guild, event)
+                    return
+                start = datetime.fromtimestamp(event.starts_at, timezone.utc)
+                link = f"https://discord.com/channels/{event.guild_id}/{event.channel_id}/{event.message_id}"
+                fields = dict(
+                    name=event.title[:100],
+                    start_time=start,
+                    end_time=start + NATIVE_DURATION,
+                    description=self._t(event.guild_id, "native_description", link=link)[:1000],
+                    location=f"#{getattr(channel, 'name', '')}"[:100],
+                )
+                if event.discord_event_id is not None:
+                    try:
+                        entry = await guild.fetch_scheduled_event(event.discord_event_id)
+                        await entry.edit(**fields)
+                        return
+                    except discord.NotFound:
+                        self.store.set_discord_event(event.id, None)
+                        return  # an admin removed it: leave it removed
+                entry = await guild.create_scheduled_event(
+                    entity_type=discord.EntityType.external,
+                    privacy_level=discord.PrivacyLevel.guild_only,
+                    **fields,
+                )
+                self.store.set_discord_event(event.id, entry.id)
+            except (discord.HTTPException, ValueError):
+                self.logger.warning(f"events: could not list event {event.id} in Discord's events", exc_info=True)
+
+    async def _remove_native(self, guild: Any, event: Event) -> None:
+        if event.discord_event_id is None:
+            return
+        try:
+            entry = await guild.fetch_scheduled_event(event.discord_event_id)
+            await entry.delete()
+        except discord.NotFound:
+            pass
+        self.store.set_discord_event(event.id, None)
+
+    # ----------------------------------------------------------- "go together"
+    async def create_for_member(self, interaction: discord.Interaction, title: str, time_text: str) -> None:
+        """Creates an event from a button or form (e.g. "go together" on a restaurant card),
+        with the same limits as ``/event create``, when the member may post in the channel."""
+        guild = interaction.guild
+        member = await current_member(guild, interaction.user.id) if guild is not None else None
+        if member is None or not can_post(interaction.channel, member):
+            await interaction.response.send_message(self._t(interaction.guild_id, "cannot_post"), ephemeral=True)
+            return
+        title = " ".join(title.split())[:MAX_TITLE_LENGTH]
+        with self._creating(interaction.channel_id):
+            await self._create(interaction, title, time_text, 0, 15)
 
     # -------------------------------------------------------------- buttons
     async def answer(self, interaction: discord.Interaction, status: Optional[str]) -> None:
@@ -662,6 +756,7 @@ class EventsCog(commands.Cog):
             raise
         if self._wake is not None:
             self._wake.set()
+        await self.sync_native(event_id)
 
     @event.command(name="create", description="Post an event people can join")
     @app_commands.describe(
@@ -746,6 +841,7 @@ class EventsCog(commands.Cog):
             raise
         if self._wake is not None:
             self._wake.set()
+        await self.sync_native(event_id)
 
     @event.command(name="list", description="Show this server's upcoming events")
     async def list_events(self, interaction: discord.Interaction) -> None:
@@ -825,10 +921,89 @@ class EventsCog(commands.Cog):
                 return
             event = self.store.get(event.id)
             await self._refresh_message(event)
+        await self.sync_native(event.id)
         # The edit took a while: the title is shown only if the member may still read the channel.
         member = await current_member(interaction.guild, interaction.user.id)
         title = event.title if can_read(self._event_channel(interaction, event), member) else self._untitled(event)
         await interaction.followup.send(self._t(guild_id, "cancelled", title=title), ephemeral=True)
+
+    def _may_notify(self, guild_id: int, user_id: int) -> bool:
+        """Counts one pinging notice against the member's hourly allowance; False when it is used up."""
+        now = self._now()
+        recent = [at for at in self._notice_times.get((guild_id, user_id), []) if now - at < 3600]
+        allowed = len(recent) < RESCHEDULE_NOTICES_PER_HOUR
+        if allowed:
+            recent.append(now)
+        self._notice_times[(guild_id, user_id)] = recent
+        return allowed
+
+    @event.command(name="reschedule", description="Move an event you created to another time")
+    @app_commands.describe(event_id="The event number (shown under the event)", time="When it starts (e.g. tomorrow 20:00, in 2 hours)")
+    async def reschedule(self, interaction: discord.Interaction, event_id: int, time: str) -> None:
+        guild_id = interaction.guild_id
+        event = self.store.get(event_id)
+        if event is None or event.guild_id != guild_id or event.status == CANCELLED or not self._can_see(interaction, event):
+            await interaction.response.send_message(self._t(guild_id, "not_found"), ephemeral=True)
+            return
+        permissions = getattr(interaction, "permissions", None)
+        if event.creator_id != interaction.user.id and not getattr(permissions, "manage_events", False):
+            await interaction.response.send_message(self._t(guild_id, "not_yours_move"), ephemeral=True)
+            return
+        starts = self.parse_time(time)
+        if starts is None:
+            await interaction.response.send_message(self._t(guild_id, "invalid_time"), ephemeral=True)
+            return
+        starts_at = starts.timestamp()
+        await interaction.response.defer(ephemeral=True)
+        async with self._lock(event.id):
+            event = self.store.get(event.id)
+            refusal = "not_found" if event is None or event.status == CANCELLED else await self._may_cancel_now(interaction, event)
+            now = self._now()
+            if refusal is None:
+                if event.starts_at <= now:
+                    refusal = "event_started"
+                elif starts_at <= now:
+                    refusal = "past_time"
+                elif starts_at - now > MAX_HORIZON_SECONDS:
+                    refusal = "too_far"
+                elif event.rescheduled_at is not None and now - event.rescheduled_at < RESCHEDULE_COOLDOWN_SECONDS:
+                    refusal = "moved_recently"
+            if refusal is not None:
+                key = "not_yours_move" if refusal == "not_yours" else refusal
+                await interaction.followup.send(self._t(guild_id, key), ephemeral=True)
+                return
+            if not self.store.reschedule(event.id, starts_at, now):
+                await interaction.followup.send(self._t(guild_id, "not_found"), ephemeral=True)
+                return
+            event = self.store.get(event.id)
+            await self._refresh_message(event)
+        if self._wake is not None:
+            self._wake.set()
+        await self.sync_native(event.id)
+        await self._announce_move(interaction, event)
+        await interaction.followup.send(
+            self._t(guild_id, "rescheduled", when=f"<t:{int(event.starts_at)}:F>"), ephemeral=True
+        )
+
+    async def _announce_move(self, interaction: discord.Interaction, event: Event) -> None:
+        """Tells the others who are going, in the event's channel; hidden members are not pinged."""
+        hidden = self.hidden_ids(event.guild_id)
+        if hidden is None:
+            return
+        roster = self.store.roster(event)
+        user_ids = [u for u in roster.going + roster.maybe if u not in hidden and u != interaction.user.id]
+        channel = self._event_channel(interaction, event)
+        if not user_ids or channel is None or not self._may_notify(event.guild_id, interaction.user.id):
+            return
+        text = self._t(
+            event.guild_id, "moved_notice", title=self._shown_title(event, channel), when=f"<t:{int(event.starts_at)}:F>"
+        )
+        try:
+            for users in mention_groups(text, user_ids):
+                mentions = discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(u) for u in users])
+                await channel.send(mention_chunks(text, users)[0], allowed_mentions=mentions)
+        except discord.HTTPException:
+            self.logger.warning(f"events: could not announce the new time of event {event.id}", exc_info=True)
 
     # ------------------------------------------------------------- reminders
     async def _run_scheduler(self) -> None:

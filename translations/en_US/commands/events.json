@@ -53,6 +53,12 @@
         "ask_done": "This was already answered.",
         "ask_cancelled": "Cancelled; nothing changed.",
         "ask_expired": "No answer in time; nothing changed.",
-        "ask_replaced": "Replaced by a newer question; nothing changed."
+        "ask_replaced": "Replaced by a newer question; nothing changed.",
+        "native_description": "Sign up with the buttons on the event message: {link}",
+        "cannot_post": "You can't post in this channel, so you can't start an event here.",
+        "not_yours_move": "Only the host or someone with Manage Events can change the time.",
+        "moved_recently": "This event was just moved. You can move it again in 10 minutes.",
+        "rescheduled": "Moved to {when}.",
+        "moved_notice": "📢 \"{title}\" moved to {when}:"
     }
 }

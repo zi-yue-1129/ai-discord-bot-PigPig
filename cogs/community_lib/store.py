@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     weekly_hour INTEGER NOT NULL DEFAULT 20,
     playing_enabled INTEGER NOT NULL DEFAULT 0,
     playing_channel_id INTEGER,
-    playing_min_players INTEGER NOT NULL DEFAULT 3
+    playing_min_players INTEGER NOT NULL DEFAULT 3,
+    event_sync_enabled INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS birthdays (
     guild_id INTEGER NOT NULL,
@@ -129,6 +130,7 @@ _ADDED_COLUMNS = [
     ("guild_settings", "playing_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("guild_settings", "playing_channel_id", "INTEGER"),
     ("guild_settings", "playing_min_players", "INTEGER NOT NULL DEFAULT 3"),
+    ("guild_settings", "event_sync_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("temp_voice_rooms", "post_message_id", "INTEGER"),
     ("playing_posts", "room_claimed_at", "REAL"),
     ("playing_posts", "sent", "INTEGER NOT NULL DEFAULT 1"),
@@ -163,6 +165,8 @@ class GuildSettings:
         playing_enabled: Whether the bot points out when several members play the same game.
         playing_channel_id: Where those posts go; None uses the announcement channel.
         playing_min_players: How many members must play the same game.
+        event_sync_enabled: Whether /event events in public channels are also listed in
+            Discord's own event list.
     """
 
     guild_id: int
@@ -184,6 +188,7 @@ class GuildSettings:
     playing_enabled: bool = False
     playing_channel_id: Optional[int] = None
     playing_min_players: int = 3
+    event_sync_enabled: bool = False
 
 
 _COLUMNS = [f.name for f in fields(GuildSettings)]

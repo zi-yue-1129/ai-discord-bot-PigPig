@@ -70,6 +70,14 @@
                 "confirm": "ここに決定！",
                 "regenerate": "次のおすすめ"
             }
+        },
+        "together": {
+            "button": "一緒に行く",
+            "modal_title": "一緒に行く人を募集",
+            "label": "いつ行きますか？",
+            "placeholder": "例：明日 19:00、2時間後",
+            "event_title": "一緒に食べに行こう：{name}",
+            "unavailable": "現在イベントを作成できません。"
         }
     },
     "errors": {

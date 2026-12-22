@@ -258,5 +258,6 @@
     "Point out when several members play the same game": "有好幾位成員在玩同一款遊戲時提醒大家",
     "Turn it on or off": "開啟或關閉",
     "Where to post (defaults to the announcement channel)": "要發在哪個頻道（預設為公告頻道）",
-    "How many members must play the same game (default 3)": "至少要幾位成員玩同一款遊戲（預設 3）"
+    "How many members must play the same game (default 3)": "至少要幾位成員玩同一款遊戲（預設 3）",
+    "Move an event you created to another time": "把你發起的活動改到別的時間"
 }
