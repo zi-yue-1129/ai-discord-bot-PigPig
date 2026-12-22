@@ -50,6 +50,17 @@
             "ask_cancelled": "已拒絕，什麼都沒有記住。",
             "ask_expired": "太久沒有回答，什麼都沒有記住。",
             "ask_replaced": "已被新的請求取代，這則沒有記住。"
+        },
+        "knowledge": {
+            "guild_only": "伺服器知識只能在伺服器裡使用。",
+            "not_initialized": "知識庫尚未初始化。",
+            "show_success": "目前的知識（{target_type}）：\n\n{content}",
+            "show_empty": "目前沒有儲存任何知識（{target_type}）。",
+            "show_error": "讀取知識失敗：{error}",
+            "save_error": "儲存知識失敗：{error}",
+            "clear_success": "已清除知識（{target_type}）。",
+            "clear_empty": "沒有可清除的知識（{target_type}），或清除時發生錯誤。",
+            "clear_error": "清除知識失敗：{error}"
         }
     }
 }

@@ -281,6 +281,9 @@ class LLMConfig:
         self.model_priorities: list = self.data.get("model_priorities", [])
         self.google_search_agent: str = self.data.get("google_search_agent", "gemini-2.0-flash")
         self.vllm_url: Optional[str] = self.data.get("vllm_url", self.data.get("ollama_url", "http://localhost:11434"))
+        # Gemini model that draws and edits images; an empty string turns image generation off.
+        image_model = self.data.get("image_model", "gemini-3.1-flash-lite-image")
+        self.image_model: str = str(image_model or "")
         # Named OpenAI-compatible servers: ``name: {base_url, api_key_env}``; a model string
         # ``name:model`` in model_priorities is served by that server.
         self.openai_endpoints: dict = parse_openai_endpoints(self.data.get("openai_endpoints"))
