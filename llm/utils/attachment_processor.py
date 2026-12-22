@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -104,6 +107,18 @@ def _resize_if_needed(img: Image.Image, max_dim: int) -> Image.Image:
     return img
 
 
+# Shrunk pictures, keyed by (digest of the original, factor): the same history pictures are
+# needed again for every reply in a channel.
+_SHRUNK_CACHE_SIZE = 128
+_shrunk_cache: "OrderedDict[tuple[bytes, float], dict]" = OrderedDict()
+_shrunk_lock = threading.Lock()
+
+
+def shrink_content_parts(parts: list[dict], factor: float) -> list[dict]:
+    """:func:`shrink_content_part` for a list of parts; meant for a worker thread."""
+    return [shrink_content_part(part, factor) for part in parts]
+
+
 def shrink_content_part(part: dict, factor: float) -> dict:
     """Return *part* with its picture scaled by *factor*; other parts and factors of 1 or more are unchanged.
 
@@ -114,13 +129,24 @@ def shrink_content_part(part: dict, factor: float) -> dict:
     url = (part.get("image_url") or {}).get("url", "")
     if not url.startswith("data:image/") or "base64," not in url:
         return part
+    key = (hashlib.sha1(url.encode()).digest(), factor)
+    with _shrunk_lock:
+        cached = _shrunk_cache.get(key)
+        if cached is not None:
+            _shrunk_cache.move_to_end(key)
+            return cached
     try:
         img = Image.open(io.BytesIO(base64.b64decode(url.split("base64,", 1)[1]))).convert("RGB")
         w, h = img.size
         small = img.resize((max(1, int(w * factor)), max(1, int(h * factor))), Image.LANCZOS)
     except Exception:
         return part
-    return _pil_to_content_part(small)
+    result = _pil_to_content_part(small)
+    with _shrunk_lock:
+        _shrunk_cache[key] = result
+        while len(_shrunk_cache) > _SHRUNK_CACHE_SIZE:
+            _shrunk_cache.popitem(last=False)
+    return result
 
 
 def _decode_image(data: bytes, max_dimension: int) -> Image.Image:
@@ -147,58 +173,60 @@ async def _process_image(data: bytes) -> list[dict]:
         A single-element list containing an ``image_url`` content part.
     """
     cfg = attachment_config.image
-    img = await asyncio.to_thread(_decode_image, data, cfg.max_dimension)
-    return [_pil_to_content_part(img)]
+    return await asyncio.to_thread(
+        lambda: [_pil_to_content_part(_decode_image(data, cfg.max_dimension))]
+    )
 
 
-def _render_pdf(data: bytes, cfg: object) -> tuple[list, bool, list[int], int, int]:
-    """Synchronously render PDF pages to PIL Images; intended for thread-pool execution.
+# Seconds poppler may take for one step (reading the page count, rendering one page range).
+_PDF_TIMEOUT_SECONDS = 30
+
+
+def _render_pdf(data: bytes, cfg: object) -> tuple[list, bool, int, int]:
+    """Synchronously render the PDF pages that will be shown; intended for thread-pool execution.
+
+    Only the selected pages are rendered, so a long document costs no more than a short one.
 
     Args:
         data: Raw PDF file bytes.
         cfg: ``_AttachmentPdfConfig`` instance with rendering parameters.
 
     Returns:
-        Tuple of ``(pages, truncated, selected_indices, half, total_pages)`` where
-        *pages* is a list of PIL Images for the selected page range and *half* is
-        the count of front pages used when truncation occurred.
+        Tuple of ``(pages, truncated, half, total_pages)`` where *pages* holds the PIL Images of
+        the selected pages in order and *half* is the count of front pages used when truncation
+        occurred. ``total_pages`` is 0 when the page count could not be read; the first
+        ``max_pages`` pages are then rendered.
+
+    Raises:
+        pdf2image.exceptions.PDFPopplerTimeoutError: Poppler took too long.
     """
     from pdf2image import convert_from_bytes, pdfinfo_from_bytes
 
-    preview = None
     try:
-        info = pdfinfo_from_bytes(data)
-        total_pages: int = int(info.get("Pages", 0))
+        info = pdfinfo_from_bytes(data, timeout=_PDF_TIMEOUT_SECONDS)
+        total_pages = int(info.get("Pages", 0))
     except Exception:
-        preview = convert_from_bytes(data, dpi=72, fmt="jpeg")
-        total_pages = len(preview)
+        total_pages = 0
 
-    if total_pages <= cfg.threshold_full:
+    max_p = cfg.max_pages
+    if total_pages <= cfg.threshold_full and total_pages:
         dpi = cfg.dpi_full
-    elif total_pages <= cfg.threshold_medium:
+    elif total_pages <= cfg.threshold_medium and total_pages:
         dpi = cfg.dpi_medium
     else:
         dpi = cfg.dpi_compressed
 
-    max_p = cfg.max_pages
+    def render(first: int, last: int) -> list:
+        return convert_from_bytes(
+            data, dpi=dpi, fmt="jpeg", first_page=first, last_page=last, timeout=_PDF_TIMEOUT_SECONDS
+        )
+
     if total_pages <= max_p:
-        selected_indices = list(range(total_pages))
-        truncated = False
-        half = 0
-    else:
-        half = max_p // 2
-        front = list(range(half))
-        back = list(range(total_pages - (max_p - half), total_pages))
-        selected_indices = front + back
-        truncated = True
-
-    # Reuse preview render when fallback already used dpi=72 and target DPI is also 72
-    if preview is not None and dpi == 72:
-        pages = preview
-    else:
-        pages = convert_from_bytes(data, dpi=dpi, fmt="jpeg")
-
-    return pages, truncated, selected_indices, half, total_pages
+        return render(1, total_pages or max_p), False, 0, total_pages
+    half = max_p // 2
+    pages = render(1, half) if half else []
+    pages = list(pages) + list(render(total_pages - (max_p - half) + 1, total_pages))
+    return pages, True, half, total_pages
 
 
 async def _process_pdf(data: bytes, filename: str) -> list[dict]:
@@ -222,9 +250,24 @@ async def _process_pdf(data: bytes, filename: str) -> list[dict]:
     """
     cfg = attachment_config.pdf
 
-    pages, truncated, selected_indices, half, total_pages = await asyncio.to_thread(
-        _render_pdf, data, cfg
-    )
+    from pdf2image.exceptions import PDFPopplerTimeoutError
+
+    try:
+        pages, parts = await asyncio.to_thread(_pdf_to_parts, data, cfg)
+    except PDFPopplerTimeoutError:
+        # Not marked as a processing failure: the result is cached, or every later reply in the
+        # channel would wait out the same file again.
+        log.warning(f"PDF took too long to render: {filename}")
+        return [{"type": "text", "text": f"[PDF took too long to read: {filename}]"}]
+
+    if not pages:
+        return [{"type": "text", "text": f"[PDF processing returned no pages: {filename}]"}]
+    return parts
+
+
+def _pdf_to_parts(data: bytes, cfg: object) -> tuple[list, list[dict]]:
+    """Renders and encodes the pages; returns ``(rendered pages, content parts)``."""
+    pages, truncated, half, total_pages = _render_pdf(data, cfg)
 
     max_p = cfg.max_pages
     parts: list[dict] = []
@@ -233,18 +276,13 @@ async def _process_pdf(data: bytes, filename: str) -> list[dict]:
         parts.append({
             "type": "text",
             "text": (
-                f"[System: PDF truncated — showing {len(selected_indices)} of {total_pages} pages "
+                f"[System: PDF truncated — showing {max_p} of {total_pages} pages "
                 f"(pages 1-{half} and {total_pages - (max_p - half) + 1}-{total_pages})]"
             ),
         })
 
-    for i in selected_indices:
-        if i < len(pages):
-            parts.append(_pil_to_content_part(pages[i].convert("RGB")))
-
-    if not parts:
-        return [{"type": "text", "text": f"[PDF processing returned no pages: {filename}]"}]
-    return parts
+    parts.extend(_pil_to_content_part(page.convert("RGB")) for page in pages)
+    return pages, parts
 
 
 # One image token covers about 32x32 pixels (a 1024x576 frame is about 576 tokens).
@@ -361,8 +399,9 @@ async def _process_video(data: bytes, filename: str, hint: str | None = None) ->
         List of ``image_url`` content parts, one per sampled frame.
     """
     cfg = attachment_config.video
-    pil_frames = await asyncio.to_thread(_decode_video, data, cfg, hint)
-    return [_pil_to_content_part(img) for img in pil_frames]
+    return await asyncio.to_thread(
+        lambda: [_pil_to_content_part(img) for img in _decode_video(data, cfg, hint)]
+    )
 
 
 @dataclass(frozen=True)

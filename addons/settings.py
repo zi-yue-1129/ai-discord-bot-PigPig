@@ -287,6 +287,10 @@ class LLMConfig:
         # Ollama server URL (defaults to localhost:11434)
         self.ollama_url: Optional[str] = self.data.get("ollama_url", "http://localhost:11434")
         self.llm_call_timeout: float = float(self.data.get("llm_call_timeout", 60))
+        # Seconds the reply model may take to stream its first token, and one tool-agent model call
+        # may take, before the next model is tried. 0 leaves only llm_call_timeout.
+        self.llm_first_token_timeout: float = float(self.data.get("llm_first_token_timeout", 60))
+        self.info_model_call_timeout: float = float(self.data.get("info_model_call_timeout", 90))
         # Most tool calls the info agent may make for one message (repeats of an earlier round are dropped).
         self.info_agent_max_tool_calls: int = int(self.data.get("info_agent_max_tool_calls", 8))
         # How often the same tool with the same arguments may run across the rounds of one message.
@@ -605,6 +609,8 @@ class MemoryConfig:
 
         # Limits for retrieving memories during conversation context injection
         self.short_term_limit: int = data.get("short_term_limit", 15)
+        # Messages the history drops at once when full (None: a third of the limit; 0: one by one).
+        self.short_term_trim_step: Optional[int] = data.get("short_term_trim_step")
         self.episodic_top_k: int = data.get("episodic_top_k", 3)
         self.episodic_max_chars: int = data.get("episodic_max_chars", 1500)
         # Recalled fragments stay in a channel's context this many seconds / up to this many fragments

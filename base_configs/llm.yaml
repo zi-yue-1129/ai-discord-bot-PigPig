@@ -137,6 +137,12 @@ vllm_url: "http://127.0.0.1:8181"
 #     base_url: "https://llm.example.com/v1"
 #     api_key_env: "STEAK_LLM_API_KEY"
 llm_call_timeout: 180
+# Shorter limits so a model server that hangs is given up on sooner: seconds until the reply model
+# streams its first token, and seconds one call of the tool agent's model may take (tools not
+# counted). Past them the next model is tried and this one rests (longer each time, up to 5
+# minutes). Raise them for slow hardware; 0 leaves only llm_call_timeout.
+llm_first_token_timeout: 60
+info_model_call_timeout: 90
 # Most tool calls the info agent may make for one message with one model. Normal messages use 1-6
 # calls; a model stuck repeating one call was seen making 80. Past the limit the agent ends with the
 # results it has. A fallback model starts the message over, so it gets its own count.

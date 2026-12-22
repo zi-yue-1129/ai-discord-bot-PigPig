@@ -474,6 +474,7 @@ class EventSummarizationService:
                     )
                     
                     if memory_fragment:
+                        circuit_breaker.record_success(current_model)
                         # Log a concise preview
                         try:
                             first_preview = (

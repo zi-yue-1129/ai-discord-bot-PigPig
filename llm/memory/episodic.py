@@ -29,6 +29,8 @@ _MIN_QUERY_TOKENS = 4
 # live collection (qwen3-embedding-4b): noise queries ("哈哈哈哈", "asdf qwer zxcv",
 # arithmetic) peak at 0.63-0.65, while questions about real past topics hit 0.69-0.79.
 _MIN_RELEVANCE_SCORE = 0.68
+# Longest a reply waits for the memory search.
+_SEARCH_TIMEOUT_SECONDS = 10.0
 
 # No participants: the result names nobody who could opt out
 _NOBODY: FrozenSet[int] = frozenset()
@@ -326,11 +328,15 @@ class EpisodicMemoryProvider:
 
         try:
             try:
-                fragments = await vector_manager.store.search_memories_by_vector(
-                    query_text=query,
-                    limit=self.top_k,
-                    channel_id=channel_id,
-                    min_score=_MIN_RELEVANCE_SCORE,
+                # The reply waits for this; a memory service that stopped answering must not.
+                fragments = await asyncio.wait_for(
+                    vector_manager.store.search_memories_by_vector(
+                        query_text=query,
+                        limit=self.top_k,
+                        channel_id=channel_id,
+                        min_score=_MIN_RELEVANCE_SCORE,
+                    ),
+                    timeout=_SEARCH_TIMEOUT_SECONDS,
                 )
             except Exception as e:
                 await func.report_error(e, "EpisodicMemoryProvider.get: vector search failed")

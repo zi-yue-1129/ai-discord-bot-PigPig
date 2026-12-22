@@ -136,10 +136,11 @@ async def test_process_pdf_truncation():
     """_process_pdf 截斷路徑：25 頁 → 20 頁 + 截斷通知"""
     from llm.utils.attachment_processor import _process_pdf
 
-    mock_pages = [_make_jpeg_pil() for _ in range(25)]
     mock_pdf2image = MagicMock()
     mock_pdf2image.pdfinfo_from_bytes.return_value = {"Pages": 25}
-    mock_pdf2image.convert_from_bytes.return_value = mock_pages
+    mock_pdf2image.convert_from_bytes.side_effect = lambda data, first_page, last_page, **kwargs: [
+        _make_jpeg_pil() for _ in range(first_page, last_page + 1)
+    ]
 
     mock_cfg_obj = MagicMock()
     mock_cfg_obj.pdf.threshold_full = 5
@@ -159,6 +160,9 @@ async def test_process_pdf_truncation():
     assert parts[0]["type"] == "text"
     assert "truncated" in parts[0]["text"]
     assert all(p["type"] == "image_url" for p in parts[1:])
+    # Only the shown pages are rendered, not the whole document.
+    rendered = [(c.kwargs["first_page"], c.kwargs["last_page"]) for c in mock_pdf2image.convert_from_bytes.call_args_list]
+    assert rendered == [(1, 10), (16, 25)]
 
 
 @pytest.mark.asyncio

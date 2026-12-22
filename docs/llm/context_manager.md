@@ -193,3 +193,13 @@ agent = create_agent(
 - `langchain_core.messages`: BaseMessage types
 - `function.func`: Centralized error reporting
 - `llm.memory.*`: Memory provider modules
+
+## Prompt layout and history window
+
+- The reply agent's system prompt holds only what stays the same between replies. The system context
+  (user memory, knowledge, channel and time, player status) is a note right before the message being
+  answered (`llm/utils/reply_context.py`), so a model server can reuse its prompt cache for the system
+  prompt and the earlier conversation.
+- The history of a channel starts at the same message until it outgrows `short_term_limit`, then
+  `short_term_trim_step` messages are dropped at once (`memory.yaml`; default a third of the limit,
+  0 turns it off).
