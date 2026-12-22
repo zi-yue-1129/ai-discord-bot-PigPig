@@ -26,6 +26,7 @@ from llm.tools.user_stats import _format_text_card, _make_t, fetch_public_terms,
 from .community import COMMUNITY_DB_PATH
 from .community_lib.achievements import (
     DEFAULT_ACHIEVEMENTS,
+    PLAY_VARIABLES,
     Achievement,
     load_achievements,
     reached,
@@ -42,6 +43,10 @@ _BUILT_IN_IDS = {achievement.id for achievement in DEFAULT_ACHIEVEMENTS}
 # first time a member is checked; progress made before achievements existed is recorded quietly.
 _EVENT_STATS = {"gap_days"}
 _MEDALS = ["🥇", "🥈", "🥉"]
+# A member's game and event counts are re-read after a message at most this often.
+PLAY_CHECK_SECONDS = 600
+# The stat each game counts towards, besides games_played.
+_GAME_STATS = {"quiz": "quiz_games", "guess_song": "song_games", "chain": "chain_games"}
 
 
 class LeaderboardCog(commands.Cog):
@@ -63,6 +68,11 @@ class LeaderboardCog(commands.Cog):
         self._now = time.time
         self._unlocked: Dict[Tuple[int, int], Set[str]] = {}
         self._announced: Dict[Tuple[int, int], str] = {}
+        self._message_checked: Set[Tuple[int, int]] = set()
+        self._play_checked_at: Dict[Tuple[int, int], float] = {}
+        # Achievements earned from games and events alone; the others need message stats.
+        self._play_only = [a for a in self.achievements if set(a.when) <= PLAY_VARIABLES]
+        self._from_messages = [a for a in self.achievements if a not in self._play_only]
 
     async def cog_load(self) -> None:
         self.lang_manager = LanguageManager.get_instance(self.bot)
@@ -174,35 +184,106 @@ class LeaderboardCog(commands.Cog):
             self.logger.error("leaderboard: checking achievements failed", exc_info=True)
             await func.report_error(error, "leaderboard: checking achievements")
 
+    def _known(self, key: Tuple[int, int]) -> Set[str]:
+        known = self._unlocked.get(key)
+        if known is None:
+            known = {achievement_id for achievement_id, _ in self.store.achievements(*key)}
+            self._unlocked[key] = known
+        return known
+
+    def play_values(self, guild_id: int, user_id: int) -> Dict[str, float]:
+        """The game and event stats of one member (``PLAY_VARIABLES``)."""
+        counts = self.store.game_counts(guild_id, user_id)
+        values = {stat: float(counts.get(game, 0)) for game, stat in _GAME_STATS.items()}
+        values["games_played"] = float(sum(counts.values()))
+        events = self.bot.get_cog("EventsCog") if hasattr(self.bot, "get_cog") else None
+        store = getattr(events, "store", None)
+        joined, hosted = store.attendance(guild_id, user_id, self._now()) if store else (0, 0)
+        values["events_joined"], values["events_hosted"] = float(joined), float(hosted)
+        return values
+
     async def check_achievements(self, message: discord.Message, stats: Dict[str, Any]) -> List[str]:
         """Unlocks what the member has reached and announces it; returns the newly unlocked IDs."""
         guild, member = message.guild, message.author
         key = (guild.id, member.id)
-        known = self._unlocked.get(key)
+        known = self._known(key)
         first_check = False
-        if known is None:
-            known = {achievement_id for achievement_id, _ in self.store.achievements(*key)}
-            self._unlocked[key] = known
+        if key not in self._message_checked:
+            self._message_checked.add(key)
             first_check = not self.store.was_checked(*key)
             if first_check:
                 self.store.mark_checked(*key)
 
         values = stat_values(stats, datetime.fromtimestamp(self._now(), timezone.utc))
-        candidates = [achievement_id for achievement_id in reached(self.achievements, values) if achievement_id not in known]
+        locked = [a for a in self._from_messages if a.id not in known]
+        if any(PLAY_VARIABLES & set(a.when) for a in locked):
+            values.update(self.play_values(*key))
+        candidates = reached(locked, values)
+        new: List[str] = []
+        if candidates:
+            new = self.store.unlock(guild.id, member.id, candidates, self._now())
+            known.update(new)
+            if first_check:
+                new_to_announce = [i for i in new if _EVENT_STATS & set(self._by_id[i].when)]
+            else:
+                new_to_announce = new
+            if new_to_announce:
+                await self._announce(guild, member, [self._by_id[i] for i in new_to_announce], message=message)
+
+        if self._now() - self._play_checked_at.get(key, float("-inf")) >= PLAY_CHECK_SECONDS:
+            new = new + await self.check_play_achievements(guild, member, message=message)
+        return new
+
+    @commands.Cog.listener()
+    async def on_game_scores_added(self, guild: Any, channel: Any, points: Dict[int, int], game: str) -> None:
+        for user_id, value in points.items():
+            member = guild.get_member(user_id)
+            if member is None or member.bot or value <= 0:
+                continue
+            try:
+                await self.check_play_achievements(guild, member, channel=channel, just_played=game)
+            except Exception as error:
+                self.logger.error("leaderboard: checking game achievements failed", exc_info=True)
+                await func.report_error(error, "leaderboard: checking game achievements")
+
+    async def check_play_achievements(
+        self, guild: Any, member: Any, *, message: Any = None, channel: Any = None, just_played: Optional[str] = None
+    ) -> List[str]:
+        """Unlocks game and event achievements; returns the newly unlocked IDs.
+
+        Args:
+            just_played: The game that just ended, if that is why this runs. The first time a
+                member is looked at, older progress is recorded quietly and only what this game
+                completed is announced.
+        """
+        key = (guild.id, member.id)
+        self._play_checked_at[key] = self._now()
+        known = self._known(key)
+        locked = [a for a in self._play_only if a.id not in known]
+        if not locked:
+            return []
+        first_check = self.store.claim_play_check(*key)
+        values = self.play_values(*key)
+        candidates = reached(locked, values)
         if not candidates:
             return []
         new = self.store.unlock(guild.id, member.id, candidates, self._now())
         known.update(new)
+        announce = new
         if first_check:
-            new_to_announce = [i for i in new if _EVENT_STATS & set(self._by_id[i].when)]
-        else:
-            new_to_announce = new
-        if new_to_announce:
-            await self._announce(message, [self._by_id[i] for i in new_to_announce])
+            before = dict(values)
+            for stat in ("games_played", _GAME_STATS.get(just_played or "")):
+                if stat and just_played:
+                    before[stat] -= 1
+            earlier = set(reached(locked, before))
+            announce = [i for i in new if i not in earlier] if just_played else []
+        if announce:
+            await self._announce(guild, member, [self._by_id[i] for i in announce], message=message, channel=channel)
         return new
 
-    async def _announce(self, message: discord.Message, unlocked: List[Achievement]) -> None:
-        guild, member = message.guild, message.author
+    async def _announce(
+        self, guild: Any, member: Any, unlocked: List[Achievement], *, message: Any = None, channel: Any = None
+    ) -> None:
         settings = self.store.get_settings(guild.id)
         if settings.achievement_mode not in ("reply", "channel") or self.store.is_opted_out(guild.id, member.id):
             return
@@ -217,13 +298,16 @@ class LeaderboardCog(commands.Cog):
         quiet = discord.AllowedMentions.none()
         try:
             if settings.achievement_mode == "reply":
-                await message.add_reaction("🏆")
-                await message.reply(text, mention_author=False, allowed_mentions=quiet)
-            else:
-                channel = guild.get_channel(settings.announce_channel_id) if settings.announce_channel_id else None
-                channel = channel or guild.system_channel
-                if channel is not None:
+                if message is not None:
+                    await message.add_reaction("🏆")
+                    await message.reply(text, mention_author=False, allowed_mentions=quiet)
+                elif channel is not None:
                     await channel.send(text, allowed_mentions=quiet)
+            else:
+                target = guild.get_channel(settings.announce_channel_id) if settings.announce_channel_id else None
+                target = target or guild.system_channel
+                if target is not None:
+                    await target.send(text, allowed_mentions=quiet)
         except discord.HTTPException:
             self.logger.warning(f"leaderboard: could not announce an achievement in guild {guild.id}", exc_info=True)
 

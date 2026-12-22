@@ -33,7 +33,13 @@
         "title_quiz_week": "🧠 **本周问答积分**",
         "title_quiz_month": "🧠 **本月问答积分**",
         "title_quiz_all": "🧠 **历来问答积分**",
-        "value_points": "{count} 分"
+        "value_points": "{count} 分",
+        "needs_games_played": "在 {value} 场游戏中得分",
+        "needs_quiz_games": "在 {value} 场问答中得分",
+        "needs_song_games": "在 {value} 场猜歌中得分",
+        "needs_chain_games": "参与 {value} 场接龙",
+        "needs_events_joined": "参加 {value} 次别人的活动",
+        "needs_events_hosted": "发起 {value} 次有人参加的活动"
     },
     "achievements": {
         "msg_100": "话匣子",
@@ -44,6 +50,14 @@
         "night_owl": "夜猫子",
         "diver": "潜水大师",
         "revived": "死而复生",
-        "veteran": "古董成员"
+        "veteran": "古董成员",
+        "game_first": "初次上场",
+        "game_50": "游戏老手",
+        "quiz_10": "问答常客",
+        "song_10": "金耳朵",
+        "chain_10": "接龙达人",
+        "party_1": "第一次赴约",
+        "party_10": "聚会常客",
+        "host_5": "组局王"
     }
 }

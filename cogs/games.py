@@ -207,6 +207,13 @@ class GamesCog(QuizGameMixin, commands.Cog):
         store = getattr(manager, "store", None)
         return store if hasattr(store, "sample_memories") else None
 
+    def record_scores(self, guild: Any, channel: Any, game: str, points: Dict[int, int], public: bool = True) -> None:
+        """Saves a finished game's points and lets achievements react to them."""
+        self.store.add_game_scores(guild.id, game, points, self._now(), public=public)
+        dispatch = getattr(self.bot, "dispatch", None)
+        if dispatch is not None and points:
+            dispatch("game_scores_added", guild, channel, dict(points), game)
+
     # ------------------------------------------------------------ running games
     def _busy(self, interaction: discord.Interaction) -> Optional[str]:
         """Why a game cannot start here (the text to tell the host), or None.
@@ -606,7 +613,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
             if view is not None:
                 view.stop()
                 await self._remove_view(first)
-        self.store.add_game_scores(guild.id, "chain", chain.points(), self._now())
+        self.record_scores(guild, channel, "chain", chain.points())
         stopped_by = session.stopped_by if session is not None else None
         embed = self.chain_result_embed(guild.id, chain, stopped_by)
         if replay is not None:
@@ -894,7 +901,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
         if not number and skipped:
             self.logger.warning("games: guess the song could not load any of %d songs", skipped)
             await channel.send(self._t(guild.id, "song_no_clips"), allowed_mentions=quiet)
-        self.store.add_game_scores(guild.id, "guess_song", scoreboard.totals, self._now())
+        self.record_scores(guild, channel, "guess_song", scoreboard.totals)
         stopped_by = session.stopped_by if session is not None else None
         description = self.standings_text(scoreboard) or self._t(guild.id, "final_none")
         if stopped_by is not None:  # embed titles do not render mentions, descriptions do

@@ -1,4 +1,4 @@
-"""Achievement definitions and the rules for unlocking them from a member's message stats.
+"""Achievement definitions and the rules for unlocking them from a member's messages, games and events.
 
 Each achievement lists minimum values for a few fixed stats; all of them must be reached.
 The bot owner can replace the built-in list in the ``community.achievements`` block of
@@ -23,7 +23,17 @@ VARIABLES = {
     "gap_days": "days of silence before this message",
     "night_ratio": "share of messages sent between 0:00 and 4:59 (0-1)",
     "membership_days": "days since the first message in the server",
+    "games_played": "server games the member scored in",
+    "quiz_games": "quizzes the member scored in",
+    "song_games": "guess-the-song games the member scored in",
+    "chain_games": "word chains the member added to",
+    "events_joined": "other members' events the member had a place in",
+    "events_hosted": "the member's own events someone else joined",
 }
+# Stats that come from games and events rather than from messages.
+PLAY_VARIABLES = frozenset(
+    {"games_played", "quiz_games", "song_games", "chain_games", "events_joined", "events_hosted"}
+)
 NIGHT_HOURS = range(0, 5)
 
 
@@ -56,6 +66,14 @@ DEFAULT_ACHIEVEMENTS: List[Achievement] = [
     Achievement("diver", "🤿", {"gap_days": 30}),
     Achievement("revived", "🧟", {"gap_days": 180}),
     Achievement("veteran", "📼", {"membership_days": 365}),
+    Achievement("game_first", "🎲", {"games_played": 1}),
+    Achievement("game_50", "🕹️", {"games_played": 50}),
+    Achievement("quiz_10", "🧠", {"quiz_games": 10}),
+    Achievement("song_10", "🎧", {"song_games": 10}),
+    Achievement("chain_10", "🔗", {"chain_games": 10}),
+    Achievement("party_1", "🎉", {"events_joined": 1}),
+    Achievement("party_10", "🎊", {"events_joined": 10}),
+    Achievement("host_5", "📣", {"events_hosted": 5}),
 ]
 
 

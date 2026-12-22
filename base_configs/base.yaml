@@ -75,10 +75,11 @@ community:
     candidate_ratio: 3        # memories sampled per question wanted (more choice, more variety)
     max_call_ratio: 3.0       # most model attempts per question wanted (1-5, fallback models included); each uses the host's chat quota
     background_chars: 1500    # server/channel notes and nearby memories shown to the writer per question (0: none)
-  # Achievements members unlock from their message stats. Leave this out to use the built-in
+  # Achievements members unlock from their message, game and event stats. Leave this out to use the built-in
   # list; a list here replaces it. Each "when" stat is a minimum and all must be reached:
   # total_messages, streak_days, gap_days (silence before a message), night_ratio (0-1 share
-  # of messages sent 0:00-4:59), membership_days (since the first message).
+  # of messages sent 0:00-4:59), membership_days (since the first message), games_played,
+  # quiz_games, song_games, chain_games (games scored in), events_joined, events_hosted.
   # achievements:
   #   - id: msg_500
   #     emoji: "🗣️"

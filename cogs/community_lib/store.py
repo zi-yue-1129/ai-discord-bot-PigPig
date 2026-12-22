@@ -81,6 +81,11 @@ CREATE TABLE IF NOT EXISTS achievement_checked (
     user_id INTEGER NOT NULL,
     PRIMARY KEY (guild_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS play_achievement_checked (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS playing_posts (
     message_id INTEGER PRIMARY KEY,
     guild_id INTEGER NOT NULL,
@@ -681,6 +686,22 @@ class CommunityStore:
             connection.execute(
                 "INSERT OR IGNORE INTO achievement_checked (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id)
             )
+
+    def claim_play_check(self, guild_id: int, user_id: int) -> bool:
+        """True the first time a member's game and event achievements are looked at."""
+        with self._session() as connection:
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO play_achievement_checked (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id)
+            )
+            return cursor.rowcount > 0
+
+    def game_counts(self, guild_id: int, user_id: int) -> Dict[str, int]:
+        """How many finished games of each kind a member scored in."""
+        with self._session() as connection:
+            return dict(connection.execute(
+                "SELECT game, COUNT(*) FROM game_scores WHERE guild_id = ? AND user_id = ? GROUP BY game",
+                (guild_id, user_id),
+            ).fetchall())
 
     def achievements(self, guild_id: int, user_id: int) -> List[Tuple[str, float]]:
         """Returns a member's ``(achievement_id, unlocked_at)`` pairs, oldest first."""
