@@ -255,7 +255,7 @@ def test_the_always_on_description_covers_what_the_bot_sees_and_can_do(monkeypat
     assert "last 30 messages" in text
     assert "images (resized to fit 1024 px), videos (up to 3 still frames, no sound)" in text
     assert "Files over 50 MB are skipped" in text
-    assert "sound and voice messages, stickers" in text
+    assert "forwarded messages and stickers" in text and "sound and voice messages" in text
     assert "music (play_music, skip_music)" in text
     assert "`/help`" in text
 

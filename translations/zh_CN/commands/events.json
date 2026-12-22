@@ -53,6 +53,12 @@
         "ask_done": "这个问题已经回答过了。",
         "ask_cancelled": "已取消，什么都没有变。",
         "ask_expired": "太久没有回答，什么都没有变。",
-        "ask_replaced": "已被新的询问取代，什么都没有变。"
+        "ask_replaced": "已被新的询问取代，什么都没有变。",
+        "native_description": "报名请到活动消息点按钮：{link}",
+        "cannot_post": "你在这个频道不能发消息，所以不能在这里发起活动。",
+        "not_yours_move": "只有发起人或有“管理活动”权限的人可以改时间。",
+        "moved_recently": "这个活动刚改过时间，10 分钟后才能再改。",
+        "rescheduled": "已改到 {when}。",
+        "moved_notice": "📢 “{title}”改到 {when}："
     }
 }

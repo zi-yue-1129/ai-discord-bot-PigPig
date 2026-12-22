@@ -1,0 +1,459 @@
+"""Hall of fame (名言堂) and the "who said this?" game.
+
+When a message in a public channel gets enough ⭐ from other members, the bot remembers it
+and, if an admin chose a channel, posts it there. ``/quote random`` shows one again and
+``/quote guess`` asks who said it. A server admin turns this on in ``/setup``.
+
+Only the message's place is stored, never its text: it is fetched when shown, so an edited
+quote shows its new text and a deleted one disappears. Only channels everyone can read are
+used, members hidden with ``/leaderboard optout`` are left out, and the author or a moderator
+can take a quote down with ``/quote remove``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import re
+import sqlite3
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from addons.logging import get_logger
+from addons.settings import base_config
+from addons.visibility import is_public
+from function import func
+
+from .community import COMMUNITY_DB_PATH
+from .community_lib.limits import CommunityLimits
+from .community_lib.store import CommunityStore, GuildSettings, Quote
+from .language_manager import LanguageManager
+
+STAR = "⭐"
+QUOTE_CHARS = 1000
+GUESS_CHARS = 500
+# The game needs this many quotes, so that the answer is not simply the last one added.
+MIN_GUESS_QUOTES = 3
+GUESS_OPTIONS = 4
+GUESS_SECONDS = 20
+GUESS_POINTS = 100
+# Pause between two rounds in one channel.
+GUESS_COOLDOWN_SECONDS = 30
+# Quotes tried before giving up, when some turn out to be deleted or no longer public.
+LOAD_ATTEMPTS = 5
+_USER_OR_ROLE_MENTION = re.compile(r"<@[!&]?\d+>")
+
+
+class GuessView(discord.ui.View):
+    """One button per suspect; every member may answer once and nothing is shown until time is up."""
+
+    def __init__(self, cog: "QuotesCog", guild_id: int, author_id: int, suspects: List[Any]) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.author_id = author_id
+        self.answers: Dict[int, int] = {}
+        for member in suspects:
+            button = discord.ui.Button(label=member.display_name[:80] or "?", style=discord.ButtonStyle.secondary)
+            button.callback = self._picker(member.id)
+            self.add_item(button)
+
+    def _picker(self, suspect_id: int):
+        async def pick(interaction: discord.Interaction) -> None:
+            user_id = interaction.user.id
+            if user_id == self.author_id:
+                key = "guess_author"
+            elif user_id in self.answers:
+                key = "guess_once"
+            else:
+                self.answers[user_id] = suspect_id
+                key = "guess_recorded"
+            await interaction.response.send_message(self.cog._t(self.guild_id, key), ephemeral=True)
+
+        return pick
+
+    def winners(self) -> List[int]:
+        return [user_id for user_id, suspect in self.answers.items() if suspect == self.author_id]
+
+
+class QuotesCog(commands.Cog):
+    """Remembers well-loved messages and plays "who said this?" with them."""
+
+    quote = app_commands.Group(name="quote", description="The server's hall of fame", guild_only=True)
+
+    def __init__(
+        self, bot: commands.Bot, store: Optional[CommunityStore] = None, limits: Optional[CommunityLimits] = None
+    ) -> None:
+        self.bot = bot
+        self.store = store or CommunityStore(COMMUNITY_DB_PATH)
+        self.limits = limits or CommunityLimits.from_config(getattr(base_config, "community", {}))
+        self.lang_manager: Optional[LanguageManager] = None
+        self.logger = get_logger(server_id="Bot", source="quotes")
+        self._now = time.time
+        self.guess_seconds: float = GUESS_SECONDS
+        # One ⭐ is handled at a time per server, so a message is added (and posted) once.
+        self._locks: Dict[int, asyncio.Lock] = {}
+        self._playing: Set[int] = set()
+        self._last_round: Dict[int, float] = {}
+        # Stops running rounds when the cog is unloaded.
+        self._closing = asyncio.Event()
+
+    async def cog_load(self) -> None:
+        self.lang_manager = LanguageManager.get_instance(self.bot)
+
+    async def cog_unload(self) -> None:
+        self._closing.set()
+
+    def _t(self, guild_id: Any, key: str, **kwargs: Any) -> str:
+        if self.lang_manager is None:
+            return key
+        return self.lang_manager.translate(str(guild_id), "commands", "quotes", "responses", key, **kwargs)
+
+    # ------------------------------------------------------------ reading
+    async def _settings(self, guild_id: int) -> Optional[GuildSettings]:
+        """The settings while the hall of fame is on; None when off or unreadable."""
+        try:
+            settings = await asyncio.to_thread(self.store.read_settings, guild_id)
+        except sqlite3.Error:
+            return None
+        return settings if settings.quotes_enabled else None
+
+    async def _hidden(self, guild_id: int) -> Optional[Set[int]]:
+        """Opted-out members, or None when the list cannot be read (then nothing is shown)."""
+        try:
+            return await asyncio.to_thread(self.store.read_optouts, guild_id)
+        except sqlite3.Error:
+            return None
+
+    async def _find(self, message_id: int) -> Optional[Quote]:
+        try:
+            return await asyncio.to_thread(self.store.read_quote, message_id)
+        except sqlite3.Error:
+            return None
+
+    async def _fetch(self, guild: Any, quote: Quote) -> Any:
+        """The quoted message as it is now, or None. A deleted message is forgotten."""
+        channel = guild.get_channel_or_thread(quote.channel_id)
+        if not is_public(channel):
+            return None
+        try:
+            return await channel.fetch_message(quote.message_id)
+        except discord.NotFound:
+            await self._forget(guild, quote)
+        except discord.HTTPException:
+            self.logger.warning(f"quotes: could not read message {quote.message_id}", exc_info=True)
+        return None
+
+    # ------------------------------------------------------------ adding
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        if payload.guild_id is None or str(payload.emoji) != STAR:
+            return
+        if payload.member is not None and payload.member.bot:
+            return
+        try:
+            async with self._locks.setdefault(payload.guild_id, asyncio.Lock()):
+                await self._consider(payload.guild_id, payload.channel_id, payload.message_id)
+        except Exception as error:
+            self.logger.error("quotes: handling a star failed", exc_info=True)
+            await func.report_error(error, "quotes: handling a star")
+
+    async def _consider(self, guild_id: int, channel_id: int, message_id: int) -> None:
+        """Adds the message to the hall of fame once enough other people have starred it."""
+        settings = await self._settings(guild_id)
+        guild = self.bot.get_guild(guild_id)
+        if settings is None or guild is None or channel_id == settings.quotes_channel_id:
+            return
+        channel = guild.get_channel_or_thread(channel_id)
+        if not is_public(channel) or await self._find(message_id) is not None:
+            return
+        try:
+            message = await channel.fetch_message(message_id)
+        except discord.HTTPException:
+            return
+        author = message.author
+        if author.bot or message.webhook_id is not None or not (message.content or self._image(message)):
+            return
+        stars = next((reaction for reaction in message.reactions if str(reaction.emoji) == STAR), None)
+        if stars is None or stars.count < settings.quotes_threshold:
+            return
+        fans = 0
+        async for user in stars.users(limit=100):
+            if not user.bot and user.id != author.id:
+                fans += 1
+        if fans < settings.quotes_threshold:
+            return
+        now = self._now()
+        if self.store.count_quotes_since(guild_id, now - 86400) >= self.limits.quotes_max_per_day:
+            return
+        hidden = await self._hidden(guild_id)
+        settings = await self._settings(guild_id)
+        if hidden is None or author.id in hidden or settings is None or not is_public(channel):
+            return
+        if not self.store.add_quote(guild_id, message_id, channel_id, author.id, now):
+            return
+        await self._post_to_hall(guild, settings, message)
+
+    async def _post_to_hall(self, guild: Any, settings: GuildSettings, message: Any) -> None:
+        hall = guild.get_channel(settings.quotes_channel_id) if settings.quotes_channel_id else None
+        if hall is None:
+            return
+        try:
+            posted = await hall.send(embed=self.embed(guild.id, message), allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            self.logger.warning(f"quotes: could not post in channel {hall.id}", exc_info=True)
+            return
+        self.store.set_quote_hall(message.id, hall.id, posted.id)
+
+    @staticmethod
+    def _image(message: Any) -> Optional[str]:
+        for attachment in message.attachments:
+            if str(getattr(attachment, "content_type", "") or "").startswith("image/") and not attachment.is_spoiler():
+                return attachment.url
+        return None
+
+    def embed(self, guild_id: int, message: Any) -> discord.Embed:
+        text = message.content[:QUOTE_CHARS]
+        embed = discord.Embed(description=text or None, colour=discord.Colour.gold(), timestamp=message.created_at)
+        avatar = getattr(message.author, "display_avatar", None)
+        embed.set_author(name=message.author.display_name[:256], icon_url=getattr(avatar, "url", None))
+        embed.add_field(name="\u200b", value=f"[{self._t(guild_id, 'jump')}]({message.jump_url})", inline=False)
+        image = self._image(message)
+        if image:
+            embed.set_image(url=image)
+        return embed
+
+    # ------------------------------------------------------------ keeping in step
+    async def _delete_hall_post(self, guild: Any, quote: Quote) -> None:
+        hall = guild.get_channel(quote.hall_channel_id) if quote.hall_channel_id else None
+        if hall is None or quote.hall_message_id is None:
+            return
+        try:
+            await hall.get_partial_message(quote.hall_message_id).delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            self.logger.warning(f"quotes: could not delete hall post {quote.hall_message_id}", exc_info=True)
+
+    async def _forget(self, guild: Any, quote: Quote) -> None:
+        self.store.delete_quote(quote.message_id)
+        await self._delete_hall_post(guild, quote)
+
+    async def _on_deleted(self, guild_id: Optional[int], message_ids: List[int]) -> None:
+        guild = self.bot.get_guild(guild_id) if guild_id is not None else None
+        if guild is None:
+            return
+        try:
+            quotes = await asyncio.to_thread(self.store.read_quotes_of_messages, guild_id, message_ids)
+        except sqlite3.Error:
+            return
+        for quote in quotes:
+            if quote.message_id in message_ids:
+                await self._forget(guild, quote)
+            else:
+                # A moderator deleted the hall post: the quote is taken down and stays down.
+                self.store.remove_quote(quote.message_id)
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        await self._on_deleted(payload.guild_id, [payload.message_id])
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        await self._on_deleted(payload.guild_id, list(payload.message_ids))
+
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
+        if payload.guild_id is None or "content" not in payload.data:
+            return
+        quote = await self._find(payload.message_id)
+        guild = self.bot.get_guild(payload.guild_id)
+        if quote is None or quote.removed or guild is None or quote.hall_message_id is None:
+            return
+        message = await self._fetch(guild, quote)
+        hall = guild.get_channel(quote.hall_channel_id)
+        if message is None or hall is None:
+            return
+        try:
+            await hall.get_partial_message(quote.hall_message_id).edit(embed=self.embed(guild.id, message))
+        except discord.HTTPException:
+            self.logger.warning(f"quotes: could not update hall post {quote.hall_message_id}", exc_info=True)
+
+    @commands.Cog.listener()
+    async def on_member_hidden(self, guild_id: int, user_id: int) -> None:
+        """Takes down the quotes of a member who just opted out."""
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return
+        try:
+            quotes = await asyncio.to_thread(self.store.read_quotes, guild_id)
+        except sqlite3.Error:
+            return
+        for quote in quotes:
+            if quote.author_id == user_id:
+                await self._forget(guild, quote)
+
+    # ------------------------------------------------------------ commands
+    async def _pick(
+        self, guild: Any, hidden: Set[int], quotes: List[Quote], text_only: bool = False
+    ) -> Optional[Tuple[Quote, Any]]:
+        candidates = [q for q in quotes if q.author_id not in hidden and guild.get_member(q.author_id) is not None]
+        random.shuffle(candidates)
+        for quote in candidates[:LOAD_ATTEMPTS]:
+            message = await self._fetch(guild, quote)
+            # The channel is checked again: it may have been made private while fetching.
+            if message is None or not is_public(guild.get_channel_or_thread(quote.channel_id)):
+                continue
+            if message.content.strip() if text_only else True:
+                return quote, message
+        return None
+
+    async def _open_quotes(self, interaction: discord.Interaction) -> Optional[Tuple[Set[int], List[Quote]]]:
+        """``(hidden members, quotes that may be shown)`` after answering the member when there are none."""
+        guild_id = interaction.guild_id
+        if await self._settings(guild_id) is None:
+            await interaction.followup.send(self._t(guild_id, "off"))
+            return None
+        hidden = await self._hidden(guild_id)
+        if hidden is None:
+            await interaction.followup.send(self._t(guild_id, "unavailable"))
+            return None
+        quotes = [q for q in await asyncio.to_thread(self.store.read_quotes, guild_id) if q.author_id not in hidden]
+        return hidden, quotes
+
+    @quote.command(name="random", description="Show a quote from the hall of fame")
+    @app_commands.checks.cooldown(1, 10)
+    async def random_quote(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+        opened = await self._open_quotes(interaction)
+        if opened is None:
+            return
+        hidden, quotes = opened
+        picked = await self._pick(interaction.guild, hidden, quotes)
+        hidden_now = await self._hidden(interaction.guild_id)
+        if picked is None or hidden_now is None or picked[0].author_id in hidden_now:
+            await interaction.followup.send(self._t(interaction.guild_id, "empty"))
+            return
+        await interaction.followup.send(
+            embed=self.embed(interaction.guild_id, picked[1]), allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    def _suspects(self, guild: Any, author: Any, hidden: Set[int], quotes: List[Quote]) -> List[Any]:
+        """The author and up to three others: other quoted members first, then anyone else."""
+        def usable(member: Any) -> bool:
+            return member is not None and not member.bot and member.id != author.id and member.id not in hidden
+
+        quoted = [guild.get_member(user_id) for user_id in {q.author_id for q in quotes}]
+        others = [member for member in quoted if usable(member)]
+        random.shuffle(others)
+        if len(others) < GUESS_OPTIONS - 1:
+            rest = [m for m in guild.members if usable(m) and m not in others]
+            others += random.sample(rest, min(len(rest), GUESS_OPTIONS - 1 - len(others)))
+        suspects = [author, *others[: GUESS_OPTIONS - 1]]
+        random.shuffle(suspects)
+        return suspects
+
+    @quote.command(name="guess", description="Play: who said this?")
+    async def guess(self, interaction: discord.Interaction) -> None:
+        guild, guild_id, channel_id = interaction.guild, interaction.guild_id, interaction.channel_id
+        wait = GUESS_COOLDOWN_SECONDS - (self._now() - self._last_round.get(channel_id, float("-inf")))
+        if channel_id in self._playing or wait > 0:
+            await interaction.response.send_message(self._t(guild_id, "guess_busy"), ephemeral=True)
+            return
+        self._playing.add(channel_id)
+        try:
+            await interaction.response.defer(thinking=True)
+            await self._play(interaction, guild)
+        finally:
+            self._playing.discard(channel_id)
+
+    async def _play(self, interaction: discord.Interaction, guild: Any) -> None:
+        guild_id = guild.id
+        opened = await self._open_quotes(interaction)
+        if opened is None:
+            return
+        hidden, quotes = opened
+        if len(quotes) < MIN_GUESS_QUOTES:
+            await interaction.followup.send(self._t(guild_id, "too_few", count=MIN_GUESS_QUOTES))
+            return
+        picked = await self._pick(guild, hidden, quotes, text_only=True)
+        author = guild.get_member(picked[0].author_id) if picked else None
+        suspects = self._suspects(guild, author, hidden, quotes) if author else []
+        if len(suspects) < 2:
+            await interaction.followup.send(self._t(guild_id, "empty"))
+            return
+        quote, message = picked
+        self._last_round[interaction.channel_id] = self._now()
+        # A mention in the text could give the author away (or name someone as a hint).
+        text = _USER_OR_ROLE_MENTION.sub("@…", message.content)[:GUESS_CHARS]
+        embed = discord.Embed(
+            title=self._t(guild_id, "guess_title"), description=f">>> {text}", colour=discord.Colour.blurple()
+        )
+        embed.set_footer(text=self._t(guild_id, "guess_footer", seconds=int(self.guess_seconds)))
+        view = GuessView(self, guild_id, quote.author_id, suspects)
+        quiet = discord.AllowedMentions.none()
+        sent = await interaction.followup.send(embed=embed, view=view, allowed_mentions=quiet, wait=True)
+        try:
+            await asyncio.wait_for(self._closing.wait(), timeout=self.guess_seconds)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            view.stop()
+        if self._closing.is_set():
+            return
+        hidden = await self._hidden(guild_id)
+        winners = view.winners()
+        if winners:
+            points = {user_id: GUESS_POINTS for user_id in winners}
+            self.store.add_game_scores(guild_id, "who_said", points, self._now())
+        # Fetched again: it may have been deleted or taken down while people were guessing.
+        current = await self._find(quote.message_id)
+        if hidden is None or quote.author_id in hidden or current is None or current.removed:
+            result = discord.Embed(title=self._t(guild_id, "guess_title"), description=self._t(guild_id, "withdrawn"))
+        else:
+            result = self.embed(guild_id, message)
+            shown = [user_id for user_id in winners if user_id not in hidden]
+            names = " ".join(f"<@{user_id}>" for user_id in shown[:30])
+            line = self._t(guild_id, "guess_winners", users=names) if shown else self._t(guild_id, "guess_nobody")
+            result.title = self._t(guild_id, "guess_answer", name=author.display_name)[:256]
+            result.add_field(name="\u200b", value=line[:1024], inline=False)
+        try:
+            await sent.edit(embed=result, view=None, allowed_mentions=quiet)
+        except discord.HTTPException:
+            self.logger.warning("quotes: could not reveal the answer", exc_info=True)
+        if winners:
+            self.bot.dispatch("game_scores_added", guild, interaction.channel, points, "who_said")
+
+    @quote.command(name="remove", description="Take a message out of the hall of fame")
+    @app_commands.describe(message="Link to the message (or to its hall of fame post)")
+    async def remove(self, interaction: discord.Interaction, message: str) -> None:
+        guild_id = interaction.guild_id
+        await interaction.response.defer(ephemeral=True)
+        ids = re.findall(r"\d{15,20}", message)
+        quote = None
+        if ids:
+            try:
+                found = await asyncio.to_thread(self.store.read_quotes_of_messages, guild_id, [int(ids[-1])])
+            except sqlite3.Error:
+                found = []
+            quote = found[0] if found else None
+        if quote is None:
+            await interaction.followup.send(self._t(guild_id, "not_quoted"), ephemeral=True)
+            return
+        if interaction.user.id != quote.author_id:
+            channel = interaction.guild.get_channel_or_thread(quote.channel_id)
+            permissions = channel.permissions_for(interaction.user) if channel is not None else None
+            if not getattr(permissions, "manage_messages", False):
+                await interaction.followup.send(self._t(guild_id, "not_yours"), ephemeral=True)
+                return
+        self.store.remove_quote(quote.message_id)
+        await self._delete_hall_post(interaction.guild, quote)
+        await interaction.followup.send(self._t(guild_id, "removed"), ephemeral=True)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(QuotesCog(bot))

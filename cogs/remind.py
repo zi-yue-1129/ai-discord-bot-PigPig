@@ -23,16 +23,20 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 import re
+import sqlite3
 import time
 import dateparser
 
 from typing import Any, Dict, Optional
+from .community_lib.dates import parse_timezone
 from .language_manager import LanguageManager
+from .remind_lib.timewords import parse_time_words
 from .remind_lib.store import REPEAT_CHOICES, Reminder, ReminderStore, next_occurrence
 from function import func
 from addons.confirm import ConfirmView, ask
+from addons.discord_text import split_for_discord
 from addons.rate_limiter import format_wait
 from llm.memory.privacy import hidden_in_guild_async
 from addons.settings import base_config
@@ -42,10 +46,14 @@ from llm.reminder_writer import LATE_THRESHOLD_SECONDS, ReminderRequest, compose
 REMINDER_DB_PATH = "data/reminders.db"
 # Longest part of a reminder's text quoted in the question to the member it is for.
 ASK_PREVIEW_CHARS = 500
+# Longest part of each reminder's text shown by /reminders, so every ID stays readable.
+LIST_PREVIEW_CHARS = 200
+# dateparser does not understand the "next" in "next monday at 9am".
+_NEXT_WEEKDAY = re.compile(r"\bnext\s+(?=(?:mon|tues|wednes|thurs|fri|satur|sun)day\b)", re.IGNORECASE)
 
 
-def _shorten(text: str) -> str:
-    return text if len(text) <= ASK_PREVIEW_CHARS else text[:ASK_PREVIEW_CHARS].rstrip() + "…"
+def _shorten(text: str, limit: int = ASK_PREVIEW_CHARS) -> str:
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
 def _limit(config: Any, key: str, default: int) -> int:
@@ -185,8 +193,8 @@ class ReminderCog(commands.Cog):
                 target_name=getattr(target, "display_name", None) or getattr(target, "name", None) or mention,
                 creator_name=getattr(creator, "display_name", None) or "someone",
                 text=reminder.message,
-                created_at=datetime.fromtimestamp(reminder.created_at),
-                now=datetime.fromtimestamp(now),
+                created_at=datetime.fromtimestamp(reminder.created_at, self.guild_zone(reminder.guild_id)),
+                now=datetime.fromtimestamp(now, self.guild_zone(reminder.guild_id)),
                 seconds_late=max(0.0, now - reminder.due_at),
             )
             try:
@@ -271,7 +279,7 @@ class ReminderCog(commands.Cog):
             if reminder_time is None:
                 return await reply(self.lang_manager.translate(guild_id, "commands", "remind", "responses", "invalid_format"))
 
-            time_diff = reminder_time - datetime.now()
+            time_diff = timedelta(seconds=reminder_time.timestamp() - self._now())
             if time_diff.total_seconds() <= 0:
                 return await reply(self.lang_manager.translate(guild_id, "commands", "remind", "responses", "future_time_required"))
             if time_diff.total_seconds() > self.MAX_HORIZON_SECONDS:
@@ -450,7 +458,8 @@ class ReminderCog(commands.Cog):
                 for reminder in reminders:
                     line = self.lang_manager.translate(
                         guild_id, "commands", "remind", "responses", "list_item",
-                        id=reminder.id, time=f"<t:{int(reminder.due_at)}:R>", message=reminder.message,
+                        id=reminder.id, time=f"<t:{int(reminder.due_at)}:R>",
+                        message=_shorten(" ".join(reminder.message.split()), LIST_PREVIEW_CHARS),
                     )
                     if reminder.creator_id != interaction.user.id:
                         line += " " + self.lang_manager.translate(
@@ -460,7 +469,10 @@ class ReminderCog(commands.Cog):
                         line += " " + self.lang_manager.translate(guild_id, "commands", "remind", "repeat", reminder.repeat)
                     lines.append(line)
             text = "\n".join(lines)
-        await interaction.response.send_message(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        first, *rest = split_for_discord(text)
+        await interaction.response.send_message(first, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        for chunk in rest:
+            await interaction.followup.send(chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name="reminder_cancel", description="Cancels one of your reminders")
     @app_commands.describe(reminder_id="The ID shown by /reminders")
@@ -471,61 +483,78 @@ class ReminderCog(commands.Cog):
         text = self.lang_manager.translate(guild_id, "commands", "remind", "responses", key, id=reminder_id)
         await interaction.response.send_message(text, ephemeral=True)
 
-    def _parse_relative_time_regex(self, time_str: str) -> Optional[datetime]:
+    def _parse_relative_time_regex(self, time_str: str, now: datetime) -> Optional[datetime]:
         """使用正規表示式解析簡單的相對時間，例如 '10 分鐘後'"""
-        # 支援的單位及其對應的 timedelta
         time_units = {
-            'seconds': timedelta(seconds=1), 'second': timedelta(seconds=1), '秒': timedelta(seconds=1),
-            'minutes': timedelta(minutes=1), 'minute': timedelta(minutes=1), '分鐘': timedelta(minutes=1),
-            'hours': timedelta(hours=1),   'hour': timedelta(hours=1),   '小時': timedelta(hours=1),
-            'days': timedelta(days=1),    'day': timedelta(days=1),    '天': timedelta(days=1),
-            'weeks': timedelta(weeks=1),   'week': timedelta(weeks=1),   '週': timedelta(weeks=1),
+            'second': timedelta(seconds=1), '秒': timedelta(seconds=1),
+            'minute': timedelta(minutes=1), '分鐘': timedelta(minutes=1),
+            'hour': timedelta(hours=1),   '小時': timedelta(hours=1),
+            'day': timedelta(days=1),    '天': timedelta(days=1),
+            'week': timedelta(weeks=1),   '週': timedelta(weeks=1),
         }
-        
-        # 正規表示式，匹配數字和單位
-        pattern = r"(\d+)\s*(" + "|".join(time_units.keys()) + r")"
+        # 正規表示式，匹配數字和單位（英文複數的 s 可有可無）
+        pattern = r"(\d+)\s*(" + "|".join(time_units) + r")"
         match = re.search(pattern, time_str, re.IGNORECASE)
-        
-        if match:
-            value = int(match.group(1))
-            unit = match.group(2).lower()
-            
-            # 處理複數形式
-            if not unit.endswith('s') and value > 1:
-                unit += 's'
-            if unit not in time_units: # 修正單數詞如 'day'
-                 unit = unit.rstrip('s')
-
-            delta = time_units.get(unit)
-            if delta:
-                return datetime.now() + (delta * value)
-                
-        return None
-
-    def parse_time(self, time_str: str, guild_id: str = None) -> Optional[datetime]:
-        """
-        使用 dateparser 解析時間字串，並提供基於正規表示式的備用方案。
-        """
+        if not match:
+            return None
         try:
-            # 首先嘗試使用 dateparser
+            return now + time_units[match.group(2).lower()] * int(match.group(1))
+        except OverflowError:
+            return None
+
+    def guild_zone(self, guild_id: Any) -> Optional[tzinfo]:
+        """The server's time zone (/community timezone), else the owner's default; None for the host's."""
+        community = self.bot.get_cog("CommunityCog") if hasattr(self.bot, "get_cog") else None
+        name = None
+        if community is not None:
+            try:
+                # Read-only: asking what time it is must not create the community database.
+                name = community.store.read_settings(int(guild_id)).timezone
+            except (sqlite3.Error, TypeError, ValueError):
+                name = None
+        config = getattr(base_config, "community", None)
+        default = config.get("default_timezone") if isinstance(config, dict) else None
+        return parse_timezone(name) or parse_timezone(str(default or ""))
+
+    def parse_time(self, time_str: str, guild_id: Any = None) -> Optional[datetime]:
+        """Reads when ``time_str`` means, on the clock of the server ``guild_id``.
+
+        Chinese and Japanese times are read first, then dateparser, then a simple
+        "N units" search.
+
+        Returns:
+            The moment (aware when a time zone is set or written, else host local time), or None
+            when it cannot be read.
+        """
+        zone = self.guild_zone(guild_id)
+        timestamp = self._now()
+        now = datetime.fromtimestamp(timestamp, zone).replace(tzinfo=None)
+
+        def at(wall: datetime) -> datetime:
+            return wall.replace(tzinfo=zone) if zone and wall.tzinfo is None else wall
+
+        words = parse_time_words(time_str, now)
+        if isinstance(words, timedelta):
+            try:
+                # Counted on the absolute clock, so a daylight saving change does not shift it.
+                return datetime.fromtimestamp(timestamp + words.total_seconds(), zone)
+            except (ValueError, OverflowError, OSError):
+                return None
+        if words is not None:
+            return at(words)
+        try:
             parsed_time = dateparser.parse(
-                time_str,
-                settings={'PREFER_DATES_FROM': 'future', 'RETURN_AS_TIMEZONE_AWARE': False}
+                _NEXT_WEEKDAY.sub("", time_str),
+                settings={'PREFER_DATES_FROM': 'future', 'RELATIVE_BASE': now}
             )
             if parsed_time:
-                return parsed_time
+                return at(parsed_time)
         except Exception as e:
             # 如果 dateparser 失敗，繼續嘗試正規表示式
             self.logger.warning(f"Dateparser failed to parse '{time_str}': {e}")
-            pass
 
-        # 如果 dateparser 失敗或沒有回傳結果，嘗試使用正規表示式備用方案
-        parsed_time = self._parse_relative_time_regex(time_str)
-        if parsed_time:
-            return parsed_time
-
-        # 如果所有方法都失敗
-        return None
+        parsed_time = self._parse_relative_time_regex(time_str, now)
+        return at(parsed_time) if parsed_time else None
 
     def format_timedelta(self, td: timedelta, guild_id: str = None) -> str:
         """格式化時間長度為本地化字串"""

@@ -1,0 +1,22 @@
+{
+    "responses": {
+        "off": "The hall of fame isn't on in this server (an admin can turn it on with /setup).",
+        "unavailable": "The hall of fame can't be read right now. Please try again later.",
+        "empty": "There's nothing to show yet. Star ⭐ a message you like in a public channel to add it.",
+        "too_few": "The game needs at least {count} quotes.",
+        "jump": "Original message",
+        "guess_title": "🤔 Who said this?",
+        "guess_footer": "{seconds} seconds to answer",
+        "guess_recorded": "Got your answer.",
+        "guess_once": "You already answered.",
+        "guess_author": "You said this one, so you can't answer.",
+        "guess_busy": "A round is running or just ended here. Try again shortly.",
+        "guess_answer": "It was {name}",
+        "guess_winners": "🎉 Guessed right: {users}",
+        "guess_nobody": "Nobody guessed it.",
+        "withdrawn": "This quote was taken down, so the answer stays secret.",
+        "not_quoted": "That message isn't in the hall of fame.",
+        "not_yours": "Only its author, or someone who can manage messages there, can take it down.",
+        "removed": "Removed from the hall of fame."
+    }
+}

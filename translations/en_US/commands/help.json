@@ -7,5 +7,15 @@
     "error_message": "Something went wrong while building the help list. Please try again later.",
     "talk_title": "💬 Just talk to me",
     "talk_description": "Mention me or reply to me, and ask in your own words. For example:",
-    "talk_examples": "• \"Remind me to hand in the report at 8am tomorrow, every day\"\n• \"Draw a shiba wearing sunglasses\"\n• \"Play Bohemian Rhapsody\"\n• \"Any good ramen nearby?\"\n• \"Expand (3x+2)^2\"\n• \"Look up today's news\"\n• \"Show my message stats\"\n• \"Remember that I like being called Piggy\"\n• \"What was this channel just talking about?\""
+    "talk_examples": "• \"Remind me to hand in the report at 8am tomorrow, every day\"\n• \"Draw a shiba wearing sunglasses\"\n• \"Play Bohemian Rhapsody\"\n• \"Any good ramen nearby?\"\n• \"Expand (3x+2)^2\"\n• \"Look up today's news\"\n• \"Show my message stats\"\n• \"Remember that I like being called Piggy\"\n• \"What was this channel just talking about?\"",
+    "select_placeholder": "Choose a command category",
+    "categories": {
+        "talk": "Just talk to me",
+        "ai": "AI and tools",
+        "music": "Music",
+        "community": "Community and reminders",
+        "games": "Games and stories",
+        "admin": "Settings and admin",
+        "other": "Other"
+    }
 }

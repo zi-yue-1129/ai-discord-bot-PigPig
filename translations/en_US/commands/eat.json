@@ -70,6 +70,14 @@
                 "confirm": "This one!",
                 "regenerate": "Next Recommendation"
             }
+        },
+        "together": {
+            "button": "Go together",
+            "modal_title": "Go together",
+            "label": "When?",
+            "placeholder": "e.g. tomorrow 19:00, in 2 hours",
+            "event_title": "Eat together: {name}",
+            "unavailable": "Events are not available right now."
         }
     },
     "errors": {

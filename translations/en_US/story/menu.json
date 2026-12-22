@@ -1,4 +1,6 @@
 {
+    "paused_hint": "The story is paused. An admin can resume it from `/story menu`.",
+    "no_story_hint": "There is no story running in this channel. Start one with `/story menu`.",
     "starting_up": "🎭 The story module is starting up. Please try again shortly.",
     "menu_load_error": "❌ An error occurred while loading the story menu. Please try again later.",
     "intervene_no_active_story": "❌ There is no story in progress in this channel, so you cannot intervene.",

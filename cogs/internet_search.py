@@ -45,7 +45,7 @@ from cogs.eat.views import EatBrowseView
 import concurrent.futures
 import asyncio
 import aiohttp
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 from typing import Optional
 from .language_manager import LanguageManager
@@ -57,6 +57,11 @@ from addons.logging import get_logger
 YOUTUBE_SEARCH_TIMEOUT_SECONDS = 15
 GEMINI_TIMEOUT_SECONDS = 60
 DUCKDUCKGO_TIMEOUT_SECONDS = 15
+# Google scraping drives a real Chrome, so it runs off the event loop with a few browsers at most.
+SCRAPE_PAGE_TIMEOUT_SECONDS = 20
+SCRAPE_TOTAL_TIMEOUT_SECONDS = 45  # includes waiting for a free browser
+SCRAPE_MAX_BROWSERS = 2
+_scrape_pool = concurrent.futures.ThreadPoolExecutor(max_workers=SCRAPE_MAX_BROWSERS, thread_name_prefix="google-scrape")
 
 def install_driver():
     """Return a chromedriver path (system one in Docker, else ChromeDriverManager)."""
@@ -399,23 +404,33 @@ class InternetSearchCog(commands.Cog):
             return ""
 
     async def _legacy_google_search(self, ctx, query, message_to_edit=None):
-        """Original Selenium-based Google scraping preserved as a fallback."""
+        """Original Selenium-based Google scraping preserved as a fallback.
+
+        The browser work blocks, so it runs in ``_scrape_pool``; other servers keep being served.
+
+        Raises:
+            TimeoutError: When no page arrived within ``SCRAPE_TOTAL_TIMEOUT_SECONDS``.
+            RuntimeError: When Google served a CAPTCHA or no recognisable results.
+        """
+        loop = asyncio.get_running_loop()
+        html = await asyncio.wait_for(
+            loop.run_in_executor(_scrape_pool, self._fetch_google_page, query),
+            timeout=SCRAPE_TOTAL_TIMEOUT_SECONDS,
+        )
+        return self._parse_google_html(html)
+
+    def _fetch_google_page(self, query: str) -> str:
+        """Loads Google's result page in headless Chrome. Blocking: never call it on the event loop."""
         chrome_options = self.get_chrome_options()
 
         try:
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                future = executor.submit(install_driver)
-                driver_path = await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    lambda: future.result(timeout=10)
-                )
-                service = Service(driver_path)
+            service = Service(install_driver())
         except Exception as e:
             self.logger.warning(f"ChromeDriverManager failed: {e}, falling back to local driver")
-            chrome_driver_path = './chromedriverlinux64/chromedriver'
-            service = Service(executable_path=chrome_driver_path)
+            service = Service(executable_path='./chromedriverlinux64/chromedriver')
 
         with webdriver.Chrome(options=chrome_options, service=service) as driver:
+            driver.set_page_load_timeout(SCRAPE_PAGE_TIMEOUT_SECONDS)
             driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {
                 'source': '''
                     Object.defineProperty(navigator, 'webdriver', {
@@ -424,12 +439,9 @@ class InternetSearchCog(commands.Cog):
                 '''
             })
 
-            url = f"https://www.google.com/search?q={query}"
-            driver.get(url)
+            driver.get(f"https://www.google.com/search?q={quote_plus(query)}")
             time.sleep(random.uniform(1.5, 3.5))
-            html = driver.page_source
-
-        return self._parse_google_html(html)
+            return driver.page_source
 
     @staticmethod
     def _parse_google_html(html: str, limit: int = 8) -> str:
@@ -612,13 +624,13 @@ class InternetSearchCog(commands.Cog):
             # Step 8: Update message
             if isinstance(ctx, discord.Interaction):
                 try:
-                    await ctx.edit_original_response(embed=embed, view=view)
+                    view.message = await ctx.edit_original_response(embed=embed, view=view)
                 except Exception:
-                    await ctx.followup.send(embed=embed, view=view)
+                    view.message = await ctx.followup.send(embed=embed, view=view, wait=True)
             else:
                 if followup_msg:
                     try:
-                        await followup_msg.edit(embed=embed, view=view, content=None)
+                        view.message = await followup_msg.edit(embed=embed, view=view, content=None)
                     except discord.errors.NotFound:
                         pass
             return None

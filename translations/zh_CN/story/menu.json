@@ -1,4 +1,6 @@
 {
+    "paused_hint": "故事暂停中。管理员可以用 `/story menu` 按“继续”。",
+    "no_story_hint": "这个频道目前没有进行中的故事。用 `/story menu` 开始一个。",
     "starting_up": "🎭 故事模块正在启动中，请稍后再试。",
     "menu_load_error": "❌ 加载故事菜单时发生错误，请稍后再试。",
     "intervene_no_active_story": "❌ 此频道目前没有正在进行的故事，无法进行干预。",

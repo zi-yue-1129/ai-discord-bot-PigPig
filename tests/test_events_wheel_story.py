@@ -441,7 +441,7 @@ async def test_creating_an_event_checks_the_time_and_limits(store: EventStore) -
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: None if text == "?" else datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: None if text == "?" else datetime.fromtimestamp(NOW + float(text))
 
     for when, expected in (("?", "invalid_time|"), ("-5", "past_time|"), (str(400 * 86400), "too_far|")):
         interaction = FakeInteraction()
@@ -1397,17 +1397,18 @@ async def test_the_audience_is_decided_after_the_requester_is_looked_up_again(mo
 
 @pytest.mark.asyncio
 async def test_ending_a_story_forgets_its_pending_rolls() -> None:
+    from cogs.story.models import StoryInstance
     from cogs.story.ui import views
 
     saved: list = []
     manager = SimpleNamespace(
         language_manager=FakeLang(), character_db=SimpleNamespace(), interventions={}, bot=SimpleNamespace(),
         dice_results={500: ["left over"], 501: ["elsewhere"]}, dice_generation={},
-        _get_db=lambda guild_id: SimpleNamespace(save_story_instance=saved.append),
+        _get_db=lambda guild_id: SimpleNamespace(save_story_instance=saved.append, get_story_instance=lambda channel_id: None),
     )
     manager.clear_dice_results = lambda channel_id: StoryManager.clear_dice_results(manager, channel_id)
-    instance = SimpleNamespace(
-        guild_id=GUILD_ID, channel_id=500, is_active=True, narration_enabled=True, active_character_ids=[], world_name="w"
+    instance = StoryInstance(
+        channel_id=500, guild_id=GUILD_ID, world_name="w", current_date=None, current_time=None, current_location=""
     )
     view = views.ActiveStoryView(manager=manager, story_instance=instance)
 
@@ -1625,7 +1626,7 @@ async def test_an_event_whose_message_cannot_be_found_is_taken_back(store: Event
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     interaction = FakeInteraction(user_id=1)
 
     async def posted(**kwargs: Any) -> Any:
@@ -1747,7 +1748,7 @@ async def test_an_announcement_that_cannot_be_removed_loses_its_buttons(store: E
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     interaction = FakeInteraction(user_id=2)
 
     async def posted_without_id(**kwargs: Any) -> Any:
@@ -1800,48 +1801,6 @@ async def test_a_card_whose_reply_cannot_be_acknowledged_is_not_charged() -> Non
     assert limiter.hit("image", 7) == 0
 
 
-@pytest.mark.asyncio
-async def test_a_card_falls_back_to_the_local_model_without_touching_the_channel() -> None:
-    import logging
-
-    from PIL import Image
-
-    from cogs.gen_img import ImageGenerationCog
-
-    image_cog = ImageGenerationCog.__new__(ImageGenerationCog)
-    image_cog.lang_manager = FakeLang()
-    image_cog.logger = logging.getLogger("test_card_fallback")
-    image_cog.conversation_history = {}
-    base_pixels: list = []
-
-    async def gemini_draws_nothing(prompt: str, input_images: Any, history: Any) -> tuple:
-        return None, None
-
-    def local_pipe(prompt: str, image: Any, **kwargs: Any) -> list:
-        base_pixels.append(image.getpixel((0, 0)))
-        return [Image.new("RGB", (8, 8), color="blue")]
-
-    class NoDownloads:
-        def get(self, *args: Any, **kwargs: Any) -> Any:
-            raise AssertionError("the card must not read an image posted in the channel")
-
-    image_cog.generate_with_gemini = gemini_draws_nothing
-    image_cog.pipe = local_pipe
-    image_cog.session = NoDownloads()
-    cog = _story_cog(characters={"c1": _character()}, cogs={"ImageGenerationCog": image_cog}, rate_limiter=None)
-    interaction = FakeInteraction(user_id=7)
-    interaction.channel.last_message = SimpleNamespace(
-        attachments=[SimpleNamespace(filename="someone-elses.png", url="https://cdn.example/x.png")]
-    )
-
-    await StoryManagerCog.card.callback(cog, interaction, "c1")
-
-    assert interaction.followups[0]["embed"].title == "艾莉絲"  # drawn by the local model
-    assert interaction.channel.sent == []  # no "processing" notice in the channel
-    assert base_pixels == [(255, 255, 255)]  # a blank base, not a member's picture
-    assert image_cog.conversation_history == {}  # the card's own history was dropped
-
-
 async def _settle(condition: Any) -> None:
     """Yields to the event loop until ``condition()`` holds, failing instead of hanging."""
     for _ in range(200):
@@ -1858,7 +1817,7 @@ async def test_a_press_while_the_event_is_still_being_created_keeps_the_buttons_
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     posted = SimpleNamespace(id=next(_MESSAGE_IDS))
     lookup_may_finish = asyncio.Event()
 

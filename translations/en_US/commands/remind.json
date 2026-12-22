@@ -3,7 +3,7 @@
         "received": "Reminder received",
         "confirm_setup": "✅ Reminder set: in {duration} I'll remind {user} about \"{message}\"",
         "future_time_required": "Future time required",
-        "invalid_format": "Invalid format",
+        "invalid_format": "I couldn't read that time. Try \"tomorrow 8am\", \"in 30 minutes\" or \"2026-12-31 20:00\".",
         "reminder_message": "Reminder: {message}",
         "fallback_user": "User",
         "error_setting": "Error setting reminder",

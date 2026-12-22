@@ -11,7 +11,7 @@
         "your_rank": "你排第 {rank} 名（{value}）。",
         "you_unranked": "你還沒出現在這個排行榜上。",
         "you_hidden": "你已設定不上榜（/leaderboard optout）。",
-        "hidden": "之後你不會出現在排行榜、每週回顧和成就公告裡。你自己的 /profile 和 /achievements 還是看得到。",
+        "hidden": "之後你不會出現在排行榜、每週回顧和成就公告裡。你自己的 /profile 和 /achievements 還是看得到。名言堂裡你的名言也會撤下。",
         "shown": "你會重新出現在排行榜上。",
         "profile_hidden": "{name} 選擇不公開個人資料。",
         "no_stats": "{name} 在這個伺服器還沒有統計資料。",
@@ -33,7 +33,13 @@
         "title_quiz_week": "🧠 **本週問答積分**",
         "title_quiz_month": "🧠 **本月問答積分**",
         "title_quiz_all": "🧠 **歷來問答積分**",
-        "value_points": "{count} 分"
+        "value_points": "{count} 分",
+        "needs_games_played": "在 {value} 場遊戲中得分",
+        "needs_quiz_games": "在 {value} 場問答中得分",
+        "needs_song_games": "在 {value} 場猜歌中得分",
+        "needs_chain_games": "參與 {value} 場接龍",
+        "needs_events_joined": "參加 {value} 次別人的活動",
+        "needs_events_hosted": "發起 {value} 次有人參加的活動"
     },
     "achievements": {
         "msg_100": "話匣子",
@@ -44,6 +50,14 @@
         "night_owl": "夜貓子",
         "diver": "潛水大師",
         "revived": "死而復生",
-        "veteran": "古董成員"
+        "veteran": "古董成員",
+        "game_first": "初次上場",
+        "game_50": "遊戲老手",
+        "quiz_10": "問答常客",
+        "song_10": "金耳朵",
+        "chain_10": "接龍達人",
+        "party_1": "第一次赴約",
+        "party_10": "聚會常客",
+        "host_5": "揪團王"
     }
 }

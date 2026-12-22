@@ -50,6 +50,34 @@ def can_read(channel: Any, member: Any) -> bool:
     return True
 
 
+def can_post(channel: Any, member: Any) -> bool:
+    """Whether ``member`` may post in ``channel`` through the bot: read it, send there and use commands.
+
+    A locked or archived thread only takes posts from someone who can manage threads.
+    """
+    if not can_read(channel, member):
+        return False
+    permissions = _permissions(channel, member)
+    thread = _is_thread(channel)
+    if thread and (getattr(channel, "locked", False) or getattr(channel, "archived", False)):
+        if not getattr(permissions, "manage_threads", False):
+            return False
+    send = "send_messages_in_threads" if thread else "send_messages"
+    return all(getattr(permissions, name, False) for name in (send, "use_application_commands"))
+
+
+def is_public(channel: Any) -> bool:
+    """Whether what happens in ``channel`` may be repeated server-wide: everyone who sees it can
+    read its history, and neither it nor its parent is age-restricted."""
+    if not audience_can_read(channel):
+        return False
+    for candidate in (channel, getattr(channel, "parent", None)):
+        check = getattr(candidate, "is_nsfw", None)
+        if callable(check) and check():
+            return False
+    return True
+
+
 def can_view(channel: Any, member: Any) -> bool:
     """Whether ``member`` may see ``channel`` in the channel list (and who is in it, for a voice channel).
 

@@ -93,6 +93,7 @@ nav:
     - Core Bot: bot.md
     - Utilities: function.md
     - Update System: update.md
+    - Backups and Log Cleanup: backup.md
   - LLM Intelligence:
     - Overview: llm/index.md
     - Memory Systems:
@@ -139,6 +140,7 @@ nav:
       - Community (Welcome & Birthdays): cogs/community.md
       - Leaderboards & Achievements: cogs/leaderboard.md
       - Games (Server Quiz): cogs/games.md
+      - Quotes (Hall of Fame): cogs/quotes.md
       - Reminders: cogs/remind.md
       - Summarizer: cogs/summarizer.md
       - Story Management: cogs/story_manager.md

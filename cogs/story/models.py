@@ -65,6 +65,24 @@ class StoryInstance:
     outlines: List[str] = field(default_factory=list)
     narration_enabled: bool = True
 
+    # ``is_active`` is False both for a paused and an ended story; the flag in
+    # ``current_state`` (saved with the instance) tells them apart.
+    @property
+    def is_paused(self) -> bool:
+        return not self.is_active and bool((self.current_state or {}).get("paused"))
+
+    def pause(self) -> None:
+        self.is_active = False
+        self.current_state = {**(self.current_state or {}), "paused": True}
+
+    def resume(self) -> None:
+        self.is_active = True
+        self.current_state = {k: v for k, v in (self.current_state or {}).items() if k != "paused"}
+
+    def end(self) -> None:
+        self.resume()
+        self.is_active = False
+
 @dataclass
 class PlayerRelationship:
     """Represents the relationship between a player (user) and an NPC."""

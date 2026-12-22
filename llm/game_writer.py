@@ -153,6 +153,7 @@ async def _ask(
             breaker.record_failure(model_name, error)
             logger.error(f"{purpose} model {model_name} failed", exc_info=True)
             continue
+        breaker.record_success(model_name)
         text = _content_text(reply.content).strip()
         if text:
             return text

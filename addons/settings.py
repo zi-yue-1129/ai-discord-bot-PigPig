@@ -74,6 +74,8 @@ class BaseConfig:
         self.community: dict = data.get("community", {}) or {}
         # Limits for reminders (see ReminderCog in cogs/remind.py).
         self.reminders: dict = data.get("reminders", {}) or {}
+        # Nightly database backups (see BackupConfig in addons/backup.py).
+        self.backup: dict = data.get("backup", {}) or {}
 
         # Dashboard web interface settings
         self.dashboard: dict = data.get("dashboard", {
@@ -110,7 +112,7 @@ class BaseConfig:
                 }
             },
             "async": {"batch_size": 500, "flush_interval": 2.0},
-            "rotation": {"policy": "daily", "compress": True, "retention_days": 300},
+            "rotation": {"policy": "daily", "compress": True, "retention_days": 300, "delete_expired": False},
             "per_level_retention": {"INFO": 300, "WARNING": 300, "ERROR": 900},
             "fsync_on_flush": False,
             "log_base_path": "logs",
@@ -121,6 +123,8 @@ class BaseConfig:
             #   third_party_levels:
             #     sqlalchemy: WARNING
             #     httpx: WARNING
+            # Level of every library not listed in third_party_levels.
+            "third_party_default_level": "WARNING",
             "third_party_levels": {
                 # Default reduced-noise levels for common noisy third-party libraries.
                 # Users can override these in their CONFIG_ROOT/base.yaml under `logging.third_party_levels`.
@@ -281,12 +285,19 @@ class LLMConfig:
         self.model_priorities: list = self.data.get("model_priorities", [])
         self.google_search_agent: str = self.data.get("google_search_agent", "gemini-2.0-flash")
         self.vllm_url: Optional[str] = self.data.get("vllm_url", self.data.get("ollama_url", "http://localhost:11434"))
+        # Gemini model that draws and edits images; an empty string turns image generation off.
+        image_model = self.data.get("image_model", "gemini-3.1-flash-lite-image")
+        self.image_model: str = str(image_model or "")
         # Named OpenAI-compatible servers: ``name: {base_url, api_key_env}``; a model string
         # ``name:model`` in model_priorities is served by that server.
         self.openai_endpoints: dict = parse_openai_endpoints(self.data.get("openai_endpoints"))
         # Ollama server URL (defaults to localhost:11434)
         self.ollama_url: Optional[str] = self.data.get("ollama_url", "http://localhost:11434")
         self.llm_call_timeout: float = float(self.data.get("llm_call_timeout", 60))
+        # Seconds the reply model may take to stream its first token, and one tool-agent model call
+        # may take, before the next model is tried. 0 leaves only llm_call_timeout.
+        self.llm_first_token_timeout: float = float(self.data.get("llm_first_token_timeout", 60))
+        self.info_model_call_timeout: float = float(self.data.get("info_model_call_timeout", 90))
         # Most tool calls the info agent may make for one message (repeats of an earlier round are dropped).
         self.info_agent_max_tool_calls: int = int(self.data.get("info_agent_max_tool_calls", 8))
         # How often the same tool with the same arguments may run across the rounds of one message.
@@ -605,6 +616,8 @@ class MemoryConfig:
 
         # Limits for retrieving memories during conversation context injection
         self.short_term_limit: int = data.get("short_term_limit", 15)
+        # Messages the history drops at once when full (None: a third of the limit; 0: one by one).
+        self.short_term_trim_step: Optional[int] = data.get("short_term_trim_step")
         self.episodic_top_k: int = data.get("episodic_top_k", 3)
         self.episodic_max_chars: int = data.get("episodic_max_chars", 1500)
         # Recalled fragments stay in a channel's context this many seconds / up to this many fragments
@@ -660,6 +673,15 @@ class _AttachmentVideoConfig:
         self.similarity_threshold: float = float(data.get("similarity_threshold", 0.02))
 
 
+class _AttachmentTextConfig:
+    def __init__(self, data: dict) -> None:
+        self.enabled: bool = bool(data.get("enabled", True))
+        # Characters of one file the model sees, and of all files in the chat history together.
+        self.max_chars: int = max(100, int(data.get("max_chars", 6000)))
+        self.history_max_chars: int = max(self.max_chars, int(data.get("history_max_chars", 12000)))
+        self.max_bytes: int = int(data.get("max_bytes", 2097152))
+
+
 class _AttachmentEmbedsConfig:
     def __init__(self, data: dict) -> None:
         self.enabled: bool = bool(data.get("enabled", True))
@@ -679,6 +701,7 @@ class AttachmentConfig:
         self.image = _AttachmentImageConfig(cfg.get("image", {}))
         self.pdf = _AttachmentPdfConfig(cfg.get("pdf", {}))
         self.video = _AttachmentVideoConfig(cfg.get("video", {}))
+        self.text = _AttachmentTextConfig(cfg.get("text", {}))
         self.embeds = _AttachmentEmbedsConfig(cfg.get("embeds", {}))
 
 

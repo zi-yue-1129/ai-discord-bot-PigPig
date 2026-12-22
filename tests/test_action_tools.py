@@ -150,7 +150,7 @@ def world(tmp_path: Path) -> SimpleNamespace:
     events = EventsCog(bot, store=store)
     events.lang_manager = FakeLang()
     events._now = lambda: NOW
-    events.parse_time = lambda text: None if text == "???" else SimpleNamespace(timestamp=lambda: NOW + float(text))
+    events.parse_time = lambda text, guild_id=None: None if text == "???" else SimpleNamespace(timestamp=lambda: NOW + float(text))
     hidden: Dict[str, Any] = {"ids": set()}
     events.hidden_ids = lambda guild_id: hidden["ids"]
     wheel_cog = WheelCog(bot)

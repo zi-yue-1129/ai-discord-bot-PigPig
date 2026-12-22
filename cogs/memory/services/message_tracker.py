@@ -58,6 +58,17 @@ class MessageTracker:
         concurrency = getattr(self.settings, "processing_concurrency", 1)
         self._processing_semaphore = asyncio.Semaphore(concurrency)
         self._active_summarization_task = None
+        self._channels = {}
+        # Channels writing their memories: that must finish together with the state update,
+        # or the same messages are summarized and stored a second time.
+        self._committing = set()
+        # How often each channel's running pass was interrupted since it last finished.
+        self._interrupts = {}
+        self._state_locks = {}
+
+    def _state_lock(self, channel_id: int) -> asyncio.Lock:
+        """Lock ordering reads and writes of one channel's memory state."""
+        return self._state_locks.setdefault(channel_id, asyncio.Lock())
 
     async def track_message(self, message: discord.Message):
         """
@@ -73,21 +84,21 @@ class MessageTracker:
         try:
             # Update channel memory state
             channel_id = message.channel.id
-            channel_state = await self.storage.get_channel_memory_state(channel_id)
-            
-            if channel_state is None:
-                # Initialize new channel state
-                await self.storage.update_channel_memory_state(
-                    channel_id, 
-                    1, 
-                    message.id,
-                    last_summary_timestamp=message.created_at.timestamp()
-                )
-            else:
-                # Update existing channel state
-                new_message_count = channel_state['message_count'] + 1
-                await self.storage.update_channel_memory_state(channel_id, new_message_count, channel_state['start_message_id'])
-                
+            async with self._state_lock(channel_id):
+                channel_state = await self.storage.get_channel_memory_state(channel_id)
+                if channel_state is None:
+                    # Initialize new channel state
+                    await self.storage.update_channel_memory_state(
+                        channel_id,
+                        1,
+                        message.id,
+                        last_summary_timestamp=message.created_at.timestamp()
+                    )
+                else:
+                    new_message_count = channel_state['message_count'] + 1
+                    await self.storage.update_channel_memory_state(channel_id, new_message_count, channel_state['start_message_id'])
+
+            if channel_state is not None:
                 # Check if message threshold is reached
                 if new_message_count >= self.settings.message_threshold:
                     # Log threshold reached and trigger async task
@@ -138,6 +149,7 @@ class MessageTracker:
     def _start_delayed_processing(self, channel: Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]):
         """Creates the debounced background task for a channel without cancelling anything."""
         channel_id = channel.id
+        self._channels[channel_id] = channel
 
         async def delayed_process():
             try:
@@ -161,21 +173,29 @@ class MessageTracker:
         # Schedule the new task
         self._processing_tasks[channel_id] = asyncio.create_task(delayed_process())
 
+    # After this many interrupted runs a channel's pass is left to finish, so constant
+    # chatting elsewhere cannot postpone it forever.
+    MAX_INTERRUPTS = 3
+
     def interrupt_all(self):
         """
-        Interrupts all pending and active memory processing tasks.
+        Interrupts pending and running memory processing and queues it again.
         This is called when a high-priority conversation task (handle_message) starts.
+
+        A pass that is already writing its memories is left alone.
         """
-        # 1. Cancel all pending debounce/delay tasks
         for channel_id, task in list(self._processing_tasks.items()):
-            if not task.done():
-                task.cancel()
-        self._processing_tasks.clear()
-        
-        # 2. Cancel the active LLM summarization task if it exists
-        if self._active_summarization_task and not self._active_summarization_task.done():
-            logger.info("High-priority message detected: Interrupting active background memory processing.")
-            self._active_summarization_task.cancel()
+            if task.done() or channel_id in self._committing:
+                continue
+            if channel_id in self._running_channels:
+                count = self._interrupts.get(channel_id, 0)
+                if count >= self.MAX_INTERRUPTS:
+                    continue
+                self._interrupts[channel_id] = count + 1
+                logger.info(f"High-priority message detected: Interrupting memory processing for channel {channel_id}.")
+                self._running_channels.discard(channel_id)
+            task.cancel()
+            self._start_delayed_processing(self._channels[channel_id])
 
     async def _process_channel_memory(self, channel: Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]):
         """
@@ -245,9 +265,20 @@ class MessageTracker:
                 previous_summary=previous_summary
             )
             
-            # Check if event summaries is empty
+            if event_summaries is None:
+                logger.warning(f"Summarizing channel {channel.id} failed; keeping the position to retry later")
+                return
+            if not messages_to_process:
+                return
+
+            # From here the writes and the position move together; interrupt_all waits them out.
+            self._committing.add(channel.id)
             if not event_summaries:
+                # Nothing worth remembering is still a finished batch.
                 logger.info(f"No events summarized from {len(messages_to_process)} messages in channel {channel.id}")
+                await self._advance_state(channel.id, messages_to_process[-1].id, None)
+                if len(messages) == fetch_limit:
+                    self._start_delayed_processing(channel)
                 return
             
             # Log successful retrieval of event summaries
@@ -273,13 +304,7 @@ class MessageTracker:
             # Combine all summaries into one text for the next context
             combined_summary = "\n".join([s.query_value for s in event_summaries])
             
-            await self.storage.update_channel_memory_state(
-                channel_id=channel.id,
-                message_count=0,
-                start_message_id=messages_to_process[-1].id,
-                last_summary_timestamp=datetime.now().timestamp(),
-                last_summary_text=combined_summary
-            )
+            await self._advance_state(channel.id, messages_to_process[-1].id, combined_summary)
             
             # Log successful update of channel memory state
             logger.info(f"Successfully updated memory state for channel {channel.id}, new start_message_id: {messages_to_process[-1].id}")
@@ -302,9 +327,28 @@ class MessageTracker:
         except Exception as e:
             await func.report_error(e, f"Failed to process memory for channel {channel.id}")
         finally:
+            self._committing.discard(channel.id)
             # Clear active task reference if we are the one registered
             if self._active_summarization_task == asyncio.current_task():
                 self._active_summarization_task = None
+
+    async def _advance_state(self, channel_id: int, last_message_id: int, summary_text) -> None:
+        """Marks everything up to ``last_message_id`` as processed.
+
+        Args:
+            channel_id: The channel that was summarized.
+            last_message_id: The newest message of the finished batch.
+            summary_text: Context for the next pass, or None to keep the previous one.
+        """
+        async with self._state_lock(channel_id):
+            await self.storage.update_channel_memory_state(
+                channel_id=channel_id,
+                message_count=0,
+                start_message_id=last_message_id,
+                last_summary_timestamp=datetime.now().timestamp(),
+                last_summary_text=summary_text
+            )
+        self._interrupts.pop(channel_id, None)
 
     def get_pending_count(self) -> int:
         """

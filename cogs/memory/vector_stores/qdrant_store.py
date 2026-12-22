@@ -7,6 +7,7 @@ Simplified implementation using langchain-qdrant package.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
 from typing import Any, List, Optional, Tuple
 
@@ -34,6 +35,12 @@ from cogs.memory.exceptions import VectorOperationError, SearchError
 from cogs.memory.interfaces.vector_store_interface import MemoryFragment, VectorStoreInterface
 
 logger = logging.getLogger(__name__)
+
+
+# Memory searches and writes call the embedding server and Qdrant from threads of their own: if
+# either stops answering, the stuck calls cannot use up the threads the rest of the bot needs.
+_SEARCH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="memory-search")
+_WRITE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="memory-write")
 
 
 class QdrantStore(VectorStoreInterface):
@@ -192,7 +199,7 @@ class QdrantStore(VectorStoreInterface):
 
             # Use LangChain's batch add
             await asyncio.get_event_loop().run_in_executor(
-                None,
+                _WRITE_EXECUTOR,
                 lambda: self.vector_store.add_documents(documents)
             )
 
@@ -247,12 +254,12 @@ class QdrantStore(VectorStoreInterface):
                 logger.info(f"🔍 Applying filter with {len(filter_conditions)} conditions")
                 
                 query_vector = await loop.run_in_executor(
-                    None,
+                    _SEARCH_EXECUTOR,
                     lambda: self.embedding_model.embed_query(query_text)
                 )
                 
                 search_results = await loop.run_in_executor(
-                    None,
+                    _SEARCH_EXECUTOR,
                     lambda: self.client.search(
                         collection_name=self.collection_name,
                         query_vector=query_vector,
@@ -284,7 +291,7 @@ class QdrantStore(VectorStoreInterface):
             else:
                 logger.info("🔍 No filter, using LangChain similarity_search")
                 docs = await loop.run_in_executor(
-                    None,
+                    _SEARCH_EXECUTOR,
                     lambda: self.vector_store.similarity_search(query_text, k=limit)
                 )
                 
@@ -337,7 +344,7 @@ class QdrantStore(VectorStoreInterface):
         try:
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(
-                None,
+                _SEARCH_EXECUTOR,
                 lambda: self.client.query_points(
                     collection_name=self.collection_name,
                     query=SampleQuery(sample=Sample.RANDOM),
@@ -414,7 +421,7 @@ class QdrantStore(VectorStoreInterface):
             # Execute query search with filter
             loop = asyncio.get_event_loop()
             query_results = await loop.run_in_executor(
-                None,
+                _SEARCH_EXECUTOR,
                 lambda: self.client.query_points(
                     collection_name=self.collection_name,
                     query=[0.0] * self.embedding_dim,  # Zero vector for filtering only
