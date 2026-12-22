@@ -31,6 +31,16 @@ Summarizes the conversation history of the current channel.
 5. Post-processes the AI output to replace `[MSG-ID]` tags with clickable `[[Source]]` links.
 6. Sends the summary as one or more rich embeds.
 
+### `/missed`
+Summarizes, for you only, what was said in the channel since your last message in it (up to the latest 500 messages).
+
+### Right-click menu (Apps) on a message
+- **Summarize from here** — a summary from that message to now, visible only to you.
+- **Translate or explain** — translates or explains that message and its files, visible only to you.
+- **Remind me** — sets a reminder that links back to the message.
+
+Each summary or explanation counts against your chat usage limit.
+
 ## Technical Implementation
 
 ### Class Structure

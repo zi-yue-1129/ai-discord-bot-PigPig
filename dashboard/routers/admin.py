@@ -96,9 +96,10 @@ _CONFIG_ALLOWED_KEYS: dict[str, set[str]] = {
     "base": {
         "prefix", "activity", "ipc_server", "version", "logging", "dashboard",
         "rate_limits", "auto_response", "community", "reminders",
+        "backup",
     },
     "llm": {
-        "model_priorities", "google_search_agent",
+        "model_priorities", "google_search_agent", "image_model",
         "llm_call_timeout", "llm_first_token_timeout", "info_model_call_timeout", "reasoning_optimization_prompt", "ollama_url", "vllm_url",
         "max_output_tokens", "openai_endpoints", "tool_groups", "info_agent_max_tool_calls",
         "info_agent_max_identical_calls", "vllm_enable_thinking",

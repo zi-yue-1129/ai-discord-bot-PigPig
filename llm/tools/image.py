@@ -181,7 +181,6 @@ class ImageTools:
                     guild_id=guild_id,
                     channel_id=channel_id,
                     input_images=input_images,
-                    channel=getattr(message_obj, "channel", None),
                 )
             except Exception as e:
                 await func.report_error(

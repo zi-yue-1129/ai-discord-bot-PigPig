@@ -1,18 +1,81 @@
 import asyncio
+import os
+from typing import Any, Dict, List, Optional, Tuple
+
 import discord
-from discord.ext import commands
 from discord import app_commands
-from typing import List, Optional
+from discord.ext import commands
+
+from addons.command_translator import load_tables
 from addons.logging import get_logger
 from function import func
 from .language_manager import LanguageManager
 
 log = get_logger(server_id="Bot", source=__name__)
 
+# /help shows one category at a time: all commands together are over Discord's 6000-character
+# limit for one message. A cog that is not listed here shows up under "other".
+CATEGORY_COGS: Dict[str, Tuple[str, ...]] = {
+    "ai": (
+        "UserDataCog", "SummarizerCog", "ImageGenerationCog", "GifTools", "InternetSearchCog",
+        "MathCalculatorCog", "SystemPromptCommands", "SystemPromptManagerCog", "EpisodicMemoryService",
+    ),
+    "music": ("YTMusic", "PlaylistGroup", "MusicGroup", "MusicFilter", "QueueGroup", "MusicSettingsGroup"),
+    "community": ("CommunityCog", "EventsCog", "ReminderCog", "ScheduleManager", "LeaderboardCog", "StatsCog"),
+    "games": ("GamesCog", "WheelCog", "StoryManagerCog", "PlayingCog"),
+    "admin": ("ChannelManager", "LanguageManager", "UpdateManagerCog", "BotInfo", "HelpCog"),
+    "other": (),
+}
+_DEFAULT_CATEGORY_NAMES = {
+    "talk": "直接聊天", "ai": "AI 與工具", "music": "音樂", "community": "社群與提醒",
+    "games": "遊戲與故事", "admin": "設定與管理", "other": "其他",
+}
+# Discord allows 6000 characters per message and 25 fields per embed; the margin covers the footer.
+_EMBED_LIMIT = 5900
+_MAX_FIELDS = 25
+_MAX_OPTIONS = 25
+VIEW_TIMEOUT_SECONDS = 600
+
+
+class HelpView(discord.ui.View):
+    """A dropdown that swaps the help message between its pages."""
+
+    def __init__(self, pages: List[Tuple[str, discord.Embed]], placeholder: str) -> None:
+        super().__init__(timeout=VIEW_TIMEOUT_SECONDS)
+        self.pages = pages
+        self.message: Any = None
+        self.select: discord.ui.Select = discord.ui.Select(
+            placeholder=placeholder[:150],
+            options=[
+                discord.SelectOption(label=label[:100], value=str(index), default=index == 0)
+                for index, (label, _) in enumerate(pages)
+            ],
+        )
+        self.select.callback = self._show_page
+        self.add_item(self.select)
+
+    async def _show_page(self, interaction: discord.Interaction) -> None:
+        index = int(self.select.values[0])
+        for position, option in enumerate(self.select.options):
+            option.default = position == index
+        await interaction.response.edit_message(embed=self.pages[index][1], view=self)
+
+    async def on_timeout(self) -> None:
+        """Removes the dropdown once it can no longer answer."""
+        if self.message is None:
+            return
+        try:
+            await self.message.edit(view=None)
+        except discord.HTTPException:
+            log.debug("Could not remove the help dropdown", exc_info=True)
+
+
 class HelpCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.lang_manager: Optional[LanguageManager] = None
+        # The same tables Discord's own command localisation uses, keyed by the English text.
+        self.slash_tables = load_tables(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "translations"))
 
     async def cog_load(self):
         """當 Cog 載入時初始化語言管理器"""
@@ -28,16 +91,14 @@ class HelpCog(commands.Cog):
 
     def _chunk_field_values(self, lines: List[str], limit: int = 1024) -> List[str]:
         """Split command lines into chunks that respect Discord's 1024-char field limit."""
-        if not lines:
-            return []
-
         chunks: List[str] = []
         current: List[str] = []
         length = 0
 
         for line in lines:
+            line = line[:limit]
             addition = len(line) + (1 if current else 0)
-            if addition + length > limit:
+            if current and addition + length > limit:
                 chunks.append("\n".join(current))
                 current = [line]
                 length = len(line)
@@ -74,14 +135,57 @@ class HelpCog(commands.Cog):
         )
         return embed
 
-    def _build_help_embeds(self, guild_id: str, title: str, description: str) -> List[discord.Embed]:
-        """Construct one or more embeds while respecting Discord limits."""
-        embeds: List[discord.Embed] = [self._build_talk_embed(guild_id)]
-        current_embed = self._create_embed_page(title, description)
+    def _describe(self, guild_id: str, command: Any, table: Dict[str, str]) -> str:
+        """A command's description in the server's language, falling back to its own text."""
+        own = command.description or self._translate(guild_id, "general", "no_description", default="無描述")
+        localised = table.get(command.description, own)
+        if command.parent is None:
+            return self._translate(guild_id, "commands", command.name, "description", default=localised)
+        return localised
 
+    def _command_lines(self, guild_id: str, cog: commands.Cog, table: Dict[str, str]) -> List[str]:
+        """One line per command of ``cog``, with every subcommand a user can type."""
+        # A GroupCog's commands hang off its group, which get_app_commands() leaves out.
+        group = getattr(cog, "app_command", None)
+        roots = [group] if group is not None else cog.get_app_commands()
+
+        lines: List[str] = []
+        for root in roots:
+            lines.append(f"`/{root.qualified_name}`: {self._describe(guild_id, root, table)}")
+            if isinstance(root, app_commands.Group):
+                lines.extend(
+                    f"　`/{sub.qualified_name}`: {self._describe(guild_id, sub, table)}"
+                    for sub in root.walk_commands()
+                )
+        return lines
+
+    def _category_embeds(self, title: str, fields: List[Tuple[str, str]]) -> List[discord.Embed]:
+        """Puts one category's fields on as few embeds as Discord's limits allow."""
+        embeds = [self._create_embed_page(title, None)]
+        for name, value in fields:
+            current = embeds[-1]
+            if current.fields and (
+                len(current.fields) >= _MAX_FIELDS or len(current) + len(name) + len(value) > _EMBED_LIMIT
+            ):
+                current = self._create_embed_page(title, None)
+                embeds.append(current)
+            current.add_field(name=name, value=value, inline=False)
+        return embeds
+
+    def _build_help_pages(self, guild_id: str, title: str, description: str) -> List[Tuple[str, discord.Embed]]:
+        """Every page of /help as ``(dropdown label, embed)``; the first is the introduction."""
+
+        def category_name(key: str) -> str:
+            return self._translate(guild_id, "commands", "help", "categories", key, default=_DEFAULT_CATEGORY_NAMES[key])
+
+        language = self.lang_manager.get_server_lang(guild_id) if self.lang_manager else "en_US"
+        table = self.slash_tables.get(language, {})
+        category_of = {cog: key for key, cogs in CATEGORY_COGS.items() for cog in cogs}
+
+        fields: Dict[str, List[Tuple[str, str]]] = {key: [] for key in CATEGORY_COGS}
         for cog_name, cog in self.bot.cogs.items():
-            cog_commands = cog.get_app_commands()
-            if not cog_commands:
+            command_lines = self._command_lines(guild_id, cog, table)
+            if not command_lines:
                 continue
 
             cog_description = self._translate(
@@ -91,53 +195,27 @@ class HelpCog(commands.Cog):
                 "description",
                 default=cog.__doc__ or self._translate(guild_id, "general", "no_description", default="無描述")
             )
-
-            command_lines = []
-            for cmd in cog_commands:
-                command_name = cmd.name
-                command_desc = self._translate(
-                    guild_id,
-                    "commands",
-                    command_name,
-                    "description",
-                    default=cmd.description or self._translate(guild_id, "general", "no_description", default="無描述")
-                )
-                if isinstance(cmd, app_commands.Group):
-                    # A group (e.g. /music) is listed with its subcommands, which are what users type.
-                    command_lines.append(f"`/{command_name}`: {command_desc}")
-                    for sub in cmd.commands:
-                        command_lines.append(f"　`/{command_name} {sub.name}`: {sub.description}")
-                    continue
-                command_lines.append(f"`/{command_name}`: {command_desc}")
-
-            if not command_lines:
-                continue
-
-            field_name = f"**{cog_name}** ({cog_description})"
+            field_name = f"**{cog_name}** ({' '.join(cog_description.split())})"
             if len(field_name) > 256:
                 field_name = f"{field_name[:253]}..."
 
-            for value_chunk in self._chunk_field_values(command_lines):
-                # Start a new embed page if adding this field would exceed limits
-                if len(current_embed.fields) >= 25 or len(current_embed) + len(field_name) + len(value_chunk) > 6000:
-                    embeds.append(current_embed)
-                    current_embed = self._create_embed_page(title, None)
+            fields[category_of.get(cog_name, "other")].extend(
+                (field_name, chunk) for chunk in self._chunk_field_values(command_lines)
+            )
 
-                current_embed.add_field(
-                    name=field_name,
-                    value=value_chunk,
-                    inline=False
-                )
+        intro = self._build_talk_embed(guild_id)
+        intro.set_footer(text=description[:200])
+        pages: List[Tuple[str, discord.Embed]] = [(category_name("talk"), intro)]
+        for key, category_fields in fields.items():
+            if not category_fields:
+                continue
+            label = category_name(key)
+            embeds = self._category_embeds(f"{title}｜{label}", category_fields)
+            for number, embed in enumerate(embeds, start=1):
+                suffix = f" ({number}/{len(embeds)})" if len(embeds) > 1 else ""
+                pages.append((f"{label}{suffix}", embed))
 
-        if current_embed.fields:
-            embeds.append(current_embed)
-
-        # Add page numbering for clarity
-        total_pages = len(embeds)
-        for index, embed in enumerate(embeds, start=1):
-            embed.set_footer(text=f"Page {index}/{total_pages}")
-
-        return embeds
+        return pages[:_MAX_OPTIONS]
 
     @app_commands.command(name="help", description="Display all commands")
     async def help_command(self, interaction: discord.Interaction):
@@ -157,25 +235,10 @@ class HelpCog(commands.Cog):
         )
 
         try:
-            embeds = self._build_help_embeds(guild_id, title, description)
-
-            if not embeds:
-                fallback = self._translate(
-                    guild_id,
-                    "commands",
-                    "help",
-                    "no_commands",
-                    default="目前沒有可用的指令。"
-                )
-                await interaction.edit_original_response(content=fallback, embeds=[])
-                return
-
-            # Discord allows up to 10 embeds per message; send in batches if needed
-            for i, start in enumerate(range(0, len(embeds), 10)):
-                if i == 0:
-                    await interaction.edit_original_response(embeds=embeds[start:start + 10])
-                else:
-                    await interaction.followup.send(embeds=embeds[start:start + 10], ephemeral=True)
+            pages = self._build_help_pages(guild_id, title, description)
+            placeholder = self._translate(guild_id, "commands", "help", "select_placeholder", default="選擇要查看的指令分類")
+            view = HelpView(pages, placeholder)
+            view.message = await interaction.edit_original_response(embed=pages[0][1], view=view)
 
         except Exception as e:
             log.exception("Error building help response")

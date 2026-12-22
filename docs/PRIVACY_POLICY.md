@@ -91,7 +91,7 @@ To provide AI responses and multi-modal functions, your **conversation content, 
 
 ### 3.3 Data Storage and Processing
 - **Primary Storage:** Data is stored on Virtual Private Servers (VPS) with appropriate security measures
-- **Backup Systems:** Regular backups maintained for data protection and recovery
+- **Backup Systems:** Databases are backed up nightly for data protection and recovery. By default the 7 most recent backups are kept, so data you delete remains in them until they are replaced
 - **Data Location:** Server infrastructure may be located in various jurisdictions for optimal performance
 
 ## 4. Data Retention and Your Rights

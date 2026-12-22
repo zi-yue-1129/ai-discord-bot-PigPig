@@ -50,6 +50,17 @@
             "ask_cancelled": "已拒绝，什么都没有记住。",
             "ask_expired": "太久没有回答，什么都没有记住。",
             "ask_replaced": "已被新的请求取代，这则没有记住。"
+        },
+        "knowledge": {
+            "guild_only": "服务器知识只能在服务器里使用。",
+            "not_initialized": "知识库尚未初始化。",
+            "show_success": "当前的知识（{target_type}）：\n\n{content}",
+            "show_empty": "当前没有保存任何知识（{target_type}）。",
+            "show_error": "读取知识失败：{error}",
+            "save_error": "保存知识失败：{error}",
+            "clear_success": "已清除知识（{target_type}）。",
+            "clear_empty": "没有可清除的知识（{target_type}），或清除时发生错误。",
+            "clear_error": "清除知识失败：{error}"
         }
     }
 }

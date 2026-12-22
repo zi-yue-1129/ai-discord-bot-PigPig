@@ -125,6 +125,10 @@ model_priorities:
       - gemini-3.1-pro-preview
       - gemini-2.5-pro
 google_search_agent: gemini-3.1-flash-lite-preview
+# Gemini model for /generate_image, story cards and the AI's drawing tool. Google offers no free
+# tier for any image model (checked 2026-12), so it only works with a billed API key; without one,
+# users are told there is no image quota. "" turns image generation off.
+image_model: gemini-3.1-flash-lite-image
 vllm_url: "http://127.0.0.1:8181"
 
 # Other OpenAI-compatible servers. A model string "<name>:<model>" in model_priorities

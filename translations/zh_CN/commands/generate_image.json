@@ -10,13 +10,11 @@
             "gemini_error": "Gemini API 错误：{error}",
             "all_methods_failed": "所有图片生成方式都失败了，请稍后再试。",
             "general_error": "生成图片时发生错误：{error}",
-            "local_model_processing": "使用本地模型生成图片中...",
-            "local_model_complete": "本地模型图片生成完成"
+            "quota_exhausted": "图片生成的额度不足（Gemini 返回 429）。请稍后再试，或请机器人拥有者确认 API 方案是否包含图片生成。"
         },
         "errors": {
             "gemini_generation_error": "Gemini 图片生成错误：{error}",
-            "image_processing_error": "图片处理错误：{error}",
-            "local_model_error": "本地模型错误：{error}"
+            "image_processing_error": "图片处理错误：{error}"
         }
     }
 }

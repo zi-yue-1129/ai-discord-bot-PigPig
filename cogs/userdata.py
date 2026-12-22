@@ -241,7 +241,9 @@ class UserDataCog(commands.Cog):
         """
         if self.lang_manager:
             try:
-                return self.lang_manager.translate(guild_id, *path, **kwargs)
+                translated = self.lang_manager.translate(guild_id, *path, **kwargs)
+                if not translated.startswith("[Translation not found"):
+                    return translated
             except Exception as e:
                 self.logger.debug(f"Translation failed for path {path}: {e}")
         
