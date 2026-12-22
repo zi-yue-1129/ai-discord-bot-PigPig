@@ -11,7 +11,7 @@
         "off": "オフ",
         "not_set": "未設定",
         "host_timezone": "ボットのタイムゾーン",
-        "status": "**コミュニティ設定**\nお知らせチャンネル：{announce}\nタイムゾーン：{timezone}\n新メンバー歓迎：{welcome}（チャンネル：{welcome_channel}、退出通知：{farewell}）\n誕生日：{birthday}（毎日 {hour}:00、ロール：{role}）\n参加記念日：{anniversary}\n実績のお知らせ：{achievements}\n週間まとめ：{weekly}（毎週{weekly_day}曜日 {weekly_hour}:00、チャンネル：{weekly_channel}）\nみんな何してる：{playing}（{playing_min} 人以上、チャンネル：{playing_channel}）",
+        "status": "**コミュニティ設定**\nお知らせチャンネル：{announce}\nタイムゾーン：{timezone}\n新メンバー歓迎：{welcome}（チャンネル：{welcome_channel}、退出通知：{farewell}）\n誕生日：{birthday}（毎日 {hour}:00、ロール：{role}）\n参加記念日：{anniversary}\n実績のお知らせ：{achievements}\n週間まとめ：{weekly}（毎週{weekly_day}曜日 {weekly_hour}:00、チャンネル：{weekly_channel}）\nみんな何してる：{playing}（{playing_min} 人以上、チャンネル：{playing_channel}）\nイベントを Discord のイベント一覧に同期：{events}\n名言集：{quotes}（⭐ {quotes_threshold} 個、チャンネル：{quotes_channel}）",
         "channel_set": "コミュニティのお知らせは {channel} に投稿されます。",
         "invalid_timezone": "`{name}` というタイムゾーンは分かりません。`Asia/Tokyo` のような名前を使ってください。",
         "timezone_set": "タイムゾーンを `{name}` に設定しました。現地は今 {time} です。",

@@ -305,7 +305,10 @@ class QuotesCog(commands.Cog):
         random.shuffle(candidates)
         for quote in candidates[:LOAD_ATTEMPTS]:
             message = await self._fetch(guild, quote)
-            if message is not None and (message.content.strip() if text_only else True):
+            # The channel is checked again: it may have been made private while fetching.
+            if message is None or not is_public(guild.get_channel_or_thread(quote.channel_id)):
+                continue
+            if message.content.strip() if text_only else True:
                 return quote, message
         return None
 

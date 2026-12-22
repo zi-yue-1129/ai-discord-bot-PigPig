@@ -11,7 +11,7 @@
         "off": "關閉",
         "not_set": "未設定",
         "host_timezone": "機器人的時區",
-        "status": "**社群設定**\n公告頻道：{announce}\n時區：{timezone}\n新成員歡迎：{welcome}（頻道：{welcome_channel}，離開通知：{farewell}）\n生日祝福：{birthday}（每天 {hour}:00，身分組：{role}）\n入群週年：{anniversary}\n成就公告：{achievements}\n每週回顧：{weekly}（每週{weekly_day} {weekly_hour}:00，頻道：{weekly_channel}）\n大家在玩什麼：{playing}（至少 {playing_min} 人，頻道：{playing_channel}）",
+        "status": "**社群設定**\n公告頻道：{announce}\n時區：{timezone}\n新成員歡迎：{welcome}（頻道：{welcome_channel}，離開通知：{farewell}）\n生日祝福：{birthday}（每天 {hour}:00，身分組：{role}）\n入群週年：{anniversary}\n成就公告：{achievements}\n每週回顧：{weekly}（每週{weekly_day} {weekly_hour}:00，頻道：{weekly_channel}）\n大家在玩什麼：{playing}（至少 {playing_min} 人，頻道：{playing_channel}）\n活動同步到 Discord 活動列表：{events}\n名言堂：{quotes}（⭐ {quotes_threshold} 個，頻道：{quotes_channel}）",
         "channel_set": "社群公告會發在 {channel}。",
         "invalid_timezone": "我不認得 `{name}` 這個時區，請用像 `Asia/Taipei` 這樣的名稱。",
         "timezone_set": "時區已設為 `{name}`，那裡現在是 {time}。",

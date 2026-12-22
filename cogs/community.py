@@ -645,6 +645,10 @@ class CommunityCog(commands.Cog):
             playing=on_off(settings.playing_enabled),
             playing_channel=channel(settings.playing_channel_id),
             playing_min=settings.playing_min_players,
+            events=on_off(settings.event_sync_enabled),
+            quotes=on_off(settings.quotes_enabled),
+            quotes_threshold=settings.quotes_threshold,
+            quotes_channel=channel(settings.quotes_channel_id),
         )
 
     @community.command(name="status", description="Show which community features are on")
