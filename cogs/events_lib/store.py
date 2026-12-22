@@ -12,7 +12,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, List, Optional, Union
+from typing import Iterator, List, Optional, Tuple, Union
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -28,7 +28,9 @@ CREATE TABLE IF NOT EXISTS events (
     status TEXT NOT NULL DEFAULT 'open',
     attempts INTEGER NOT NULL DEFAULT 0,
     next_try_at REAL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    discord_event_id INTEGER,
+    rescheduled_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_events_open ON events (status, starts_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_message ON events (message_id);
@@ -49,7 +51,8 @@ CREATE TABLE IF NOT EXISTS event_reminded (
 """
 
 _COLUMNS = (
-    "id, guild_id, channel_id, message_id, creator_id, title, starts_at, capacity, remind_minutes, status, attempts"
+    "id, guild_id, channel_id, message_id, creator_id, title, starts_at, capacity, remind_minutes, status, attempts,"
+    " discord_event_id, rescheduled_at"
 )
 # When the reminder is (next) tried: its time, or after a failure the retry time.
 _TRY_AT = "COALESCE(next_try_at, starts_at - remind_minutes * 60)"
@@ -71,6 +74,9 @@ class Event:
     remind_minutes: int
     status: str
     attempts: int
+    # The matching entry in Discord's own event list, if one was made.
+    discord_event_id: Optional[int] = None
+    rescheduled_at: Optional[float] = None
 
     @property
     def remind_at(self) -> float:
@@ -101,6 +107,10 @@ class EventStore:
             columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
             if "next_try_at" not in columns:
                 db.execute("ALTER TABLE events ADD COLUMN next_try_at REAL")
+            if "discord_event_id" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN discord_event_id INTEGER")
+            if "rescheduled_at" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN rescheduled_at REAL")
             # Reminders were once recorded on the sign-up; keep them, so nobody is mentioned twice.
             signup_columns = {row[1] for row in db.execute("PRAGMA table_info(event_signups)")}
             if "reminded" in signup_columns:
@@ -205,6 +215,51 @@ class EventStore:
         with self._session() as db:
             db.execute("UPDATE events SET attempts = attempts + 1, next_try_at = ? WHERE id = ?", (retry_at, event_id))
             return int(db.execute("SELECT attempts FROM events WHERE id = ?", (event_id,)).fetchone()[0])
+
+    def set_discord_event(self, event_id: int, discord_event_id: Optional[int]) -> None:
+        with self._session() as db:
+            db.execute("UPDATE events SET discord_event_id = ? WHERE id = ?", (discord_event_id, event_id))
+
+    def reschedule(self, event_id: int, starts_at: float, now: float) -> bool:
+        """Moves an event that is not cancelled to a new start; its reminder is due again for everyone."""
+        with self._session() as db:
+            cursor = db.execute(
+                "UPDATE events SET starts_at = ?, status = ?, attempts = 0, next_try_at = NULL, rescheduled_at = ?"
+                " WHERE id = ? AND status != ?",
+                (starts_at, OPEN, now, event_id, CANCELLED),
+            )
+            if not cursor.rowcount:
+                return False
+            db.execute("DELETE FROM event_reminded WHERE event_id = ?", (event_id,))
+            return True
+
+    def attendance(self, guild_id: int, user_id: int, now: float) -> Tuple[int, int]:
+        """``(joined, hosted)`` for a member, counting events that have started and were not cancelled.
+
+        "Joined" is someone else's event the member had a place in (not the waiting list); "hosted"
+        is their own event that at least one other person was going to.
+        """
+        with self._session() as db:
+            rows = db.execute(
+                "SELECT e.creator_id, e.capacity, s.user_id,"
+                " (SELECT COUNT(*) FROM event_signups AS before WHERE before.event_id = e.id"
+                "  AND before.status = ? AND before.seq < s.seq) AS place"
+                " FROM events AS e JOIN event_signups AS s ON s.event_id = e.id AND s.status = ?"
+                " WHERE e.guild_id = ? AND e.status != ? AND e.starts_at <= ? AND e.message_id IS NOT NULL"
+                " AND (s.user_id = ? OR (e.creator_id = ? AND s.user_id != ?))",
+                (GOING, GOING, guild_id, CANCELLED, now, user_id, user_id, user_id),
+            ).fetchall()
+            hosted = db.execute(
+                "SELECT COUNT(*) FROM events AS e WHERE e.guild_id = ? AND e.creator_id = ? AND e.status != ?"
+                " AND e.starts_at <= ? AND EXISTS (SELECT 1 FROM event_signups AS s WHERE s.event_id = e.id"
+                " AND s.status = ? AND s.user_id != e.creator_id)",
+                (guild_id, user_id, CANCELLED, now, GOING),
+            ).fetchone()[0]
+        joined = sum(
+            1 for creator, capacity, signup, place in rows
+            if signup == user_id and creator != user_id and (not capacity or place < capacity)
+        )
+        return joined, int(hosted)
 
     def cancel(self, event_id: int) -> bool:
         with self._session() as db:

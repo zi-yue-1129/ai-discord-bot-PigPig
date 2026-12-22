@@ -140,6 +140,7 @@ nav:
       - Community (Welcome & Birthdays): cogs/community.md
       - Leaderboards & Achievements: cogs/leaderboard.md
       - Games (Server Quiz): cogs/games.md
+      - Quotes (Hall of Fame): cogs/quotes.md
       - Reminders: cogs/remind.md
       - Summarizer: cogs/summarizer.md
       - Story Management: cogs/story_manager.md

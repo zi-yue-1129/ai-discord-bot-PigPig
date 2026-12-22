@@ -32,8 +32,23 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     weekly_hour INTEGER NOT NULL DEFAULT 20,
     playing_enabled INTEGER NOT NULL DEFAULT 0,
     playing_channel_id INTEGER,
-    playing_min_players INTEGER NOT NULL DEFAULT 3
+    playing_min_players INTEGER NOT NULL DEFAULT 3,
+    event_sync_enabled INTEGER NOT NULL DEFAULT 0,
+    quotes_enabled INTEGER NOT NULL DEFAULT 0,
+    quotes_channel_id INTEGER,
+    quotes_threshold INTEGER NOT NULL DEFAULT 3
 );
+CREATE TABLE IF NOT EXISTS quotes (
+    message_id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    added_at REAL NOT NULL,
+    hall_channel_id INTEGER,
+    hall_message_id INTEGER,
+    removed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_quotes_guild ON quotes (guild_id, added_at);
 CREATE TABLE IF NOT EXISTS birthdays (
     guild_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
@@ -76,6 +91,11 @@ CREATE TABLE IF NOT EXISTS game_scores (
 );
 CREATE INDEX IF NOT EXISTS idx_game_scores_guild_time ON game_scores (guild_id, played_at);
 CREATE TABLE IF NOT EXISTS achievement_checked (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS play_achievement_checked (
     guild_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
     PRIMARY KEY (guild_id, user_id)
@@ -129,6 +149,10 @@ _ADDED_COLUMNS = [
     ("guild_settings", "playing_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("guild_settings", "playing_channel_id", "INTEGER"),
     ("guild_settings", "playing_min_players", "INTEGER NOT NULL DEFAULT 3"),
+    ("guild_settings", "event_sync_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("guild_settings", "quotes_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("guild_settings", "quotes_channel_id", "INTEGER"),
+    ("guild_settings", "quotes_threshold", "INTEGER NOT NULL DEFAULT 3"),
     ("temp_voice_rooms", "post_message_id", "INTEGER"),
     ("playing_posts", "room_claimed_at", "REAL"),
     ("playing_posts", "sent", "INTEGER NOT NULL DEFAULT 1"),
@@ -163,6 +187,11 @@ class GuildSettings:
         playing_enabled: Whether the bot points out when several members play the same game.
         playing_channel_id: Where those posts go; None uses the announcement channel.
         playing_min_players: How many members must play the same game.
+        event_sync_enabled: Whether /event events in public channels are also listed in
+            Discord's own event list.
+        quotes_enabled: Whether well-starred messages join the hall of fame.
+        quotes_channel_id: Channel the hall of fame is posted in, if any.
+        quotes_threshold: ⭐ from other members a message needs.
     """
 
     guild_id: int
@@ -184,6 +213,27 @@ class GuildSettings:
     playing_enabled: bool = False
     playing_channel_id: Optional[int] = None
     playing_min_players: int = 3
+    event_sync_enabled: bool = False
+    quotes_enabled: bool = False
+    quotes_channel_id: Optional[int] = None
+    quotes_threshold: int = 3
+
+
+@dataclass(frozen=True)
+class Quote:
+    """A message in the hall of fame: where it is (never its text) and where its copy was posted."""
+
+    message_id: int
+    guild_id: int
+    channel_id: int
+    author_id: int
+    added_at: float
+    hall_channel_id: Optional[int] = None
+    hall_message_id: Optional[int] = None
+    removed: bool = False
+
+
+_QUOTE_COLUMNS = "message_id, guild_id, channel_id, author_id, added_at, hall_channel_id, hall_message_id, removed"
 
 
 _COLUMNS = [f.name for f in fields(GuildSettings)]
@@ -677,6 +727,22 @@ class CommunityStore:
                 "INSERT OR IGNORE INTO achievement_checked (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id)
             )
 
+    def claim_play_check(self, guild_id: int, user_id: int) -> bool:
+        """True the first time a member's game and event achievements are looked at."""
+        with self._session() as connection:
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO play_achievement_checked (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id)
+            )
+            return cursor.rowcount > 0
+
+    def game_counts(self, guild_id: int, user_id: int) -> Dict[str, int]:
+        """How many finished games of each kind a member scored in."""
+        with self._session() as connection:
+            return dict(connection.execute(
+                "SELECT game, COUNT(*) FROM game_scores WHERE guild_id = ? AND user_id = ? GROUP BY game",
+                (guild_id, user_id),
+            ).fetchall())
+
     def achievements(self, guild_id: int, user_id: int) -> List[Tuple[str, float]]:
         """Returns a member's ``(achievement_id, unlocked_at)`` pairs, oldest first."""
         with self._session() as connection:
@@ -705,6 +771,72 @@ class CommunityStore:
                     "SELECT title_id FROM titles WHERE guild_id = ? AND user_id = ? ORDER BY title_id", (guild_id, user_id)
                 )
             ]
+
+    # ------------------------------------------------------------ quotes
+    def add_quote(self, guild_id: int, message_id: int, channel_id: int, author_id: int, now: float) -> bool:
+        """Adds a message to the hall of fame; False when it is (or was) already there."""
+        with self._session() as connection:
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO quotes (message_id, guild_id, channel_id, author_id, added_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (message_id, guild_id, channel_id, author_id, now),
+            )
+            return cursor.rowcount > 0
+
+    def set_quote_hall(self, message_id: int, hall_channel_id: int, hall_message_id: int) -> None:
+        with self._session() as connection:
+            connection.execute(
+                "UPDATE quotes SET hall_channel_id = ?, hall_message_id = ? WHERE message_id = ?",
+                (hall_channel_id, hall_message_id, message_id),
+            )
+
+    def remove_quote(self, message_id: int) -> None:
+        """Takes a quote down for good: it stays on record so that new stars do not bring it back."""
+        with self._session() as connection:
+            connection.execute(
+                "UPDATE quotes SET removed = 1, hall_channel_id = NULL, hall_message_id = NULL WHERE message_id = ?",
+                (message_id,),
+            )
+
+    def delete_quote(self, message_id: int) -> None:
+        """Forgets a quote (its message is gone, or its author opted out)."""
+        with self._session() as connection:
+            connection.execute("DELETE FROM quotes WHERE message_id = ?", (message_id,))
+
+    def count_quotes_since(self, guild_id: int, since: float) -> int:
+        with self._session() as connection:
+            return int(connection.execute(
+                "SELECT COUNT(*) FROM quotes WHERE guild_id = ? AND added_at >= ?", (guild_id, since)
+            ).fetchone()[0])
+
+    def _read_quotes(self, where: str, parameters: tuple) -> List[Quote]:
+        """Read-only, so it never creates the database; raises ``sqlite3.Error`` when it cannot read."""
+        uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=OPTOUT_READ_TIMEOUT)
+        try:
+            rows = connection.execute(f"SELECT {_QUOTE_COLUMNS} FROM quotes WHERE {where}", parameters).fetchall()
+        finally:
+            connection.close()
+        return [Quote(*row[:-1], removed=bool(row[-1])) for row in rows]
+
+    def read_quote(self, message_id: int) -> Optional[Quote]:
+        found = self._read_quotes("message_id = ?", (message_id,))
+        return found[0] if found else None
+
+    def read_quotes(self, guild_id: int) -> List[Quote]:
+        """The quotes that are up, oldest first."""
+        return self._read_quotes("guild_id = ? AND removed = 0 ORDER BY added_at", (guild_id,))
+
+    def read_quotes_of_messages(self, guild_id: int, message_ids: Iterable[int]) -> List[Quote]:
+        """The quotes that are up whose original message or hall post is one of ``message_ids``."""
+        found: List[Quote] = []
+        for chunk in _chunks(list(message_ids), 400):
+            marks = ",".join("?" * len(chunk))
+            found += self._read_quotes(
+                f"guild_id = ? AND removed = 0 AND (message_id IN ({marks}) OR hall_message_id IN ({marks}))",
+                (guild_id, *chunk, *chunk),
+            )
+        return found
 
     # ------------------------------------------------------------ games
     def add_game_scores(

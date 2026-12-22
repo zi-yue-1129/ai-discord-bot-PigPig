@@ -262,5 +262,12 @@
     "Summarize what was said here since your last message": "整理你上次发言之后，这个频道聊了什么",
     "Remind me": "提醒我",
     "Translate or explain": "翻译／解释",
-    "Summarize from here": "从这里总结"
+    "Summarize from here": "从这里总结",
+    "Move an event you created to another time": "把你发起的活动改到别的时间",
+    "The server's hall of fame": "服务器名言堂",
+    "Show a quote from the hall of fame": "看一条名言",
+    "Play: who said this?": "玩“这句话谁说的？”",
+    "Take a message out of the hall of fame": "把一条消息从名言堂撤下",
+    "Link to the message (or to its hall of fame post)": "消息链接（原消息或名言堂帖子）",
+    "Set up this server's community features in one panel": "用一个面板设置这个服务器的社群功能"
 }

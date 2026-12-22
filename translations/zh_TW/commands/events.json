@@ -53,6 +53,12 @@
         "ask_done": "這個問題已經回答過了。",
         "ask_cancelled": "已取消，什麼都沒有變。",
         "ask_expired": "太久沒有回答，什麼都沒有變。",
-        "ask_replaced": "已被新的詢問取代，什麼都沒有變。"
+        "ask_replaced": "已被新的詢問取代，什麼都沒有變。",
+        "native_description": "報名請到活動訊息按按鈕：{link}",
+        "cannot_post": "你在這個頻道不能發訊息，所以不能在這裡發起活動。",
+        "not_yours_move": "只有發起人或有「管理活動」權限的人可以改時間。",
+        "moved_recently": "這個活動剛改過時間，10 分鐘後才能再改。",
+        "rescheduled": "已改到 {when}。",
+        "moved_notice": "📢 「{title}」改到 {when}："
     }
 }

@@ -70,6 +70,14 @@
                 "confirm": "就这家！",
                 "regenerate": "下一个推荐"
             }
+        },
+        "together": {
+            "button": "一起去",
+            "modal_title": "约人一起去",
+            "label": "什么时候去？",
+            "placeholder": "例如：明天 19:00、2 小时后",
+            "event_title": "一起去吃：{name}",
+            "unavailable": "现在无法创建活动。"
         }
     },
     "errors": {

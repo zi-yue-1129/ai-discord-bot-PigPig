@@ -262,5 +262,12 @@
     "Summarize what was said here since your last message": "前回の発言以降、このチャンネルで話されたことをまとめます",
     "Remind me": "リマインド",
     "Translate or explain": "翻訳・解説",
-    "Summarize from here": "ここから要約"
+    "Summarize from here": "ここから要約",
+    "Move an event you created to another time": "主催したイベントの時間を変更",
+    "The server's hall of fame": "サーバーの名言集",
+    "Show a quote from the hall of fame": "名言を1つ表示",
+    "Play: who said this?": "「誰が言った？」ゲーム",
+    "Take a message out of the hall of fame": "メッセージを名言集から取り下げる",
+    "Link to the message (or to its hall of fame post)": "メッセージのリンク（元の投稿か名言集の投稿）",
+    "Set up this server's community features in one panel": "このサーバーのコミュニティ機能を1つのパネルで設定"
 }

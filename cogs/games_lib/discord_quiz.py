@@ -699,7 +699,7 @@ class QuizGameMixin:
             if scoreboard.totals:
                 # Only quizzes everyone could read count towards the public weekly ranking.
                 public = audience_can_read(channel)
-                self.store.add_game_scores(guild.id, "quiz", scoreboard.totals, self._now(), public=public)
+                self.record_scores(guild, channel, "quiz", scoreboard.totals, public=public)
 
         await self._send_quiz_results(channel, guild.id, feed, requested, scoreboard, session, replay)
         return scoreboard
