@@ -3,7 +3,7 @@
         "received": "提醒已接收",
         "confirm_setup": "✅ 已設定提醒：{duration}後提醒 {user}「{message}」",
         "future_time_required": "需要未來時間",
-        "invalid_format": "無效的格式",
+        "invalid_format": "看不懂這個時間。可以試試「明天早上8點」「半小時後」「星期五晚上8點」或「2026-12-31 20:00」。",
         "reminder_message": "提醒: {message}",
         "fallback_user": "使用者",
         "error_setting": "設置提醒時發生錯誤",

@@ -528,11 +528,12 @@ class EventsCog(commands.Cog):
             self.logger.warning(f"events: could not announce promotion for event {event.id}", exc_info=True)
 
     # ------------------------------------------------------------- commands
-    def parse_time(self, text: str) -> Optional[datetime]:
-        """The time ``text`` names, read like reminder times (``明天 20:00``, ``30分鐘後``, ``tomorrow 8pm``)."""
+    def parse_time(self, text: str, guild_id: Any = None) -> Optional[datetime]:
+        """The time ``text`` names, read like reminder times (``明天晚上8點``, ``30分鐘後``, ``tomorrow 8pm``)
+        on the clock of the server ``guild_id``."""
         reminders = self.bot.get_cog("ReminderCog") if hasattr(self.bot, "get_cog") else None
         if reminders is not None and hasattr(reminders, "parse_time"):
-            return reminders.parse_time(text)
+            return reminders.parse_time(text, guild_id)
         try:
             return dateparser.parse(text, settings={"PREFER_DATES_FROM": "future", "RETURN_AS_TIMEZONE_AWARE": False})
         except Exception:
@@ -579,7 +580,7 @@ class EventsCog(commands.Cog):
             return "invalid_limit", None
         if not 0 <= int(remind_minutes) <= MAX_REMIND_MINUTES:
             return "invalid_remind", None
-        starts = self.parse_time(str(time_text or ""))
+        starts = self.parse_time(str(time_text or ""), guild_id)
         if starts is None:
             return "invalid_time", None
         draft = EventDraft(guild_id, channel.id, creator.id, title, starts.timestamp(), int(capacity), int(remind_minutes))
@@ -684,7 +685,7 @@ class EventsCog(commands.Cog):
     async def _create(self, interaction: discord.Interaction, title: str, time: str, limit: int, remind: int) -> None:
         """Does the work of ``/event create`` while the channel is marked as having an event being created."""
         guild_id, now = interaction.guild_id, self._now()
-        starts = self.parse_time(time)
+        starts = self.parse_time(time, guild_id)
         if starts is None:
             await interaction.response.send_message(self._t(guild_id, "invalid_time"), ephemeral=True)
             return

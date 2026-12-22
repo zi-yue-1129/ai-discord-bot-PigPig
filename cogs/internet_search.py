@@ -612,13 +612,13 @@ class InternetSearchCog(commands.Cog):
             # Step 8: Update message
             if isinstance(ctx, discord.Interaction):
                 try:
-                    await ctx.edit_original_response(embed=embed, view=view)
+                    view.message = await ctx.edit_original_response(embed=embed, view=view)
                 except Exception:
-                    await ctx.followup.send(embed=embed, view=view)
+                    view.message = await ctx.followup.send(embed=embed, view=view, wait=True)
             else:
                 if followup_msg:
                     try:
-                        await followup_msg.edit(embed=embed, view=view, content=None)
+                        view.message = await followup_msg.edit(embed=embed, view=view, content=None)
                     except discord.errors.NotFound:
                         pass
             return None

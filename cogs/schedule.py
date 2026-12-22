@@ -55,6 +55,73 @@ def events_starting_at(schedule: dict, moment: datetime) -> List[Tuple[str, str]
                 found.append((time_range, description))
     return found
 
+def events_on(schedule: dict, weekday: str) -> List[Tuple[int, int, str, str]]:
+    """``(start minute, end minute, time range, description)`` of the filled events on ``weekday``.
+
+    ``weekday`` is matched whatever its case; unreadable times and empty template slots are left out.
+    """
+    found = []
+    for day, events in (schedule or {}).items():
+        if str(day).strip().casefold() != weekday.casefold() or not isinstance(events, list):
+            continue
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            time_range = normalize_time_range(str(event.get("time", "")))
+            description = str(event.get("description") or "").strip()
+            if not time_range or not description:
+                continue
+            start, end = (int(part[:2]) * 60 + int(part[3:]) for part in time_range.split("-"))
+            found.append((start, end, time_range, description))
+    return sorted(found)
+
+
+def events_covering(schedule: dict, moment: datetime, weekday: Optional[str] = None) -> List[Tuple[str, str]]:
+    """The (time range, description) of every event going on at ``moment``'s clock time on ``weekday``
+    (``moment``'s own when not given), including one that started the evening before."""
+    index = WEEKDAYS.index(weekday.casefold()) if weekday else moment.weekday()
+    minute = moment.hour * 60 + moment.minute
+    found = [
+        (time_range, description)
+        for start, end, time_range, description in events_on(schedule, WEEKDAYS[index - 1])
+        if end < start and minute < end
+    ]
+    for start, end, time_range, description in events_on(schedule, WEEKDAYS[index]):
+        # An end before the start runs past midnight; an end equal to it is only the start minute.
+        if minute == start or (start < minute < end if end >= start else minute > start):
+            found.append((time_range, description))
+    return found
+
+
+def next_event(schedule: dict, now: datetime) -> Optional[Tuple[int, str, str]]:
+    """``(days from today, time range, description)`` of the first event starting after ``now``,
+    looking up to a week ahead."""
+    minute = now.hour * 60 + now.minute
+    for ahead in range(8):
+        for start, _end, time_range, description in events_on(schedule, WEEKDAYS[(now.weekday() + ahead) % 7]):
+            if ahead or start > minute:
+                return ahead, time_range, description
+    return None
+
+
+def parse_query_time(text: Optional[str], now: datetime) -> datetime:
+    """Reads "HH:MM" (today) or "YYYY-MM-DD HH:MM[:SS]"; ``now`` when empty.
+
+    Raises:
+        ValueError: If ``text`` is in neither form.
+    """
+    text = (text or "").strip().replace("：", ":")
+    if not text:
+        return now
+    for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(text, pattern)
+        except ValueError:
+            pass
+    clock = datetime.strptime(text, "%H:%M")
+    return now.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+
+
 class ScheduleManager(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -307,12 +374,12 @@ class ScheduleManager(commands.Cog):
             return self.format_full_schedule(schedule, guild_id)
         elif query_type == "specific_time":
             try:
-                specific_time = datetime.strptime(time if time else now.strftime("%Y-%m-%d %H:%M:%S"), "%Y-%m-%d %H:%M:%S")
+                specific_time = parse_query_time(time, now)
                 return self.format_specific_time_schedule(schedule, specific_time, day, guild_id)
             except ValueError:
                 return self.lang_manager.translate(
                     guild_id, "commands", "query_schedule", "responses", "invalid_time_format"
-                ) if self.lang_manager else "無效的時間格式。請使用 YYYY-MM-DD HH:MM:SS 格式。"
+                ) if self.lang_manager else "無效的時間格式。請使用 HH:MM 或 YYYY-MM-DD HH:MM 格式。"
         elif query_type == "next":
             return self.format_next_schedule(schedule, now, guild_id)
         else:
@@ -370,81 +437,37 @@ class ScheduleManager(commands.Cog):
                 output += no_events + "\n"
         return output
 
-    def format_specific_time_schedule(self, schedule, specific_time, day, guild_id="0"):
-        title = self.lang_manager.translate(
-            guild_id, "system", "schedule", "format", "specific_time_title",
-            time=specific_time.strftime('%Y-%m-%d %H:%M:%S')
-        ) if self.lang_manager else f"**{specific_time.strftime('%Y-%m-%d %H:%M:%S')} 的行程:**"
-        output = title + "\n"
-        found = False
-        
-        if day and day in schedule:
-            for event in schedule[day]:
-                time_range = event.get('time')
-                description = event.get('description', '')
-                if not time_range:
-                    logger.warning("Event missing 'time': %s", event)
-                    continue
-                try:
-                    event_time = datetime.strptime(time_range, "%H:%M-%H:%M").replace(year=specific_time.year, month=specific_time.month, day=specific_time.day)
-                    if event_time == specific_time:
-                        output += f"- {time_range}: {description}\n"
-                        found = True
-                except (ValueError, TypeError):
-                    pass
-        elif not day:
-            current_day = specific_time.strftime("%A")
-            if current_day in schedule:
-                for event in schedule[current_day]:
-                    time_range = event.get('time')
-                    description = event.get('description', '')
-                    if not time_range:
-                        logger.warning("Event missing 'time': %s", event)
-                        continue
-                    try:
-                        event_time = datetime.strptime(time_range, "%H:%M-%H:%M").replace(year=specific_time.year, month=specific_time.month, day=specific_time.day)
-                        if event_time == specific_time:
-                            output += f"- {time_range}: {description}\n"
-                            found = True
-                    except (ValueError, TypeError):
-                        pass
+    def _weekday_name(self, guild_id: str, index: int) -> str:
+        day = WEEKDAYS[index % 7].title()
+        return self.lang_manager.translate(
+            guild_id, "commands", "schedule", "query_schedule", "choices", "weekdays", day
+        ) if self.lang_manager else day
 
-        if found:
-            return output
-        else:
-            no_events_msg = self.lang_manager.translate(
+    def format_specific_time_schedule(self, schedule, specific_time, day, guild_id="0"):
+        """The events going on at ``specific_time``'s clock time, on ``day`` when given."""
+        index = WEEKDAYS.index(day.casefold()) if day else specific_time.weekday()
+        label = f"{self._weekday_name(guild_id, index)} {specific_time:%H:%M}"
+        found = events_covering(schedule, specific_time, WEEKDAYS[index])
+        if not found:
+            return self.lang_manager.translate(
                 guild_id, "system", "schedule", "format", "no_events_found"
             ) if self.lang_manager else "沒有找到該時間的行程。"
-            return no_events_msg
+        title = self.lang_manager.translate(
+            guild_id, "system", "schedule", "format", "specific_time_title", time=label
+        ) if self.lang_manager else f"**{label} 的行程:**"
+        return "\n".join([title] + [f"- {time_range}: {description}" for time_range, description in found])
 
     def format_next_schedule(self, schedule, now, guild_id="0"):
-        next_event = None
-        for day, events in schedule.items():
-            for event in events:
-                event_time_str = event.get('time')
-                description = event.get('description', '')
-                if not event_time_str or '-' not in event_time_str:
-                    logger.warning("Invalid or missing event time: %s", event)
-                    continue
-                try:
-                    start_time_str, end_time_str = event_time_str.split('-', 1)
-                    start_time = datetime.strptime(start_time_str, "%H:%M").replace(year=now.year, month=now.month, day=now.day)
-                    end_time = datetime.strptime(end_time_str, "%H:%M").replace(year=now.year, month=now.month, day=now.day)
-                    if start_time > now:
-                        if next_event is None or start_time < next_event[0]:
-                            next_event = (start_time, description)
-                except (ValueError, TypeError):
-                    pass
-        
-        if next_event:
-            return self.lang_manager.translate(
-                guild_id, "system", "schedule", "format", "next_event",
-                time=next_event[0].strftime('%H:%M'), description=next_event[1]
-            ) if self.lang_manager else f"下一個行程：{next_event[0].strftime('%H:%M')} - {next_event[1]}"
-        else:
+        upcoming = next_event(schedule, now)
+        if upcoming is None:
             return self.lang_manager.translate(
                 guild_id, "system", "schedule", "format", "no_next_event"
             ) if self.lang_manager else "沒有找到下一個行程。"
+        ahead, time_range, description = upcoming
+        when = time_range if ahead == 0 else f"{self._weekday_name(guild_id, now.weekday() + ahead)} {time_range}"
+        return self.lang_manager.translate(
+            guild_id, "system", "schedule", "format", "next_event", time=when, description=description
+        ) if self.lang_manager else f"下一個行程：{when} - {description}"
 
     @app_commands.command(name="update_schedule", description="Add or change an event in your schedule")
     @app_commands.describe(day="Day of the week", time="Time range, e.g. 09:00-10:30", description="What happens then")

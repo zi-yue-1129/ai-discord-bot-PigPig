@@ -5,9 +5,9 @@
     "description_column": "Description",
     "no_events": "No events",
     "day_header": "**{day}**",
-    "specific_time_title": "Schedule at Specific Time",
+    "specific_time_title": "Events going on at {time}:",
     "no_events_found": "No events found",
-    "next_event": "Next Event",
+    "next_event": "Next event: {time} {description}",
     "no_next_event": "No next event",
     "commands": {
         "schedule": {
