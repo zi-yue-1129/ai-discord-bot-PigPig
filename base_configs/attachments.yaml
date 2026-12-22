@@ -30,6 +30,12 @@ attachments:
     candidate_multiplier: 1.5  # sample this many times max_frames, then drop near-identical frames
     similarity_threshold: 0.02  # mean grayscale difference (0-1) below which a frame counts as a repeat
 
+  text:  # text and code files, including the message.txt Discord makes from a very long paste
+    enabled: true
+    max_chars: 6000  # of one file; longer ones keep their start and end
+    history_max_chars: 12000  # all files in the recent chat together, newest first
+    max_bytes: 2097152  # larger files are not read
+
   embeds:
     enabled: true
     include_images: true

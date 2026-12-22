@@ -217,7 +217,7 @@ def _first_paragraph(text: str) -> str:
 
 def _describe_visible_content(history_limit: int) -> str:
     """Say which parts of a conversation the bot can and cannot see."""
-    seen = "text, replies and reactions"
+    seen = "text, replies, reactions, forwarded messages and stickers"
     if attachment_config.embeds.enabled:
         seen += ", and embeds (title, text, fields, link and images)"
     lines = [f"- The last {history_limit} messages of this channel: their {seen}."]
@@ -228,8 +228,8 @@ def _describe_visible_content(history_limit: int) -> str:
     else:
         lines.append("- You cannot open attachments; they reach you only as a placeholder.")
     lines.append(
-        "- You cannot see anything else: sound and voice messages, stickers, and other file types "
-        "(text, code, archives, office documents). They reach you as a placeholder or not at all. "
+        "- You cannot see anything else: sound and voice messages, animated vector (Lottie) stickers "
+        "(only their names), archives and office documents. They reach you as a placeholder or not at all. "
         "Say you cannot open them instead of guessing what they contain."
     )
     return "\n".join(lines)

@@ -5,6 +5,10 @@ from collections import OrderedDict
 import discord
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from function import func
+from llm.utils.message_content import (
+    QUOTED_TEXT_CHARS, all_embeds, fetch_replied_message, forwarded_text, is_forward,
+    media_items, readable_text,
+)
 
 
 def _speaker_label(author: Any, is_own_message: bool) -> str:
@@ -65,7 +69,7 @@ class ShortTermMemoryProvider:
         The returned order is oldest -> newest.
         """
         try:
-            from llm.utils.attachment_processor import is_processing_failure, process_attachment, shrink_content_part
+            from llm.utils.attachment_processor import shrink_content_part
             from llm.utils.embed_processor import process_embed
             from addons.settings import attachment_config as _att_cfg
 
@@ -82,45 +86,20 @@ class ShortTermMemoryProvider:
             history = fetched[: self.limit]
             history.reverse()
 
-            # Pre-fetch all attachments concurrently
-            attachment_tasks = []
-            task_mapping = []  # To map task index back to (msg.id, att.id)
-            attachment_results_by_msg = {}
+            # The message being answered may reply to something older than the history.
+            replied = None
+            if history and answered_id is not None and history[-1].id == answered_id:
+                replied = await fetch_replied_message(history[-1])
+            quoted = replied if replied is not None and all(m.id != replied.id for m in history) else None
 
-            if _att_cfg.enabled:
-                for msg in history:
-                    if msg.attachments:
-                        for att in msg.attachments:
-                            # Check cache first
-                            if att.id in self._attachment_cache:
-                                # Move to end to mark as recently used
-                                res = self._attachment_cache.pop(att.id)
-                                self._attachment_cache[att.id] = res
-                                attachment_results_by_msg.setdefault(msg.id, []).extend(res)
-                            else:
-                                attachment_tasks.append(process_attachment(att, hint=getattr(msg, "content", None)))
-                                task_mapping.append((msg.id, att.id))
-
-            if attachment_tasks:
-                import asyncio
-                results = await asyncio.gather(*attachment_tasks, return_exceptions=True)
-                for (msg_id, att_id), res in zip(task_mapping, results):
-                    if not isinstance(res, Exception) and isinstance(res, list):
-                        attachment_results_by_msg.setdefault(msg_id, []).extend(res)
-
-                        # Transient failures are not cached so they are retried next time.
-                        if is_processing_failure(res):
-                            continue
-                        self._attachment_cache[att_id] = res
-                        if len(self._attachment_cache) > self.max_cache_size:
-                            self._attachment_cache.popitem(last=False)
-                    else:
-                        # Fallback or log error could go here if process_attachment didn't handle it
-                        pass
+            media = await self._load_media(history + ([quoted] if quoted is not None else []))
 
             # Older pictures are compressed harder than newer ones. All pictures of one
             # message (for example the frames of one video) get the same factor.
-            with_pictures = [m for m in history if attachment_results_by_msg.get(m.id)]
+            with_pictures = [
+                m for m in history
+                if any(part.get("type") == "image_url" for part in media.get(m.id, []))
+            ]
             picture_scale: dict = {}
             for rank, m in enumerate(with_pictures):
                 if len(with_pictures) == 1:
@@ -128,6 +107,8 @@ class ShortTermMemoryProvider:
                 else:
                     low = _att_cfg.history_min_scale
                     picture_scale[m.id] = low + (1.0 - low) * rank / (len(with_pictures) - 1)
+
+            self._limit_file_text(history, media)
 
             result: List[BaseMessage] = []
             for msg in history:
@@ -142,24 +123,26 @@ class ShortTermMemoryProvider:
                     reactions_info = ", ".join(str(r.emoji) for r in msg.reactions)
                     content_suffix.append(f"reactions: {reactions_info}")
                 # Include reference info if it's a reply
-                if msg.reference:
+                if msg.reference and is_forward(msg):
+                    content_suffix.append("forwarded from another message")
+                elif msg.reference:
                     ref_text = f"reply_to: {msg.reference.message_id}"
                     ref_msg = None
                     if hasattr(msg.reference, "resolved") and isinstance(msg.reference.resolved, discord.Message):
                         ref_msg = msg.reference.resolved
                     elif hasattr(msg.reference, "cached_message") and msg.reference.cached_message:
                         ref_msg = msg.reference.cached_message
+                    elif replied is not None and msg.id == answered_id:
+                        ref_msg = replied
 
                     if ref_msg:
                         ref_author = ref_msg.author.name
                         # Create a brief summary of the referenced content
-                        ref_content = ref_msg.content.replace('\n', ' ')[:50]
-                        if len(ref_msg.content) > 50:
-                            ref_content += "..."
-                        if not ref_content and ref_msg.attachments:
-                            ref_content = "[Image/Attachment]"
+                        ref_content = readable_text(ref_msg).replace('\n', ' ')
+                        if len(ref_content) > 50:
+                            ref_content = ref_content[:50] + "..."
                         ref_text = f"Replying to @{ref_author}: '{ref_content}' (MessageID:{msg.reference.message_id})"
-                        
+
                     content_suffix.append(ref_text)
 
                 # Provide both Unix timestamp and human-readable time
@@ -177,14 +160,19 @@ class ShortTermMemoryProvider:
                 body = f"<som> {cleaned_content} <eom>" if cleaned_content else "<som> <eom>"
                 content_parts.append({"type": "text", "text": f"[{content_prefix}] {body}{suffix}"})
 
-                if _att_cfg.enabled and msg.id in attachment_results_by_msg:
-                    factor = picture_scale.get(msg.id, 1.0)
-                    content_parts.extend(shrink_content_part(p, factor) for p in attachment_results_by_msg[msg.id])
+                forwarded = forwarded_text(msg)
+                if forwarded:
+                    content_parts.append({"type": "text", "text": forwarded})
 
-                if msg.embeds and _att_cfg.embeds.enabled:
-                    for embed in msg.embeds:
-                        parts = process_embed(embed)
-                        content_parts.extend(parts)
+                factor = picture_scale.get(msg.id, 1.0)
+                content_parts.extend(shrink_content_part(p, factor) for p in media.get(msg.id, []))
+
+                if _att_cfg.embeds.enabled:
+                    for embed in all_embeds(msg):
+                        content_parts.extend(process_embed(embed))
+
+                if quoted is not None and msg.id == answered_id:
+                    content_parts.extend(self._quoted_parts(quoted, media.get(quoted.id, [])))
 
                 # Only the bot's own messages are assistant turns. Other bots speak as
                 # participants: as assistant turns the model would take their words as its own.
@@ -202,3 +190,97 @@ class ShortTermMemoryProvider:
         except Exception as e:
             await func.report_error(e)
             return []
+
+    async def _load_media(self, messages: List[Any]) -> Dict[int, List[dict]]:
+        """The content parts of every file and sticker of *messages*, by message id (cached)."""
+        import asyncio
+        from llm.utils.attachment_processor import is_processing_failure, process_attachment, process_sticker
+        from addons.settings import attachment_config as _att_cfg
+
+        found: Dict[int, List[dict]] = {}
+        tasks, mapping = [], []
+        for msg in messages:
+            for key, kind, item in media_items(msg):
+                # A sticker's name is text, so it shows even with attachment reading switched off.
+                if kind == "attachment" and not _att_cfg.enabled:
+                    continue
+                if key in self._attachment_cache:
+                    # Move to end to mark as recently used
+                    parts = self._attachment_cache.pop(key)
+                    self._attachment_cache[key] = parts
+                    tasks.append(None)
+                    mapping.append((msg.id, key, parts))
+                    continue
+                if kind == "sticker":
+                    tasks.append(process_sticker(item))
+                else:
+                    tasks.append(process_attachment(item, hint=getattr(msg, "content", None)))
+                mapping.append((msg.id, key, None))
+
+        results = iter(await asyncio.gather(*(t for t in tasks if t is not None), return_exceptions=True))
+        for (msg_id, key, parts), task in zip(mapping, tasks):
+            if task is not None:
+                parts = next(results)
+                if not isinstance(parts, list):
+                    continue
+                # Transient failures are not cached so they are retried next time.
+                if not is_processing_failure(parts):
+                    self._attachment_cache[key] = parts
+                    if len(self._attachment_cache) > self.max_cache_size:
+                        self._attachment_cache.popitem(last=False)
+            found.setdefault(msg_id, []).extend(parts)
+        return found
+
+    @staticmethod
+    def _limit_file_text(history: List[Any], media: Dict[Any, List[dict]]) -> None:
+        """Keeps the text files of the whole history within one budget; the newest are kept whole."""
+        from llm.utils.attachment_processor import TEXT_FILE_PREFIX, shorten_middle
+        from addons.settings import attachment_config as _att_cfg
+
+        files = getattr(_att_cfg, "text", None)
+        if files is None:
+            return
+        left = files.history_max_chars
+        for msg in reversed(history):
+            parts = media.get(msg.id)
+            if not parts:
+                continue
+            kept = []
+            for part in parts:
+                text = part.get("text", "")
+                if part.get("type") == "text" and text.startswith(TEXT_FILE_PREFIX):
+                    if len(text) > left:
+                        head = text.split("\n", 1)[0]
+                        part = {"type": "text", "text": (
+                            shorten_middle(text, left) if left >= 500
+                            else f"{head}\n[Contents left out: newer files fill the space]"
+                        )}
+                    left -= len(part["text"])
+                    left = max(left, 0)
+                kept.append(part)
+            media[msg.id] = kept
+
+    def _quoted_parts(self, quoted: Any, media: List[dict]) -> List[dict]:
+        """The replied-to message in full, for when it is older than the history."""
+        from llm.utils.attachment_processor import shorten_middle, strip_turn_markers
+        from llm.utils.embed_processor import process_embed
+        from addons.settings import attachment_config as _att_cfg
+
+        is_own = quoted.author.id == self.bot.user.id
+        content = strip_turn_markers(quoted.content or "").strip()
+        text = shorten_middle(content, QUOTED_TEXT_CHARS) if content else "(no text)"
+        forwarded = forwarded_text(quoted)
+        if forwarded:
+            text = f"{text}\n{forwarded}"
+        created = getattr(quoted, "created_at", None)
+        when = f" | {created.strftime('%Y-%m-%d %H:%M:%S UTC')}" if created else ""
+        parts = [{"type": "text", "text": (
+            "[The message being replied to (older than the history above), from "
+            f"{_speaker_label(quoted.author, is_own)} | UserID:{quoted.author.id} | MessageID:{quoted.id}{when}]\n{text}"
+        )}]
+        parts.extend(media)
+        if _att_cfg.embeds.enabled:
+            for embed in all_embeds(quoted):
+                parts.extend(process_embed(embed))
+        parts.append({"type": "text", "text": "[End of the replied-to message]"})
+        return parts

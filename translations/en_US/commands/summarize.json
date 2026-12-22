@@ -10,13 +10,18 @@
         "preparing": "📝 Preparing summary...",
         "error": "❌ Oops, an unexpected error occurred. Please contact the administrator.\n`{error}`",
         "bot_forbidden": "❌ The bot lacks permission to read this channel or its message history.",
-        "timeout": "⌛ The summary timed out. Try again with fewer messages."
+        "timeout": "⌛ The summary timed out. Try again with fewer messages.",
+        "no_permission": "❌ You don't have permission to read this channel's message history.",
+        "nothing_missed": "You haven't missed anything since your last message."
     },
     "embed": {
         "title": "📄 Conversation Summary",
         "footer": "Analyzed latest {count} messages (within {limit} search range).\nTotal input characters: {current}/{max}",
         "continuation_footer": "Summary continuation... (Page {current}/{total})",
-        "source": "Source"
+        "source": "Source",
+        "missed_footer": "{count} messages since your last message.",
+        "missed_no_own_footer": "Couldn't find a recent message of yours, so these are the latest {count} messages.",
+        "older_left_out": "Older ones are left out."
     },
     "ai": {
         "system_prompt": "You are a professional conversation summary assistant. Your task is to analyze the Discord records I provide in the conversation history and generate a concise summary. `[Bot ... message]` in the conversation history represents messages sent by bots, which should only be used as context and should not be the focus of the summary.\n\nYour responsibilities:\n1. Identify core themes, important questions, consensus, or decisions in human conversations.\n2. Extract action items that need follow-up.\n3. Ignore small talk, greetings, or content unrelated to the theme.\n4. Summaries must be presented in a clear bulleted list (using -).\n5. [EXTREMELY IMPORTANT] For each point in the summary, you must attach the message ID of its source information (human messages only) at the end. The format is `[MSG-ID]`.\n6. [OUTPUT LENGTH] Please try to keep the total length of the summary within 5000 characters to comply with display limits.\n{persona_instruction}",
