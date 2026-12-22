@@ -1,3 +1,4 @@
 {
-    "idle_disconnect": "Music idle disconnect"
+    "idle_disconnect": "Music idle disconnect",
+    "restored": "Back after a restart, carrying on where we left off"
 }

@@ -209,7 +209,7 @@ class MusicService:
         voice_client = ctx.guild.voice_client
         if voice_client is None:
             try:
-                await voice_state.channel.connect()
+                await self._cog.connect_voice(ctx.guild, voice_state.channel)
             except (discord.ClientException, discord.HTTPException, asyncio.TimeoutError):
                 log.error("Failed to join voice channel in guild %s", ctx.guild.id, exc_info=True)
                 return _fail("voice_connect_failed", "The bot could not join the voice channel.")
@@ -315,15 +315,16 @@ class MusicService:
         Returns:
             The outcome; on success ``data`` holds the queued song(s).
         """
-        problem = await self._ensure_voice(ctx)
-        if problem:
-            return problem
-        await self._keep_connected(ctx)
+        async with self._cog.serving_request(ctx.guild):
+            problem = await self._ensure_voice(ctx)
+            if problem:
+                return problem
+            await self._keep_connected(ctx)
 
-        result = await self._queue_and_start(ctx, query, play_next)
-        if not result.ok:
-            await self._leave_soon_if_idle(ctx)
-        return result
+            result = await self._queue_and_start(ctx, query, play_next)
+            if not result.ok:
+                await self._leave_soon_if_idle(ctx)
+            return result
 
     async def _leave_soon_if_idle(self, ctx: PlaybackContext) -> None:
         """Starts a short idle timer when a request failed and left the bot with nothing to do."""
@@ -393,6 +394,12 @@ class MusicService:
         started = await self._wait_until_playing(voice_client)
         if not started and self.settings.start_confirm_timeout_seconds > 0:
             return _fail("playback_not_started", "The song was queued but playback did not start.")
+        playing_id = self._playing_video_id(ctx)
+        position = self._queue_position(ctx.guild.id, info.get("video_id")) if data["kind"] == "video" else None
+        if position is not None and playing_id not in (None, info.get("video_id")):
+            # Someone else's song started first; this one waits its turn.
+            data.update(started=False, current=_current_title(self._cog, ctx.guild.id), position=position)
+            return ActionResult(ok=True, detail="Queued behind the current song.", data=data)
         data["started"] = started
         return ActionResult(ok=True, detail="Playing." if started else "Queued.", data=data)
 
@@ -922,30 +929,31 @@ class MusicService:
         tracks = [track for track in tracks if classify_query(str(track.get("url") or "")) == "video"]
         if not tracks:
             return _fail("nothing_to_import", "There are no songs to play.")
-        problem = await self._ensure_voice(ctx)
-        if problem:
-            return problem
-        await self._keep_connected(ctx)
-        cog = self._cog
-        guild_id = ctx.guild.id
-        songs = [self.song_from_track(track, ctx) for track in tracks]
-        if shuffle or cog.queue_manager.is_shuffle_enabled(guild_id):
-            songs = cog.queue_manager.shuffled(songs)
-        queue_size = cog.queue_manager.get_queue(guild_id).qsize()
-        slots = max(0, min(_PLAYLIST_INITIAL_SLOTS - queue_size, len(songs)))
-        for song in songs[:slots]:
-            await cog.queue_manager.add_to_queue(guild_id, song)
-        if songs[slots:]:
-            cog.queue_manager.extend_playlist(guild_id, songs[slots:])
+        async with self._cog.serving_request(ctx.guild):
+            problem = await self._ensure_voice(ctx)
+            if problem:
+                return problem
+            await self._keep_connected(ctx)
+            cog = self._cog
+            guild_id = ctx.guild.id
+            songs = [self.song_from_track(track, ctx) for track in tracks]
+            if shuffle or cog.queue_manager.is_shuffle_enabled(guild_id):
+                songs = cog.queue_manager.shuffled(songs)
+            queue_size = cog.queue_manager.get_queue(guild_id).qsize()
+            slots = max(0, min(_PLAYLIST_INITIAL_SLOTS - queue_size, len(songs)))
+            for song in songs[:slots]:
+                await cog.queue_manager.add_to_queue(guild_id, song)
+            if songs[slots:]:
+                cog.queue_manager.extend_playlist(guild_id, songs[slots:])
 
-        data: Dict[str, Any] = {"added": slots, "total": len(songs), "started": False}
-        voice_client = ctx.guild.voice_client
-        if voice_client is not None and cog._is_idle(voice_client):
-            await cog.play_next(ctx)
-            data["started"] = True
-        else:
-            cog.prefetcher.schedule(ctx)
-        return ActionResult(ok=True, detail=f"Queued {len(songs)} songs.", data=data)
+            data: Dict[str, Any] = {"added": slots, "total": len(songs), "started": False}
+            voice_client = ctx.guild.voice_client
+            if voice_client is not None and cog._is_idle(voice_client):
+                await cog.play_next(ctx)
+                data["started"] = True
+            else:
+                cog.prefetcher.schedule(ctx)
+            return ActionResult(ok=True, detail=f"Queued {len(songs)} songs.", data=data)
 
     # ------------------------------------------------------------------- queries
     def queue_titles(self, guild_id: int) -> List[str]:
