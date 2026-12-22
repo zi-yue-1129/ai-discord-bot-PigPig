@@ -124,7 +124,7 @@ class UIManager:
             for old_message in state.ui_messages:
                 try:
                     await old_message.delete()
-                except (discord.errors.NotFound, discord.errors.Forbidden):
+                except discord.HTTPException:
                     pass
             state.ui_messages.clear()
 
@@ -135,6 +135,8 @@ class UIManager:
                 message = await ctx.channel.send(embed=embed, view=view, silent=True)
             except discord.errors.Forbidden:
                 log.warning(f"Failed to send player UI in guild {guild_id}: Forbidden (Missing Access). Music will play without UI.")
+            except discord.HTTPException as e:
+                log.warning(f"Failed to send player UI in guild {guild_id}: {e}. Music will play without UI.")
 
             if message:
                 # Track the new player message
