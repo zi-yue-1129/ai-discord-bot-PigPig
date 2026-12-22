@@ -255,7 +255,9 @@ class EventSummarizationService:
                 log.exception("func.report_error failed")
             return None
 
-    async def summarize_events(self, messages: List[discord.Message], previous_summary: str = "") -> List[EventSummary]:
+    async def summarize_events(
+        self, messages: List[discord.Message], previous_summary: str = ""
+    ) -> Optional[List[EventSummary]]:
         """
         Process a list of messages and extract event summaries using LLM.
         
@@ -264,7 +266,8 @@ class EventSummarizationService:
             previous_summary: Summary of previous events for context
             
         Returns:
-            List of EventSummary objects representing extracted events
+            List of EventSummary objects representing extracted events; empty when the
+            messages hold nothing to remember, None when summarizing failed.
         """
         if not messages:
             return []
@@ -277,15 +280,16 @@ class EventSummarizationService:
             event_summaries = []
             for message_group in grouped_messages:
                 summary_list = await self._process_message_group(message_group, previous_summary)
-                if summary_list:
-                    event_summaries.extend(summary_list)
+                if summary_list is None:
+                    return None
+                event_summaries.extend(summary_list)
             
             return event_summaries
             
         except Exception as e:
             log.error(f"Error in summarize_events: {e}", exc_info=True)
             await func.report_error(e, "EventSummarizationService/summarize_events")
-            return []
+            return None
 
     async def _group_messages(self, messages: List[discord.Message]) -> List[List[discord.Message]]:
         """
@@ -343,6 +347,8 @@ class EventSummarizationService:
                 if event_summary:
                     memory_list.append(event_summary)
 
+            if llm_response.fragments and not memory_list:
+                return None
             return memory_list
             
         except Exception as e:

@@ -127,8 +127,9 @@ logging:
   # Log rotation settings
   rotation:
     policy: "daily"  # daily | size | time
-    compress: true
+    compress: true          # gzip log files older than two days
     retention_days: 300
+    delete_expired: false   # true: delete log files past their retention (cannot be undone)
   
   # Per-level retention (overrides rotation.retention_days)
   per_level_retention:
@@ -142,7 +143,9 @@ logging:
   # Base path for log files
   log_base_path: "logs"
   
-  # Third-party library log levels (reduce noise)
+  # Third-party library log levels (reduce noise). Libraries not listed use the default;
+  # DEBUG writes whole AI prompts and images to disk.
+  third_party_default_level: "WARNING"
   third_party_levels:
     sqlalchemy: "WARNING"
     httpx: "WARNING"
@@ -151,6 +154,14 @@ logging:
     selenium: "WARNING"
     discord: "INFO"
     WDM: "INFO"
+
+# Nightly backup of the SQLite databases and the Qdrant memory collection (see docs/backup.md).
+backup:
+  enabled: true
+  hour: 4                     # hour of the day, this machine's time
+  keep: 7                     # backups kept; older ones are deleted
+  dir: "data/backups/nightly"
+  qdrant: true
 
 # Dashboard web interface settings
 dashboard:
