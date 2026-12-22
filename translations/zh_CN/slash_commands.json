@@ -259,5 +259,10 @@
     "Turn it on or off": "开启或关闭",
     "Where to post (defaults to the announcement channel)": "要发在哪个频道（默认为公告频道）",
     "How many members must play the same game (default 3)": "至少要几位成员玩同一款游戏（默认 3）",
-    "Move an event you created to another time": "把你发起的活动改到别的时间"
+    "Move an event you created to another time": "把你发起的活动改到别的时间",
+    "The server's hall of fame": "服务器名言堂",
+    "Show a quote from the hall of fame": "看一条名言",
+    "Play: who said this?": "玩“这句话谁说的？”",
+    "Take a message out of the hall of fame": "把一条消息从名言堂撤下",
+    "Link to the message (or to its hall of fame post)": "消息链接（原消息或名言堂帖子）"
 }

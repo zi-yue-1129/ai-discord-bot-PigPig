@@ -11,7 +11,7 @@
         "your_rank": "あなたは {rank} 位です（{value}）。",
         "you_unranked": "あなたはまだこのランキングに入っていません。",
         "you_hidden": "ランキングに表示しない設定です（/leaderboard optout）。",
-        "hidden": "今後はランキング、週間まとめ、実績のお知らせに表示されません。自分の /profile と /achievements は引き続き見られます。",
+        "hidden": "今後はランキング、週間まとめ、実績のお知らせに表示されません。自分の /profile と /achievements は引き続き見られます。名言集にあるあなたの発言も取り下げます。",
         "shown": "ランキングに再び表示されます。",
         "profile_hidden": "{name} さんはプロフィールを非公開にしています。",
         "no_stats": "{name} さんのこのサーバーでの統計はまだありません。",

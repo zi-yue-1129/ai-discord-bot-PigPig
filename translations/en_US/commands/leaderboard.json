@@ -11,7 +11,7 @@
         "your_rank": "You are #{rank} ({value}).",
         "you_unranked": "You are not on this leaderboard yet.",
         "you_hidden": "You are hidden from leaderboards (/leaderboard optout).",
-        "hidden": "You are now hidden from leaderboards, weekly recaps and achievement announcements. You can still see your own /profile and /achievements.",
+        "hidden": "You are now hidden from leaderboards, weekly recaps and achievement announcements. You can still see your own /profile and /achievements. Your hall of fame quotes are taken down too.",
         "shown": "You will show up on leaderboards again.",
         "profile_hidden": "{name} has chosen to keep their profile private.",
         "no_stats": "There are no stats for {name} on this server yet.",

@@ -432,6 +432,9 @@ class CommunityTools:
                 What changed.
             """
             leaderboard.store.set_optout(guild.id, message.author.id, True)
+            dispatch = getattr(leaderboard.bot, "dispatch", None)
+            if dispatch is not None:
+                dispatch("member_hidden", guild.id, message.author.id)
             return (
                 "Done: they are now hidden from rankings, recaps, achievement announcements and \"who is playing\" "
                 "posts. They can still see their own stats privately with /profile, and show up again with "

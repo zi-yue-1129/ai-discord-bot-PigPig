@@ -368,6 +368,9 @@ class LeaderboardCog(commands.Cog):
     @app_commands.describe(hide="True to hide yourself, False to show up again")
     async def optout(self, interaction: discord.Interaction, hide: bool) -> None:
         self.store.set_optout(interaction.guild_id, interaction.user.id, hide)
+        dispatch = getattr(self.bot, "dispatch", None)
+        if hide and dispatch is not None:
+            dispatch("member_hidden", interaction.guild_id, interaction.user.id)
         await interaction.response.send_message(self._r(interaction.guild_id, "hidden" if hide else "shown"), ephemeral=True)
 
     async def _visible_target(self, interaction: discord.Interaction, user: Optional[discord.Member]) -> Optional[Any]:

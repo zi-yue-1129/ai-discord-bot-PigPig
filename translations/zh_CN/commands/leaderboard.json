@@ -11,7 +11,7 @@
         "your_rank": "你排第 {rank} 名（{value}）。",
         "you_unranked": "你还没出现在这个排行榜上。",
         "you_hidden": "你已设置不上榜（/leaderboard optout）。",
-        "hidden": "之后你不会出现在排行榜、每周回顾和成就公告里。你自己的 /profile 和 /achievements 还是看得到。",
+        "hidden": "之后你不会出现在排行榜、每周回顾和成就公告里。你自己的 /profile 和 /achievements 还是看得到。名言堂里你的名言也会撤下。",
         "shown": "你会重新出现在排行榜上。",
         "profile_hidden": "{name} 选择不公开个人资料。",
         "no_stats": "{name} 在这个服务器还没有统计数据。",

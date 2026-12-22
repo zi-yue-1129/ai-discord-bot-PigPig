@@ -259,5 +259,10 @@
     "Turn it on or off": "オンまたはオフにする",
     "Where to post (defaults to the announcement channel)": "投稿するチャンネル（既定はお知らせチャンネル）",
     "How many members must play the same game (default 3)": "同じゲームを遊ぶ必要がある人数（既定 3）",
-    "Move an event you created to another time": "主催したイベントの時間を変更"
+    "Move an event you created to another time": "主催したイベントの時間を変更",
+    "The server's hall of fame": "サーバーの名言集",
+    "Show a quote from the hall of fame": "名言を1つ表示",
+    "Play: who said this?": "「誰が言った？」ゲーム",
+    "Take a message out of the hall of fame": "メッセージを名言集から取り下げる",
+    "Link to the message (or to its hall of fame post)": "メッセージのリンク（元の投稿か名言集の投稿）"
 }
