@@ -50,6 +50,17 @@
             "ask_cancelled": "断りました。何も記憶していません。",
             "ask_expired": "時間内に回答がなかったため、何も記憶していません。",
             "ask_replaced": "新しいお願いに置き換えられたため、これは記憶していません。"
+        },
+        "knowledge": {
+            "guild_only": "サーバーの知識はサーバー内でのみ利用できます。",
+            "not_initialized": "知識ストレージが初期化されていません。",
+            "show_success": "現在の知識（{target_type}）：\n\n{content}",
+            "show_empty": "保存されている知識はありません（{target_type}）。",
+            "show_error": "知識の読み込みに失敗しました：{error}",
+            "save_error": "知識の保存に失敗しました：{error}",
+            "clear_success": "知識を削除しました（{target_type}）。",
+            "clear_empty": "削除する知識がないか、削除に失敗しました（{target_type}）。",
+            "clear_error": "知識の削除に失敗しました：{error}"
         }
     }
 }

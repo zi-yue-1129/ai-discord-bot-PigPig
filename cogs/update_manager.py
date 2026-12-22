@@ -210,7 +210,7 @@ class UpdateManagerCog(commands.Cog):
                 view = UpdateConfirmView(self.update_manager, check_result, guild_id, self._get_translation, is_owner=self.permission_checker.check_update_permission)
                 confirm_title = self._get_translation(guild_id, "commands", "update_manager", "commands", "update_now", "confirm", "title")
                 confirm_desc = self._get_translation(
-                    guild_id, "commands", "update_now", "confirm", "description",
+                    guild_id, "commands", "update_manager", "commands", "update_now", "confirm", "description",
                     current_version=check_result['current_version'],
                     latest_version=check_result['latest_version']
                 )

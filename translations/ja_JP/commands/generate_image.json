@@ -10,13 +10,11 @@
             "gemini_error": "Gemini APIエラー：{error}",
             "all_methods_failed": "すべての画像生成方法が失敗しました、後で再試行してください。",
             "general_error": "画像生成エラー：{error}",
-            "local_model_processing": "ローカルモデルで画像を生成中...",
-            "local_model_complete": "ローカルモデルの画像生成完了"
+            "quota_exhausted": "画像生成の利用枠がありません（Gemini が 429 を返しました）。しばらくして試すか、API プランに画像生成が含まれるか Bot の管理者に確認してください。"
         },
         "errors": {
             "gemini_generation_error": "Gemini画像生成エラー：{error}",
-            "image_processing_error": "画像処理エラー：{error}",
-            "local_model_error": "ローカルモデルエラー：{error}"
+            "image_processing_error": "画像処理エラー：{error}"
         }
     }
 }
