@@ -23,7 +23,7 @@ from .music_lib.prefetch import Prefetcher
 from .music_lib.recommender import TasteMemory
 from .music_lib.taste_store import TasteStore
 from .music_lib.music_store import MusicStore
-from .music_lib.filters import get_preset
+from .music_lib.filters import filter_chain, get_preset
 from .music_lib.lyrics import LyricsClient, synced_excerpt
 from .music_lib import session_store
 from .music_lib.playlists import PlaylistService
@@ -934,7 +934,7 @@ class YTMusic(commands.Cog):
     def _make_source(self, guild_id: int, song: dict, start_offset: float = 0.0) -> Any:
         """Creates the audio source of ``song`` with the guild's volume and audio effect."""
         state = self.state_manager.get_state(guild_id)
-        chain = get_preset(state.audio_filter).chain
+        chain = filter_chain(state.audio_filter, self.store.get_settings(guild_id).normalize)
         if chain:
             return self.audio_manager.create_audio_source(
                 song, volume=state.volume, start_offset=start_offset, audio_filter=chain

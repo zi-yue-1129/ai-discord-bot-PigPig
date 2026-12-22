@@ -6,9 +6,15 @@
         "rewound": "Rewound {seconds}s ({position} / {duration})",
         "replayed": "Started \"{title}\" over",
         "previous": "Back to the previous song: \"{title}\"",
-        "history_title": "The last {count} songs played"
+        "history_title": "The last {count} songs played",
+        "top_plays": "{count} plays",
+        "top_title_week": "Most played this week",
+        "top_title_month": "Most played this month",
+        "top_title_all": "Most played in six months"
     },
     "errors": {
-        "invalid_time": "That is not a time; try 1:30 or 90."
+        "invalid_time": "That is not a time; try 1:30 or 90.",
+        "top_empty": "No songs have been played in public channels in this period.",
+        "top_unavailable": "The chart cannot be read right now. Try again later."
     }
 }

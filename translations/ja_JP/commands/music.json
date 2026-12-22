@@ -6,9 +6,15 @@
         "rewound": "{seconds} 秒巻き戻しました（{position} / {duration}）",
         "replayed": "「{title}」を最初から再生します",
         "previous": "前の曲に戻ります：「{title}」",
-        "history_title": "最近再生した {count} 曲"
+        "history_title": "最近再生した {count} 曲",
+        "top_plays": "{count} 回",
+        "top_title_week": "今週よく再生された曲",
+        "top_title_month": "今月よく再生された曲",
+        "top_title_all": "半年間でよく再生された曲"
     },
     "errors": {
-        "invalid_time": "時間の形式が正しくありません。1:30 や 90 のように入力してください。"
+        "invalid_time": "時間の形式が正しくありません。1:30 や 90 のように入力してください。",
+        "top_empty": "この期間の公開チャンネルでの再生記録はまだありません。",
+        "top_unavailable": "ランキングを読み込めません。しばらくしてからお試しください。"
     }
 }

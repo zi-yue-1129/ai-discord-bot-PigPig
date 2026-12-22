@@ -105,6 +105,8 @@ MUSIC_ACTIONS_NOT_FOR_AI = {
     "command:music_settings stay_247": "Server-wide setting that needs Manage Server; the tools do not check the speaker's permission.",
     "command:music_settings request_channel": "Server-wide setting that needs Manage Server; the tools do not check the speaker's permission.",
     "command:music_settings stage_announce": "Server-wide setting that needs Manage Server; the tools do not check the speaker's permission.",
+    "command:music_settings normalize": "Server-wide setting that needs Manage Server; the tools do not check the speaker's permission.",
+    "command:music top": "get_popular_songs already answers this for the AI from the same ranking.",
     "button:toggle_lyrics": "Only shows or hides the lyrics field of the player panel; it does nothing in chat.",
     "button:show_queue": "Only shows or hides the queue field of the player panel; it does nothing in chat.",
     "menu:queue_song": "First step of the queue menu (pick a song, then play it next or remove it); the AI names the song itself.",

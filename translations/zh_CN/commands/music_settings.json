@@ -6,7 +6,8 @@
         "default_volume": "默认音量",
         "stay_247": "24/7 模式",
         "request_channel": "点歌频道",
-        "stage_announce": "舞台频道显示歌名"
+        "stage_announce": "舞台频道显示歌名",
+        "normalize": "音量平衡"
     },
     "values": {
         "on": "开启",
@@ -23,7 +24,8 @@
         "stay_247_off": "已关闭 24/7 模式",
         "request_channel_set": "点歌频道已设为 {channel}",
         "request_channel_cleared": "已取消点歌频道",
-        "stage_announce_set": "舞台频道显示歌名：{status}"
+        "stage_announce_set": "舞台频道显示歌名：{status}",
+        "normalize_set": "音量平衡：{status}"
     },
     "errors": {
         "no_permission": "需要“管理服务器”权限才能修改音乐设置。",

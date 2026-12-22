@@ -269,5 +269,11 @@
     "Play: who said this?": "玩“这句话谁说的？”",
     "Take a message out of the hall of fame": "把一条消息从名言堂撤下",
     "Link to the message (or to its hall of fame post)": "消息链接（原消息或名言堂帖子）",
-    "Set up this server's community features in one panel": "用一个面板设置这个服务器的社群功能"
+    "Set up this server's community features in one panel": "用一个面板设置这个服务器的社群功能",
+    "The songs played most on this server": "本服务器最常播放的歌曲",
+    "Time range": "时间范围",
+    "Past week": "近一周",
+    "Past month": "近一个月",
+    "Past six months": "近半年",
+    "Play every song at about the same volume (loudness normalisation)": "让每首歌的音量大致一致（响度标准化）"
 }

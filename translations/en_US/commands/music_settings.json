@@ -6,7 +6,8 @@
         "default_volume": "Default volume",
         "stay_247": "24/7 mode",
         "request_channel": "Request channel",
-        "stage_announce": "Stage topic announce"
+        "stage_announce": "Stage topic announce",
+        "normalize": "Volume normalisation"
     },
     "values": {
         "on": "On",
@@ -23,7 +24,8 @@
         "stay_247_off": "24/7 mode off",
         "request_channel_set": "Request channel set to {channel}",
         "request_channel_cleared": "Request channel removed",
-        "stage_announce_set": "Stage topic announce: {status}"
+        "stage_announce_set": "Stage topic announce: {status}",
+        "normalize_set": "Volume normalisation: {status}"
     },
     "errors": {
         "no_permission": "You need the Manage Server permission to change the music settings.",

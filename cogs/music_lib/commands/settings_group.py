@@ -64,6 +64,7 @@ class MusicSettingsGroup(MusicCommandBase, commands.GroupCog, group_name="music_
         embed.add_field(name=label("stay_247"), value=stay, inline=True)
         embed.add_field(name=label("request_channel"), value=mention("channel", settings.request_channel_id), inline=True)
         embed.add_field(name=label("stage_announce"), value=self._on_off(guild.id, settings.stage_announce), inline=True)
+        embed.add_field(name=label("normalize"), value=self._on_off(guild.id, settings.normalize), inline=True)
         await self.send(interaction, embed=embed, ephemeral=True)
 
     @app_commands.command(name="dj", description="Set the DJ role (empty removes it: everyone controls the music)")
@@ -142,3 +143,11 @@ class MusicSettingsGroup(MusicCommandBase, commands.GroupCog, group_name="music_
             return
         self._store().update_settings(interaction.guild.id, stage_announce=enabled)
         await self._saved(interaction, "stage_announce_set", status=self._on_off(interaction.guild.id, enabled))
+
+    @app_commands.command(name="normalize", description="Play every song at about the same volume (loudness normalisation)")
+    @app_commands.describe(enabled="On or off")
+    async def normalize(self, interaction: discord.Interaction, enabled: bool) -> None:
+        if await self.require_music(interaction) is None:
+            return
+        self._store().update_settings(interaction.guild.id, normalize=enabled)
+        await self._saved(interaction, "normalize_set", status=self._on_off(interaction.guild.id, enabled))

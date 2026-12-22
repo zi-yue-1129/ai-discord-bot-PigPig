@@ -269,5 +269,11 @@
     "Play: who said this?": "「誰が言った？」ゲーム",
     "Take a message out of the hall of fame": "メッセージを名言集から取り下げる",
     "Link to the message (or to its hall of fame post)": "メッセージのリンク（元の投稿か名言集の投稿）",
-    "Set up this server's community features in one panel": "このサーバーのコミュニティ機能を1つのパネルで設定"
+    "Set up this server's community features in one panel": "このサーバーのコミュニティ機能を1つのパネルで設定",
+    "The songs played most on this server": "このサーバーでよく再生された曲",
+    "Time range": "期間",
+    "Past week": "過去1週間",
+    "Past month": "過去1か月",
+    "Past six months": "過去半年",
+    "Play every song at about the same volume (loudness normalisation)": "すべての曲をほぼ同じ音量で再生する"
 }

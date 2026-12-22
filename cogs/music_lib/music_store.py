@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     default_volume INTEGER NOT NULL DEFAULT 100,
     request_channel_id INTEGER,
     request_message_id INTEGER,
-    stage_announce INTEGER NOT NULL DEFAULT 0
+    stage_announce INTEGER NOT NULL DEFAULT 0,
+    normalize INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS playlists (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,6 +75,7 @@ class GuildMusicSettings:
         request_channel_id: Text channel where every message is a song request.
         request_message_id: The pinned instructions message in that channel.
         stage_announce: Set a stage channel's topic to the song that plays.
+        normalize: Play every song at about the same loudness.
     """
 
     dj_role_id: Optional[int] = None
@@ -84,6 +86,7 @@ class GuildMusicSettings:
     request_channel_id: Optional[int] = None
     request_message_id: Optional[int] = None
     stage_announce: bool = False
+    normalize: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         """Returns the settings as a plain dict (IDs as strings, for JSON clients)."""
@@ -95,7 +98,7 @@ class GuildMusicSettings:
 
 
 _SETTING_NAMES = tuple(f.name for f in fields(GuildMusicSettings))
-_BOOL_SETTINGS = ("stay_247", "stage_announce")
+_BOOL_SETTINGS = ("stay_247", "stage_announce", "normalize")
 
 
 @dataclass
@@ -177,6 +180,9 @@ class MusicStore:
                 connection.execute("PRAGMA foreign_keys = ON")
                 if not self._ready:
                     connection.executescript(_SCHEMA)
+                    columns = {row[1] for row in connection.execute("PRAGMA table_info(guild_settings)")}
+                    if "normalize" not in columns:  # databases made before the setting existed
+                        connection.execute("ALTER TABLE guild_settings ADD COLUMN normalize INTEGER NOT NULL DEFAULT 1")
                     self._ready = True
                 with connection:
                     yield connection
