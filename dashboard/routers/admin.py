@@ -96,6 +96,7 @@ _CONFIG_ALLOWED_KEYS: dict[str, set[str]] = {
     "base": {
         "prefix", "activity", "ipc_server", "version", "logging", "dashboard",
         "rate_limits", "auto_response", "community", "reminders",
+        "backup",
     },
     "llm": {
         "model_priorities", "google_search_agent",

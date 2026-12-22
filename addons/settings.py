@@ -74,6 +74,8 @@ class BaseConfig:
         self.community: dict = data.get("community", {}) or {}
         # Limits for reminders (see ReminderCog in cogs/remind.py).
         self.reminders: dict = data.get("reminders", {}) or {}
+        # Nightly database backups (see BackupConfig in addons/backup.py).
+        self.backup: dict = data.get("backup", {}) or {}
 
         # Dashboard web interface settings
         self.dashboard: dict = data.get("dashboard", {
@@ -110,7 +112,7 @@ class BaseConfig:
                 }
             },
             "async": {"batch_size": 500, "flush_interval": 2.0},
-            "rotation": {"policy": "daily", "compress": True, "retention_days": 300},
+            "rotation": {"policy": "daily", "compress": True, "retention_days": 300, "delete_expired": False},
             "per_level_retention": {"INFO": 300, "WARNING": 300, "ERROR": 900},
             "fsync_on_flush": False,
             "log_base_path": "logs",
@@ -121,6 +123,8 @@ class BaseConfig:
             #   third_party_levels:
             #     sqlalchemy: WARNING
             #     httpx: WARNING
+            # Level of every library not listed in third_party_levels.
+            "third_party_default_level": "WARNING",
             "third_party_levels": {
                 # Default reduced-noise levels for common noisy third-party libraries.
                 # Users can override these in their CONFIG_ROOT/base.yaml under `logging.third_party_levels`.
