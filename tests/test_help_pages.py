@@ -2,9 +2,10 @@
 
 import importlib
 import inspect
+import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List
+from typing import Dict, Iterator, List
 
 import pytest
 from discord import app_commands
@@ -14,6 +15,7 @@ from cogs import help as help_module
 
 ROOT = Path(__file__).resolve().parents[1]
 LANGUAGES = ("zh_TW", "zh_CN", "en_US", "ja_JP")
+_PROJECT_PACKAGES = ("addons", "cogs", "llm")
 
 
 def _all_cogs() -> Dict[str, commands.Cog]:
@@ -29,6 +31,22 @@ def _all_cogs() -> Dict[str, commands.Cog]:
                 cog = cls.__new__(cls)
                 cogs[cog.qualified_name] = cog
     return cogs
+
+
+@pytest.fixture(autouse=True)
+def _keep_cog_imports_local() -> Iterator[None]:
+    """Forgets the modules these tests import, so importing every cog cannot change later tests."""
+    before = dict(sys.modules)
+    attributes = {name: dict(vars(module)) for name, module in before.items() if name == "cogs" or name.startswith("cogs.")}
+    yield
+    for name in [name for name in sys.modules if name not in before and name.split(".")[0] in _PROJECT_PACKAGES]:
+        del sys.modules[name]
+    # Importing a submodule also binds it on its parent package; put the parents back as well.
+    for name, saved in attributes.items():
+        namespace = vars(before[name])
+        for added in set(namespace) - set(saved):
+            del namespace[added]
+        namespace.update(saved)
 
 
 def _typed_commands(cog: commands.Cog) -> List[str]:
