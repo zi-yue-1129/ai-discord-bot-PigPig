@@ -93,6 +93,7 @@ nav:
     - Core Bot: bot.md
     - Utilities: function.md
     - Update System: update.md
+    - Backups and Log Cleanup: backup.md
   - LLM Intelligence:
     - Overview: llm/index.md
     - Memory Systems:

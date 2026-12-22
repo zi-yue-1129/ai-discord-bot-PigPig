@@ -1,3 +1,4 @@
+import gzip
 import os
 import json
 import sqlite3
@@ -11,6 +12,16 @@ STATS_DB = os.path.join(ROOT_DIR, "data", "stats", "stats.db")
 
 # Regex to extract guild ID from LLM logs
 GUILD_RE = re.compile(r"for guild: (\d+)")
+
+def log_lines(info_path):
+    """Lines of a day's log, including the part already compressed to ``.gz``."""
+    archive = info_path.with_name(info_path.name + ".gz")
+    if archive.exists():
+        with gzip.open(archive, "rt", encoding="utf-8") as f:
+            yield from f
+    if info_path.exists():
+        with open(info_path, "r", encoding="utf-8") as f:
+            yield from f
 
 def setup_db():
     os.makedirs(os.path.dirname(STATS_DB), exist_ok=True)
@@ -76,22 +87,20 @@ def parse_logs():
         for date_dir in sorted(guild_dir.iterdir()):
             if not date_dir.is_dir(): continue
             info_path = date_dir / "info.jsonl"
-            if not info_path.exists(): continue
-            
+
             batch = []
-            with open(info_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        record = json.loads(line)
-                        if record.get("action") == "receive_message":
-                            user_id = record.get("user_id", "0")
-                            channel_id = str(record.get("extra", {}).get("channel_id", "0"))
-                            ts_str = record.get("timestamp")
-                            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                            ts = dt.timestamp()
-                            batch.append((guild_id, user_id, channel_id, ts))
-                    except Exception:
-                        continue
+            for line in log_lines(info_path):
+                try:
+                    record = json.loads(line)
+                    if record.get("action") == "receive_message":
+                        user_id = record.get("user_id", "0")
+                        channel_id = str(record.get("extra", {}).get("channel_id", "0"))
+                        ts_str = record.get("timestamp")
+                        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        ts = dt.timestamp()
+                        batch.append((guild_id, user_id, channel_id, ts))
+                except Exception:
+                    continue
             
             if batch:
                 cursor.executemany(
@@ -108,26 +117,24 @@ def parse_logs():
         for date_dir in sorted(bot_log_root.iterdir()):
             if not date_dir.is_dir(): continue
             info_path = date_dir / "info.jsonl"
-            if not info_path.exists(): continue
-            
+
             batch = []
-            with open(info_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        record = json.loads(line)
-                        # Pattern 1: llm.send_message with guild ID
-                        if record.get("source") == "llm.send_message":
-                            msg = record.get("message", "")
-                            match = GUILD_RE.search(msg)
-                            if match:
-                                guild_id = match.group(1)
-                                ts_str = record.get("timestamp")
-                                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                                ts = dt.timestamp()
-                                # Best effort: model name is unknown in old logs, use "historical"
-                                batch.append((guild_id, "historical", ts, 0, 1))
-                    except Exception:
-                        continue
+            for line in log_lines(info_path):
+                try:
+                    record = json.loads(line)
+                    # Pattern 1: llm.send_message with guild ID
+                    if record.get("source") == "llm.send_message":
+                        msg = record.get("message", "")
+                        match = GUILD_RE.search(msg)
+                        if match:
+                            guild_id = match.group(1)
+                            ts_str = record.get("timestamp")
+                            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                            ts = dt.timestamp()
+                            # Best effort: model name is unknown in old logs, use "historical"
+                            batch.append((guild_id, "historical", ts, 0, 1))
+                except Exception:
+                    continue
             
             if batch:
                 cursor.executemany(

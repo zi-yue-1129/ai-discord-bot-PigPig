@@ -90,7 +90,6 @@ class MusicControlView(discord.ui.View):
         self.current_embed = None
         self.song_info = song_info  # Store song_info
         self.lang_manager: Optional[LanguageManager] = None
-        self._is_updating = False
         self.update_task = None
         self.current_position = 0
 
@@ -365,7 +364,6 @@ class MusicControlView(discord.ui.View):
         if self.update_task:
             self.update_task.cancel()
             self.update_task = None
-            self._is_updating = False
 
     async def update_progress(self, duration):
         # 如果是直播，則不更新進度
@@ -373,10 +371,6 @@ class MusicControlView(discord.ui.View):
             return
 
         try:
-            if self._is_updating:
-                return
-
-            self._is_updating = True
             await self.update_button_state()
             update_interval = 5
             last_update = 0
@@ -443,6 +437,8 @@ class MusicControlView(discord.ui.View):
 
                                 await self.message.edit(embed=self.current_embed, view=self)
                                 last_update = current_time
+                            except discord.errors.NotFound:
+                                break  # the panel is gone; the next one has its own updater
                             except discord.errors.HTTPException as e:
                                 if e.code == 50027:  # Invalid Webhook Token
                                     try:
@@ -463,8 +459,8 @@ class MusicControlView(discord.ui.View):
                     # Check twice a second while synced lyrics show so a line change is not missed by long.
                     await asyncio.sleep(0.5 if lyrics_shown else 1)
             finally:
-                self._is_updating = False
-                if hasattr(self, 'update_task'):
+                # A cancelled updater ends after its replacement was stored: leave that one alone.
+                if self.update_task is asyncio.current_task():
                     self.update_task = None
         except Exception as e:
             log.error(f"Progress update error: {e}")

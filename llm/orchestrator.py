@@ -8,6 +8,8 @@ from addons.settings import memory_config
 from llm.self_knowledge import build_self_description
 from llm.callbacks import ToolLogCallbackHandler
 from llm.utils.info_context import build_info_agent_request
+from llm.utils.reply_context import insert_reply_context
+from llm.utils.status_publisher import StatusPublisher
 from llm.utils.phase_timer import PhaseTimer
 from llm.utils.tool_trace import collect_tool_calls, describe_info_agent_outcome, describe_info_agent_request
 from llm.utils.reply_retry import run_with_empty_retry
@@ -24,6 +26,7 @@ from llm.schema import OrchestratorResponse, OrchestratorRequest
 from llm.utils.send_message import EmptyReplyError, send_message, safe_edit_message
 from llm.utils.model_init import create_model_instance
 from llm.utils.tool_budget import ToolCallBudgetMiddleware
+from llm.utils.model_call_timeout import ModelCallTimeoutMiddleware
 from function import func
 from addons.settings import llm_config, music_config, prompt_config
 
@@ -49,6 +52,8 @@ logger = get_logger(server_id="Bot", source="llm.orchestrator")
 
 _LLM_CALL_TIMEOUT_SECONDS: float = llm_config.llm_call_timeout
 _IMAGE_FETCH_TIMEOUT_SECONDS: float = 15.0
+_FIRST_TOKEN_TIMEOUT_SECONDS: float = llm_config.llm_first_token_timeout
+_INFO_CALL_TIMEOUT_SECONDS: float = llm_config.info_model_call_timeout
 
 
 class Orchestrator:
@@ -84,7 +89,9 @@ class Orchestrator:
                 )
             )
 
-        short_term_provider = ShortTermMemoryProvider(bot=bot, limit=memory_config.short_term_limit)
+        short_term_provider = ShortTermMemoryProvider(
+            bot=bot, limit=memory_config.short_term_limit, trim_step=memory_config.short_term_trim_step
+        )
         procedural_provider = ProceduralMemoryProvider(user_manager=user_manager, max_cache_size=memory_config.procedural_max_cache_size)
 
         # Episodic provider: only when memory is enabled and vector store is available
@@ -527,6 +534,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 asyncio.create_task(func.report_error(e, "build_music_context failed in Orchestrator"))
             timer.mark("music")
 
+            status: Optional[StatusPublisher] = None
             try:
                 user = getattr(message, "author", None)
                 if user is None:
@@ -577,14 +585,14 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 # Update status to "Analyzing..."
                 analyzing_msg = lang_manager.translate(guild_id, "system", "chat_bot", "responses", "analyzing") if lang_manager else "🔍 Analyzing information..."
                 timer.mark("info_prompt")
-                await safe_edit_message(message_edit, analyzing_msg)
-                timer.mark("analyzing_edit")
+                status = StatusPublisher(message_edit)
+                status.show(analyzing_msg)
                 
                 # Prepare callbacks
                 # The log handler is always attached so the logs show which tools ran and how long they took.
                 callbacks = [ToolLogCallbackHandler(logger)]
                 if lang_manager:
-                    callbacks.append(ToolFeedbackCallbackHandler(message_edit, lang_manager, guild_id))
+                    callbacks.append(ToolFeedbackCallbackHandler(message_edit, lang_manager, guild_id, publisher=status))
 
                 # Info agent fallback loop - try each model once, no retries
                 # Use circuit breaker to skip models that recently failed
@@ -593,15 +601,15 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 last_info_exception = None
                 models_tried = 0
                 
-                for model_index, current_info_model in enumerate(info_model_list):
-                    # Skip models that are in cooldown (recently failed)
-                    if not circuit_breaker.is_available(current_info_model):
-                        logger.info(f"Info agent: skipping model {current_info_model} (circuit breaker open)")
-                        continue
-                    
+                # Models in cooldown (recently failed) are left out, unless that leaves none.
+                info_candidates = [m for m in info_model_list if circuit_breaker.is_available(m)]
+                if not info_candidates:
+                    info_candidates = circuit_breaker.retry_anyway(info_model_list)
+
+                for model_index, current_info_model in enumerate(info_candidates):
                     models_tried += 1
                     try:
-                        logger.info(f"Info agent: trying model {current_info_model} ({model_index + 1}/{len(info_model_list)})")
+                        logger.info(f"Info agent: trying model {current_info_model} ({model_index + 1}/{len(info_candidates)})")
                         
                         # Apply thought-budget control prompt for reasoning models
                         model_specific_prompt = full_info_prompt
@@ -617,9 +625,12 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                             model=info_model_instance,
                             tools=info_agent_tools,
                             system_prompt=model_specific_prompt,
-                            middleware=[ToolCallBudgetMiddleware(
-                                llm_config.info_agent_max_tool_calls, llm_config.info_agent_max_identical_calls
-                            )],
+                            middleware=[
+                                ToolCallBudgetMiddleware(
+                                    llm_config.info_agent_max_tool_calls, llm_config.info_agent_max_identical_calls
+                                ),
+                                ModelCallTimeoutMiddleware(_INFO_CALL_TIMEOUT_SECONDS),
+                            ],
                         )
 
                         sanitized_messages = await self._sanitize_messages_for_model(info_agent_input, current_info_model, image_cache)
@@ -634,6 +645,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         )
                         
                         # Success!
+                        circuit_breaker.record_success(current_info_model)
                         if models_tried > 1:
                             logger.info(f"Info agent fallback successful: used model {current_info_model}")
                         break
@@ -647,8 +659,9 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         # Briefly wait if transient to allow network/model state to stabilize
                         if category.name == "TRANSIENT":
                             await asyncio.sleep(0.5)
+                        await status.flush()
                         await announce_model_switch(
-                            message_edit, lang_manager, guild_id, has_next_model=model_index < len(info_model_list) - 1
+                            message_edit, lang_manager, guild_id, has_next_model=model_index < len(info_candidates) - 1
                         )
                         # Continue to next model immediately
                 
@@ -668,6 +681,9 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                     result_str = str(info_result) if info_result else ""
                     info_message = [HumanMessage(content=result_str)]
             except Exception as e:
+                if status is not None:
+                    # The caller writes the error into the same message.
+                    await status.flush()
                 await asyncio.create_task(func.report_error(e, "info_agent failed"))
                 raise
 
@@ -740,22 +756,24 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 self_description = build_self_description(all_tools, memory_config.short_term_limit)
                 message_system_prompt = f"{message_system_prompt}\n\n{self_description}"
 
-                # IMPORTANT: Place static message_system_prompt before dynamic procedural_context_str to maximize KV cache reuse!
-                full_message_prompt = f"{message_system_prompt}\n\n{procedural_context_str}"
+                # The system prompt stays the same between replies so the model server can reuse its
+                # prompt cache; the changing context goes after the earlier conversation instead.
+                full_message_prompt = message_system_prompt
 
                 # Use the analysis from info_agent for message generation.
                 # Tool calls and results become one internal block instead of fake
                 # assistant/system turns, which the reply agent would imitate in its output.
                 clean_info_messages: List[BaseMessage] = build_message_agent_history(info_message, history_length=len(messages_for_info_agent))
-                messages_for_message_agent = list(clean_info_messages)
+                messages_for_message_agent = insert_reply_context(
+                    clean_info_messages, procedural_context_str, len(messages_for_info_agent)
+                )
                 if _announcement_msg is not None:
                     messages_for_message_agent.append(_announcement_msg)
                 
                 # Update status to "Thinking..."
                 thinking_msg = lang_manager.translate(guild_id, "system", "chat_bot", "responses", "thinking") if lang_manager else "🧠 Thinking about response..."
                 timer.mark("message_prompt")
-                await safe_edit_message(message_edit, thinking_msg)
-                timer.mark("thinking_edit")
+                status.show(thinking_msg)
                 
                 # Streaming fallback loop - try each model once, no retries
                 # Use circuit breaker to skip models that recently failed
@@ -763,15 +781,14 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 message_result = None
                 models_tried = 0
                 
-                for model_index, current_model in enumerate(model_priority_list):
-                    # Skip models that are in cooldown (recently failed)
-                    if not circuit_breaker.is_available(current_model):
-                        logger.info(f"Message agent: skipping model {current_model} (circuit breaker open)")
-                        continue
-                    
+                message_candidates = [m for m in model_priority_list if circuit_breaker.is_available(m)]
+                if not message_candidates:
+                    message_candidates = circuit_breaker.retry_anyway(model_priority_list)
+
+                for model_index, current_model in enumerate(message_candidates):
                     models_tried += 1
                     try:
-                        logger.info(f"Message agent: trying model {current_model} ({model_index + 1}/{len(model_priority_list)})")
+                        logger.info(f"Message agent: trying model {current_model} ({model_index + 1}/{len(message_candidates)})")
                         
                         # Apply thought-budget control prompt for reasoning models
                         model_specific_message_prompt = full_message_prompt
@@ -793,19 +810,20 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         sanitized_messages = await self._sanitize_messages_for_model(messages_for_message_agent, current_model, image_cache)
                         
                         # Check if there are more available models to try
-                        remaining_models = [m for m in model_priority_list[model_index + 1:] if circuit_breaker.is_available(m)]
-                        is_last_available = len(remaining_models) == 0
+                        is_last_available = model_index == len(message_candidates) - 1
+                        # The last model posts an error message instead of raising; it is still a failure.
+                        swallowed_errors: List[Exception] = []
 
                         # Action tools (nickname, reaction, sticker) run here, so they get logged too.
                         action_tool_log = ToolLogCallbackHandler(logger)
 
                         async def stream_reply(reply_messages: List[BaseMessage], empty_fallback: bool) -> str:
                             """Streams one reply of the message agent into the placeholder message."""
-                            streamer = message_agent.astream(
+                            streamer = status.before_first_token(message_agent.astream(
                                 {"messages": reply_messages},
                                 stream_mode="messages",
                                 config={"callbacks": [action_tool_log]},
-                            )
+                            ))
                             return await asyncio.wait_for(
                                 send_message(
                                     bot,
@@ -816,6 +834,8 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                                     tools=all_tools,
                                     inactivity_timeout=_LLM_CALL_TIMEOUT_SECONDS,  # Use config value for inactivity
                                     empty_fallback=empty_fallback,
+                                    first_token_timeout=_FIRST_TOKEN_TIMEOUT_SECONDS,
+                                    on_error=swallowed_errors.append,
                                 ),
                                 timeout=180.0,  # Much larger total safety timeout
                             )
@@ -833,6 +853,10 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         message_result = await run_with_empty_retry(stream_reply, sanitized_messages, log_empty_reply)
                         
                         # Success!
+                        if swallowed_errors:
+                            circuit_breaker.record_failure(current_model, swallowed_errors[-1])
+                        else:
+                            circuit_breaker.record_success(current_model)
                         if models_tried > 1:
                             logger.info(f"Fallback successful: used model {current_model}")
                         break
@@ -846,8 +870,9 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         # Briefly wait if transient to allow network/model state to stabilize
                         if category.name == "TRANSIENT":
                             await asyncio.sleep(0.5)
+                        await status.flush()
                         await announce_model_switch(
-                            message_edit, lang_manager, guild_id, has_next_model=model_index < len(model_priority_list) - 1
+                            message_edit, lang_manager, guild_id, has_next_model=model_index < len(message_candidates) - 1
                         )
                         # Continue to next model immediately
                     
@@ -863,6 +888,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         raise RuntimeError("All models skipped due to circuit breaker cooldown.")
 
             except Exception as e:
+                await status.flush()
                 await asyncio.create_task(func.report_error(e, "message_agent failed"))
                 raise
 

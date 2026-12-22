@@ -50,6 +50,17 @@
             "ask_cancelled": "Declined; nothing was remembered.",
             "ask_expired": "No answer in time; nothing was remembered.",
             "ask_replaced": "Replaced by a newer request; this one was not remembered."
+        },
+        "knowledge": {
+            "guild_only": "Server knowledge is only available within a server.",
+            "not_initialized": "Knowledge storage is not initialized.",
+            "show_success": "Current {target_type} knowledge:\n\n{content}",
+            "show_empty": "There is no {target_type} knowledge stored yet.",
+            "show_error": "Failed to read knowledge: {error}",
+            "save_error": "Failed to save knowledge: {error}",
+            "clear_success": "Cleared {target_type} knowledge.",
+            "clear_empty": "There was no {target_type} knowledge to clear, or clearing failed.",
+            "clear_error": "Failed to clear knowledge: {error}"
         }
     }
 }

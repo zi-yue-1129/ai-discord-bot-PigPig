@@ -710,7 +710,8 @@ class FakeModels:
         self.prompts: list[list[Any]] = []
         self.reply = reply
         globals_ = game_writer._ask.__globals__
-        breaker = SimpleNamespace(is_available=lambda name: True, record_failure=lambda name, error: None)
+        breaker = SimpleNamespace(is_available=lambda name: True, record_failure=lambda name, error: None,
+                                  record_success=lambda name: None)
         monkeypatch.setitem(globals_, "get_model_circuit_breaker", lambda: breaker)
         monkeypatch.setitem(globals_, "create_model_instance", self._create)
         self.orchestrator = SimpleNamespace(model_manager=SimpleNamespace(get_model_priority_list=lambda kind: self.names))

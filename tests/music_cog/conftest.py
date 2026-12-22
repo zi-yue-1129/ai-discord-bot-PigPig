@@ -24,6 +24,7 @@ from cogs.music import YTMusic
 from cogs.music_lib.context import PlaybackContext
 from cogs.music_lib.state_manager import StateManager
 from cogs.music_lib.music_store import MusicStore
+from cogs.music_lib.session_store import SessionStore
 from cogs.music_lib.taste_store import TasteStore
 from cogs.music_lib.ui_manager import UIManager
 
@@ -78,6 +79,7 @@ def cog(
     # Never touch the real data/music/taste.db from a test.
     music._taste_store = TasteStore(tmp_path / "taste.db")
     music.store = MusicStore(tmp_path / "music.db")
+    music.sessions = SessionStore(tmp_path / "sessions.db")
     return music
 
 

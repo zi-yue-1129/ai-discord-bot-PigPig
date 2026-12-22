@@ -40,6 +40,10 @@ def vllm_provider(settings: MemoryConfig) -> Embeddings:
             openai_api_base=f"{vllm_url}/v1",
             openai_api_key=tokens.vllm_api_key,
             check_embedding_ctx_length=False,
+            # A server that accepts the connection and never answers must not hold a thread for
+            # the client's default of ten minutes.
+            timeout=10.0,
+            max_retries=1,
         )  # type: ignore
 
     except Exception as e:

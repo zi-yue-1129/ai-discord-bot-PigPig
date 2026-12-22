@@ -1,3 +1,4 @@
 {
-    "idle_disconnect": "音樂閒置中斷連線"
+    "idle_disconnect": "音樂閒置中斷連線",
+    "restored": "重新啟動完成，從剛才的地方繼續播放"
 }

@@ -11,7 +11,7 @@ import asyncio
 import bisect
 from addons.logging import get_logger
 import time
-from typing import Any, List, Optional, Union, Tuple, AsyncIterator, Iterator
+from typing import Any, Callable, List, Optional, Union, Tuple, AsyncIterator, Iterator
 
 import discord
 import opencc
@@ -292,6 +292,7 @@ async def _process_token_stream(
     tools: Optional[List[Any]] = None,
     inactivity_timeout: float = 15.0,  # Default inactivity timeout
     empty_fallback: bool = True,
+    first_token_timeout: float = 0.0,
 ) -> Tuple[str, discord.Message]:
     """Processes token stream and updates Discord messages based on time interval.
     
@@ -308,6 +309,8 @@ async def _process_token_stream(
         inactivity_timeout: Max seconds to wait between tokens before raising TimeoutError.
         empty_fallback: When the reply has no postable text and no tool call, post the
             fallback text (True) or raise ``EmptyReplyError`` without posting (False).
+        first_token_timeout: Max seconds to wait for the first token, when shorter than
+            ``inactivity_timeout``; 0 means no separate limit.
         
     Returns:
         Tuple of (full message result with markers, final Discord message).
@@ -515,10 +518,13 @@ async def _process_token_stream(
     try:
         # Wrap the async iterator with inactivity timeout
         async def _stream_with_timeout(it, timeout):
+            limit = min(first_token_timeout, timeout) if first_token_timeout > 0 else timeout
             while True:
                 try:
                     # wait_for works on the coroutine returned by __anext__
-                    yield await asyncio.wait_for(it.__anext__(), timeout=timeout)
+                    item = await asyncio.wait_for(it.__anext__(), timeout=limit)
+                    limit = timeout
+                    yield item
                 except StopAsyncIteration:
                     break
 
@@ -736,6 +742,8 @@ async def send_message(
     tools: Optional[List[Any]] = None,
     inactivity_timeout: float = 15.0,
     empty_fallback: bool = True,
+    first_token_timeout: float = 0.0,
+    on_error: Optional[Callable[[Exception], None]] = None,
 ) -> str:
     """Consumes a token stream and updates Discord messages with time-based updates.
     
@@ -754,6 +762,9 @@ async def send_message(
         inactivity_timeout: Max seconds to wait between tokens.
         empty_fallback: False makes an empty reply raise ``EmptyReplyError`` without posting
             anything, so the caller can ask again.
+        first_token_timeout: Max seconds to wait for the first token; 0 means no separate limit.
+        on_error: Called with the error when it is answered with the error message
+            (``raise_exception`` False) instead of being raised.
         
     Returns:
         Full message result string.
@@ -799,6 +810,7 @@ async def send_message(
             tools,
             inactivity_timeout,
             empty_fallback,
+            first_token_timeout,
         )
 
         return message_result
@@ -808,6 +820,8 @@ async def send_message(
     except Exception as exc:
         if raise_exception:
             raise exc
+        if on_error is not None:
+            on_error(exc)
             
         await func.report_error(exc, 'Error generating GPT response')
         _logger.error(f'Error generating GPT response: {exc}')

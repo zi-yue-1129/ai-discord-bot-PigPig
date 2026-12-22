@@ -222,6 +222,7 @@ class BackgroundWriter:
 
     _instance = None
     _instance_lock = threading.Lock()
+    REPORT_INTERVAL = 60.0
 
     def __init__(self):
         async_cfg = CONFIG.get("async", {})
@@ -234,6 +235,7 @@ class BackgroundWriter:
         self._thread = threading.Thread(target=self._worker, name="logging-writer", daemon=True)
         self._stop_event = threading.Event()
         self._metrics = {"emitted": 0, "dropped": 0}
+        self._last_report = float("-inf")
         self._thread.start()
 
     @classmethod
@@ -246,6 +248,8 @@ class BackgroundWriter:
     def enqueue(self, server_id: str, level: str, json_line: str, timestamp_iso: str) -> None:
         """Attempt to enqueue a log event non-blocking. On full queue, drop and report."""
         item = {"server_id": str(server_id), "level": level, "json_line": json_line, "timestamp": timestamp_iso}
+        if not self._thread.is_alive() and not self._stop_event.is_set():
+            self._restart_worker()
         # SimpleQueue is unbounded, so the size limit is enforced here (the count is approximate under races).
         if self._queue.qsize() < self.queue_maxsize:
             self._queue.put(item)
@@ -256,20 +260,36 @@ class BackgroundWriter:
             err = Exception(f"Logging queue full (maxsize={self.queue_maxsize}). Dropping log for server_id={server_id}")
             self._report_error_async(err, "addons/logging_manager.py/enqueue")
 
+    def _restart_worker(self) -> None:
+        """Start a new writer thread if the previous one died."""
+        with self._instance_lock:
+            if self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._worker, name="logging-writer", daemon=True)
+            self._thread.start()
+
     def _report_error_async(self, exc: Exception, context: str) -> None:
-        """Report errors through func.report_error if available, fallback to printing."""
+        """Report errors through func.report_error if available, fallback to printing.
+
+        At most one report per ``REPORT_INTERVAL``: reporting logs a record itself, so
+        reporting every dropped or unwritable record would feed the failure it reports.
+        """
+        now = time.monotonic()
+        if now - self._last_report < self.REPORT_INTERVAL:
+            return
+        self._last_report = now
         try:
             if func:
                 try:
-                    asyncio.create_task(func.report_error(exc, context))
+                    asyncio.get_running_loop().create_task(func.report_error(exc, context))
                     return
-                except Exception:
-                    # If scheduling failed, fallthrough to sync call below.
+                except RuntimeError:
+                    # No event loop on this thread (the writer thread): print instead.
                     pass
-            # Fallback synchronous print
             print(f"[logging_manager.report_error] {context}: {exc}")
         except Exception:
-            print("Failed to report error from logging manager:", traceback.format_exc())
+            # stdout itself may be on the full disk.
+            pass
 
     def stop(self, timeout: float = 5.0) -> None:
         """Signal worker to stop and flush remaining items."""
@@ -277,94 +297,25 @@ class BackgroundWriter:
         self._thread.join(timeout=timeout)
 
     def _worker(self) -> None:
-        """Worker loop: collect batches and perform grouped writes per server/date/level."""
-        # Retry policy
-        max_retries = 3
-        retry_backoff = 0.2
+        """Worker loop: collect batches and write them, surviving any write failure."""
         while not self._stop_event.is_set():
-            batch: List[Dict[str, Any]] = []
-            start = time.time()
-            # Block up to flush_interval to collect at least one item
             try:
-                first = self._queue.get(timeout=self.flush_interval)
-                batch.append(first)
-            except Empty:
-                # Timeout: nothing to flush
-                continue
-
-            # Drain additional items up to batch_size - 1 without blocking
-            while len(batch) < self.batch_size:
+                # Block up to flush_interval to collect at least one item
                 try:
-                    item = self._queue.get_nowait()
-                    batch.append(item)
+                    batch = [self._queue.get(timeout=self.flush_interval)]
                 except Empty:
-                    break
+                    continue
 
-            # Group by server_id + date + level to minimize file writes
-            grouped: Dict[str, List[str]] = {}
-            for it in batch:
-                try:
-                    ts = it.get("timestamp")
-                    # parse date from ISO timestamp robustly
-                    if isinstance(ts, str):
-                        try:
-                            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                            date_str = dt.strftime("%Y%m%d")
-                        except Exception:
-                            date_str = datetime.utcnow().strftime("%Y%m%d")
-                    else:
-                        date_str = datetime.utcnow().strftime("%Y%m%d")
-                    server = str(it.get("server_id", "unknown"))
-                    level = it.get("level", "INFO")
-                    key = f"{server}|{date_str}|{level}"
-                    grouped.setdefault(key, []).append(it.get("json_line", ""))
-                except Exception:
-                    # Should not fail; report and continue
-                    self._report_error_async(Exception("Failed to bucket log item"), "_worker/bucketing")
-
-            # Write each group into its file in a robust manner
-            for key, lines in grouped.items():
-                server, date_str, level = key.split("|", 2)
-                log_dir = os.path.join(CONFIG.get("log_base_path", "logs"), server, date_str)
-                os.makedirs(log_dir, exist_ok=True)
-                filename = os.path.join(log_dir, f"{level.lower()}.jsonl")
-                attempt = 0
-                written = False
-                last_exc: Optional[Exception] = None
-                while attempt < max_retries and not written:
+                # Drain additional items up to batch_size - 1 without blocking
+                while len(batch) < self.batch_size:
                     try:
-                        # Write all lines in one open/append operation to reduce syscalls
-                        with open(filename, "a", encoding="utf-8") as fh:
-                            fh.write("\n".join(lines))
-                            fh.write("\n")
-                            fh.flush()
-                            if CONFIG.get("fsync_on_flush", False):
-                                try:
-                                    os.fsync(fh.fileno())
-                                except Exception:
-                                    # fsync best-effort; do not fail whole write if unsupported
-                                    pass
-                        written = True
-                    except Exception as e:
-                        last_exc = e
-                        attempt += 1
-                        time.sleep(retry_backoff * attempt)
-                if not written:
-                    # On persistent failure write emergency stash and report
-                    try:
-                        emergency_dir = os.path.join(CONFIG.get("log_base_path", "logs"), "emergency")
-                        os.makedirs(emergency_dir, exist_ok=True)
-                        tsnow = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
-                        emergency_file = os.path.join(emergency_dir, f"emergency_{server}_{tsnow}.jsonl")
-                        with open(emergency_file, "a", encoding="utf-8") as ef:
-                            ef.write("\n".join(lines))
-                            ef.write("\n")
-                    except Exception as e2:
-                        # If even emergency write fails, report both errors
-                        combined = Exception(f"Failed to write logs and emergency stash: {last_exc} ; {e2}")
-                        self._report_error_async(combined, "addons/logging_manager.py/_worker")
-                    else:
-                        self._report_error_async(last_exc or Exception("Unknown write error"), "addons/logging_manager.py/_worker")
+                        batch.append(self._queue.get_nowait())
+                    except Empty:
+                        break
+                self._write_batch(batch)
+            except Exception as e:  # the thread must outlive any failure
+                self._report_error_async(e, "addons/logging.py/_worker")
+                self._stop_event.wait(1.0)
 
         # Drain remaining items on exit
         remaining: List[Dict[str, Any]] = []
@@ -374,34 +325,66 @@ class BackgroundWriter:
             except Empty:
                 break
         if remaining:
-            # Attempt a final flush (best-effort)
-            grouped_final: Dict[str, List[str]] = {}
-            for it in remaining:
-                ts = it.get("timestamp")
-                if isinstance(ts, str):
-                    try:
-                        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                        date_str = dt.strftime("%Y%m%d")
-                    except Exception:
-                        date_str = datetime.utcnow().strftime("%Y%m%d")
-                else:
-                    date_str = datetime.utcnow().strftime("%Y%m%d")
-                server = str(it.get("server_id", "unknown"))
-                level = it.get("level", "INFO")
-                key = f"{server}|{date_str}|{level}"
-                grouped_final.setdefault(key, []).append(it.get("json_line", ""))
-            for key, lines in grouped_final.items():
-                server, date_str, level = key.split("|", 2)
-                log_dir = os.path.join(CONFIG.get("log_base_path", "logs"), server, date_str)
-                os.makedirs(log_dir, exist_ok=True)
-                filename = os.path.join(log_dir, f"{level.lower()}.jsonl")
+            try:
+                self._write_batch(remaining)
+            except Exception as e:
+                self._report_error_async(e, "addons/logging.py/final_flush")
+
+    def _write_batch(self, batch: List[Dict[str, Any]]) -> None:
+        """Append a batch to its per server/date/level files.
+
+        A group that cannot be written (disk full, permissions) is reported and dropped;
+        the other groups are still attempted.
+        """
+        max_retries = 3
+        retry_backoff = 0.2
+        # Group by server_id + date + level to minimize file writes
+        grouped: Dict[str, List[str]] = {}
+        for it in batch:
+            ts = it.get("timestamp")
+            try:
+                date_str = datetime.fromisoformat(ts.replace("Z", "+00:00")).strftime("%Y%m%d")
+            except Exception:
+                date_str = datetime.utcnow().strftime("%Y%m%d")
+            key = f"{it.get('server_id', 'unknown')}|{date_str}|{it.get('level', 'INFO')}"
+            grouped.setdefault(key, []).append(it.get("json_line", ""))
+
+        base = CONFIG.get("log_base_path", "logs")
+        for key, lines in grouped.items():
+            server, date_str, level = key.split("|", 2)
+            log_dir = os.path.join(base, server, date_str)
+            filename = os.path.join(log_dir, f"{level.lower()}.jsonl")
+            last_exc: Optional[Exception] = None
+            for attempt in range(1, max_retries + 1):
                 try:
+                    os.makedirs(log_dir, exist_ok=True)
+                    # Write all lines in one open/append operation to reduce syscalls
                     with open(filename, "a", encoding="utf-8") as fh:
                         fh.write("\n".join(lines))
                         fh.write("\n")
                         fh.flush()
+                        if CONFIG.get("fsync_on_flush", False):
+                            try:
+                                os.fsync(fh.fileno())
+                            except Exception:
+                                # fsync best-effort; do not fail whole write if unsupported
+                                pass
+                    break
                 except Exception as e:
-                    self._report_error_async(e, "addons/logging_manager.py/final_flush")
+                    last_exc = e
+                    time.sleep(retry_backoff * attempt)
+            else:
+                # On persistent failure write emergency stash and report
+                try:
+                    emergency_dir = os.path.join(base, "emergency")
+                    os.makedirs(emergency_dir, exist_ok=True)
+                    tsnow = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+                    with open(os.path.join(emergency_dir, f"emergency_{server}_{tsnow}.jsonl"), "a", encoding="utf-8") as ef:
+                        ef.write("\n".join(lines))
+                        ef.write("\n")
+                except Exception as e2:
+                    last_exc = Exception(f"Failed to write logs and emergency stash: {last_exc} ; {e2}")
+                self._report_error_async(last_exc or Exception("Unknown write error"), "addons/logging.py/_write_batch")
 
 
 class LoggerAdapter:
@@ -911,6 +894,10 @@ class InterceptHandler(logging.Handler):
                 print("InterceptHandler outer exception:", outer)
 
 
+# The bot's own stdlib loggers, which keep logging everything.
+_OWN_LOGGERS = ("__main__", "addons", "bot", "cogs", "dashboard", "function", "llm", "main", "update")
+
+
 def configure_std_logging() -> None:
     """Configure the standard library logging to route through InterceptHandler and apply third-party levels.
 
@@ -926,8 +913,16 @@ def configure_std_logging() -> None:
         for h in list(root.handlers):
             root.removeHandler(h)
 
-        root.setLevel(logging.DEBUG)
         root.addHandler(InterceptHandler())
+        # Libraries inherit the root level. At DEBUG they write whole AI prompts and images
+        # to disk, where a member's data deletion never reaches.
+        log_cfg = getattr(getattr(settings, "base_config", None), "logging", None) or {}
+        try:
+            root.setLevel(str(log_cfg.get("third_party_default_level", "WARNING")).upper())
+        except ValueError:
+            root.setLevel(logging.WARNING)
+        for name in _OWN_LOGGERS:
+            logging.getLogger(name).setLevel(logging.DEBUG)
 
         # Best-effort: remove handlers from other existing loggers so they don't
         # emit via their own StreamHandler. Set propagate=True so messages bubble

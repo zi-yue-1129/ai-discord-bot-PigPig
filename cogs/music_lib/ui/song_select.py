@@ -140,59 +140,11 @@ class SongSelectMenu(discord.ui.Select):
             )
             await view.original_interaction.edit_original_response(embed=processing_embed, view=None)
 
-            # Add song to queue
-            guild_id = interaction.guild.id
-            queue_manager = view.player.queue_manager
-            queue = queue_manager.get_queue(guild_id)
+            # Add song to queue, the same way a pasted link is: the first song streams at once.
+            player = view.player
+            async with player.serving_request(interaction.guild):
+                await self._queue_selection(interaction, view, selected_song)
 
-            if queue.qsize() >= queue_manager.MAX_QUEUE_SIZE:
-                embed = discord.Embed(
-                    title=self.view_parent._translate_music("select", "queue_full"),
-                    description=self.view_parent._translate_music("select", "wait_message"),
-                    color=discord.Color.red()
-                )
-                await view.original_interaction.edit_original_response(embed=embed, view=None)
-                return
-                
-            _, folder = view.player._get_guild_folder(guild_id)
-            should_download = queue.qsize() == 0
-            
-            if should_download:
-                video_info, error = await view.player.youtube.download_audio(
-                    selected_song['url'],
-                    folder,
-                    PlaybackContext.from_interaction(interaction)
-                )
-            else:
-                video_info, error = await view.player.youtube.get_video_info_without_download(
-                    selected_song['url'],
-                    PlaybackContext.from_interaction(interaction)
-                )
-                
-            if error:
-                embed = discord.Embed(title=f"❌ | {error}", color=discord.Color.red())
-                await view.original_interaction.edit_original_response(embed=embed, view=None)
-                return
-                
-            video_info['added_by'] = interaction.user.id
-            if not await view.player.queue_manager.enqueue_request(guild_id, video_info, play_next=view.play_next):
-                full = discord.Embed(
-                    title=self.view_parent._translate_music("select", "queue_full"),
-                    description=self.view_parent._translate_music("select", "wait_message"),
-                    color=discord.Color.red(),
-                )
-                await view.original_interaction.edit_original_response(embed=full, view=None)
-                return
-            
-            success_message = self.view_parent._translate_music("select", "added", title=video_info['title'])
-            embed = discord.Embed(title=success_message, color=discord.Color.blue())
-            await view.original_interaction.edit_original_response(embed=embed, view=None)
-            
-            # Start playing if not already playing
-            voice_client = interaction.guild.voice_client
-            if voice_client and view.player._is_idle(voice_client):
-                await view.player.play_next(interaction)
-                
         except Exception as e:
             log.error(f"Song selection error: {e}")
             try:
@@ -204,3 +156,35 @@ class SongSelectMenu(discord.ui.Select):
                     await interaction.followup.send(embed=error_embed)
             except Exception as send_error:
                 log.error(f"Failed to send error message: {send_error}")
+
+    async def _queue_selection(self, interaction: discord.Interaction, view: SongSelectView, song: dict) -> None:
+        """Queues the chosen search result and starts it when nothing is playing."""
+        player = view.player
+        ctx = PlaybackContext.from_interaction(interaction)
+        # The bot may have left while the menu was open: join the listener again.
+        failure = await player.service._ensure_voice(ctx)
+        if failure is None:
+            video_info, failure = await player.service.enqueue_video(ctx, song['url'], view.play_next)
+        if failure is not None:
+            if failure.reason == "queue_full":
+                embed = discord.Embed(
+                    title=self.view_parent._translate_music("select", "queue_full"),
+                    description=self.view_parent._translate_music("select", "wait_message"),
+                    color=discord.Color.red(),
+                )
+            elif failure.reason == "lookup_failed":
+                embed = discord.Embed(title=f"❌ | {failure.detail}", color=discord.Color.red())
+            else:
+                path = ("controls", "not_in_channel") if failure.reason == "not_in_bot_channel" else ("ai_errors", failure.reason)
+                embed = discord.Embed(title=f"❌ | {view._translate_music(*path)}", color=discord.Color.red())
+            await view.original_interaction.edit_original_response(embed=embed, view=None)
+            return
+
+        success_message = self.view_parent._translate_music("select", "added", title=video_info['title'])
+        embed = discord.Embed(title=success_message, color=discord.Color.blue())
+        await view.original_interaction.edit_original_response(embed=embed, view=None)
+
+        # Start playing if not already playing
+        voice_client = interaction.guild.voice_client
+        if voice_client and player._is_idle(voice_client):
+            await player.play_next(ctx)

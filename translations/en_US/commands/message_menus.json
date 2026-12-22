@@ -1,0 +1,10 @@
+{
+    "remind_title": "Remind me about this message",
+    "remind_when": "When",
+    "remind_when_hint": "in 2 hours, 2027-01-01 20:00",
+    "remind_note": "Note (optional)",
+    "unavailable": "This isn't available right now.",
+    "nothing_to_explain": "There is nothing to read in this message.",
+    "timeout": "⌛ That took too long. Please try again.",
+    "failed": "❌ I couldn't explain that message. Please try again later."
+}

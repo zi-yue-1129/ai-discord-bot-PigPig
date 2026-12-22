@@ -1800,48 +1800,6 @@ async def test_a_card_whose_reply_cannot_be_acknowledged_is_not_charged() -> Non
     assert limiter.hit("image", 7) == 0
 
 
-@pytest.mark.asyncio
-async def test_a_card_falls_back_to_the_local_model_without_touching_the_channel() -> None:
-    import logging
-
-    from PIL import Image
-
-    from cogs.gen_img import ImageGenerationCog
-
-    image_cog = ImageGenerationCog.__new__(ImageGenerationCog)
-    image_cog.lang_manager = FakeLang()
-    image_cog.logger = logging.getLogger("test_card_fallback")
-    image_cog.conversation_history = {}
-    base_pixels: list = []
-
-    async def gemini_draws_nothing(prompt: str, input_images: Any, history: Any) -> tuple:
-        return None, None
-
-    def local_pipe(prompt: str, image: Any, **kwargs: Any) -> list:
-        base_pixels.append(image.getpixel((0, 0)))
-        return [Image.new("RGB", (8, 8), color="blue")]
-
-    class NoDownloads:
-        def get(self, *args: Any, **kwargs: Any) -> Any:
-            raise AssertionError("the card must not read an image posted in the channel")
-
-    image_cog.generate_with_gemini = gemini_draws_nothing
-    image_cog.pipe = local_pipe
-    image_cog.session = NoDownloads()
-    cog = _story_cog(characters={"c1": _character()}, cogs={"ImageGenerationCog": image_cog}, rate_limiter=None)
-    interaction = FakeInteraction(user_id=7)
-    interaction.channel.last_message = SimpleNamespace(
-        attachments=[SimpleNamespace(filename="someone-elses.png", url="https://cdn.example/x.png")]
-    )
-
-    await StoryManagerCog.card.callback(cog, interaction, "c1")
-
-    assert interaction.followups[0]["embed"].title == "艾莉絲"  # drawn by the local model
-    assert interaction.channel.sent == []  # no "processing" notice in the channel
-    assert base_pixels == [(255, 255, 255)]  # a blank base, not a member's picture
-    assert image_cog.conversation_history == {}  # the card's own history was dropped
-
-
 async def _settle(condition: Any) -> None:
     """Yields to the event loop until ``condition()`` holds, failing instead of hanging."""
     for _ in range(200):
