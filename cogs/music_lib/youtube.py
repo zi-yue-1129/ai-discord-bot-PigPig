@@ -6,24 +6,27 @@ import yt_dlp
 import discord
 import random
 import re
+from dataclasses import dataclass
+from itertools import islice
 from typing import Optional, Any, Dict, List, Set
 from youtube_search import YoutubeSearch
 from addons.settings import music_config
 from addons.logging import get_logger
 from .context import PlaybackContext
-from .sources import expand_short_link, extract_youtube_id, is_preview_only, thumbnail_of
+from .sources import classify_url, expand_short_link, extract_youtube_id, is_preview_only, thumbnail_of
 from .recommender import TasteMemory, filter_candidates, rank_candidates
 
 log = get_logger(source=__name__, server_id="system")
 
-async def check_ffmpeg(ffmpeg_path='/usr/bin/ffmpeg'):
+async def check_ffmpeg(ffmpeg_path: str = '/usr/bin/ffmpeg') -> bool:
+    """Checks that FFmpeg is installed and responds within ten seconds."""
     try:
         await asyncio.to_thread(
-            lambda: subprocess.run([ffmpeg_path, '-version'], capture_output=True, check=True)
+            lambda: subprocess.run([ffmpeg_path, '-version'], capture_output=True, check=True, timeout=10)
         )
         return True
-    except (subprocess.SubprocessError, FileNotFoundError):
-        log.error(f"FFmpeg 無法使用或運作異常: {ffmpeg_path}")
+    except (subprocess.SubprocessError, OSError) as error:
+        log.error(f"FFmpeg is unavailable: {ffmpeg_path}", exception=error)
         return False
 
 # YoutubeSearch has no timeout of its own and can retry forever on a consent or captcha page.
@@ -44,7 +47,30 @@ _SAFE_YTDL_OPTIONS = {
 
 def _youtube_dl(options: Dict[str, Any]) -> yt_dlp.YoutubeDL:
     """Creates a YoutubeDL that only opens YouTube and SoundCloud."""
-    return yt_dlp.YoutubeDL({**options, **_SAFE_YTDL_OPTIONS})
+    return yt_dlp.YoutubeDL({'socket_timeout': 30, **options, **_SAFE_YTDL_OPTIONS})
+
+
+async def _media_url(url: str) -> Optional[str]:
+    """Validates a playback URL before any network access, including stored tracks."""
+    url = url.strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", url):
+        url = f"https://www.youtube.com/watch?v={url}"
+    allowed_hosts = music_config.sources.allowed_hosts
+    if classify_url(url, allowed_hosts=allowed_hosts, spotify_enabled=False) not in ("video", "playlist"):
+        return None
+    url = await expand_short_link(url)
+    if classify_url(url, allowed_hosts=allowed_hosts, spotify_enabled=False) not in ("video", "playlist"):
+        return None
+    return url if "://" in url else f"https://{url}"
+
+
+@dataclass
+class _DownloadJob:
+    """Shared download and validation, with its remaining consumers."""
+
+    task: asyncio.Task[bool]
+    waiters: int = 0
+    claimed: bool = False
 
 
 def parse_view_count(value: Any) -> int:
@@ -63,12 +89,15 @@ def parse_view_count(value: Any) -> int:
 
 
 class YouTubeManager:
-    def __init__(self, time_limit=1800):
+    """Resolves and downloads audio from supported music sources."""
+
+    def __init__(self, time_limit: int = 1800) -> None:
+        """Initializes extractor settings and per-file download tracking."""
         self.time_limit = time_limit
         # Seeded so recommendation jitter is reproducible.
         self._rng = random.Random(20240601)
         # Running downloads by output file: two for the same song would write into each other.
-        self.downloads: Dict[str, "asyncio.Future"] = {}
+        self.downloads: Dict[str, _DownloadJob] = {}
         try:
             self.settings = music_config
             self.ffmpeg_config = self.settings.ffmpeg
@@ -199,6 +228,9 @@ class YouTubeManager:
             A tuple of (video_infos, error_message).
         """
         try:
+            url = await _media_url(url)
+            if url is None:
+                return None, "Unsupported music URL"
             await asyncio.to_thread(os.makedirs, folder, exist_ok=True)
             output_template = os.path.join(folder, '%(id)s.mp3')
             
@@ -236,7 +268,8 @@ class YouTubeManager:
             video_infos = []
             remaining_infos = []
             
-            entries = list(info_dict['entries'] or [])
+            entries = [entry for entry in islice(info_dict['entries'] or [], MAX_PLAYLIST_TRACKS)
+                       if entry and entry.get('url')]
             # A link to a video inside a list starts there, not at the top of the list.
             pasted = extract_youtube_id(url)
             if pasted:
@@ -245,6 +278,7 @@ class YouTubeManager:
                     entries.insert(0, {'url': f'https://www.youtube.com/watch?v={pasted}', 'id': pasted})
                 else:
                     entries = entries[start:] + entries[:start]
+            entries = entries[:MAX_PLAYLIST_TRACKS]
 
             if entries:
                 first_entry = entries[0]
@@ -291,6 +325,10 @@ class YouTubeManager:
             ``(tracks, None)`` with ``url``, ``title``, ``duration``, ``video_id`` and
             ``author`` per song, or ``(None, error)``.
         """
+        url = await _media_url(url)
+        if url is None:
+            return None, "Unsupported music URL"
+        limit = min(limit, MAX_PLAYLIST_TRACKS)
         ydl_opts = {
             'extract_flat': True,
             'noplaylist': False,
@@ -311,7 +349,8 @@ class YouTubeManager:
         except Exception as e:
             log.error(f"[音樂] 讀取播放清單失敗: {e}")
             return None, "無法取得播放清單資訊"
-        entries = [entry for entry in (info_dict or {}).get('entries') or [] if entry and entry.get('url')]
+        entries = [entry for entry in islice((info_dict or {}).get('entries') or [], limit)
+                   if entry and entry.get('url')]
         if not entries:
             return None, "播放清單是空的"
         return [
@@ -336,7 +375,9 @@ class YouTubeManager:
             A tuple of (video_info, error_message).
         """
         try:
-            url = await expand_short_link(url)
+            url = await _media_url(url)
+            if url is None:
+                return None, "Unsupported music URL"
             ydl_opts = {
                 'format': 'bestaudio/best',
                 'postprocessors': [{
@@ -409,7 +450,9 @@ class YouTubeManager:
             not possible (live stream, no usable URL, lookup failure) and the caller should
             use :meth:`download_audio` instead.
         """
-        url = await expand_short_link(url)
+        url = await _media_url(url)
+        if url is None:
+            return None, None
         ydl_opts: Dict[str, Any] = {
             'format': 'bestaudio/best',
             'noplaylist': True,
@@ -457,34 +500,60 @@ class YouTubeManager:
             "is_live": False,
         }, None
 
-    def _download_ended(self, output_path: str, download: "asyncio.Future") -> None:
-        """Lets the next request for the same song go on, without a half-converted file to reuse."""
+    def _finish_download(self, output_path: str, job: _DownloadJob) -> None:
+        """Retires a completed job when no waiter can still claim its output."""
+        if self.downloads.get(output_path) is not job or not job.task.done() or job.waiters:
+            return
         self.downloads.pop(output_path, None)
-        if download.cancelled() or download.exception() is not None:
-            try:
-                os.remove(output_path)
-            except FileNotFoundError:
-                pass
-
-    @staticmethod
-    def _remove_files_when_done(download: "asyncio.Future", folder: str, video_id: str) -> None:
-        """Deletes a video's files once its (uncancellable) download thread has ended.
-
-        Args:
-            download: The future wrapping the download thread.
-            folder: The guild's download folder.
-            video_id: The video whose files must not stay behind.
-        """
-        def remove(finished: "asyncio.Future") -> None:
-            if not finished.cancelled():
-                finished.exception()  # mark the outcome as retrieved
-            for path in glob.glob(os.path.join(glob.escape(folder), f"{glob.escape(video_id)}*")):
+        failed = job.task.cancelled() or job.task.exception() is not None
+        if failed or (job.task.result() and not job.claimed):
+            stem = output_path.removesuffix(".mp3")
+            for path in [stem, *glob.glob(f"{glob.escape(stem)}.*")]:
                 try:
                     os.remove(path)
                 except FileNotFoundError:
-                    continue  # already gone
+                    continue  # Already removed by session cleanup.
+                except OSError as error:
+                    log.warning(f"Failed to remove abandoned audio file {path}: {error}")
 
-        download.add_done_callback(remove)
+    def _download_file(self, url: str, options: Dict[str, Any], output_path: str) -> bool:
+        """Downloads and validates one file within the shared worker's lifetime.
+
+        Returns:
+            Whether the file was newly downloaded by this job.
+        """
+        downloaded = not os.path.isfile(output_path) or os.path.getsize(output_path) == 0
+        if downloaded:
+            with _youtube_dl(options) as ydl:
+                if ydl.download([url]):
+                    raise yt_dlp.utils.DownloadError("Audio download failed")
+        if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+            raise yt_dlp.utils.DownloadError("Audio output is missing or empty")
+        ffmpeg_path = self.ffmpeg_config.get('location', '/usr/bin/ffmpeg')
+        try:
+            subprocess.run(
+                [ffmpeg_path, '-v', 'error', '-i', output_path, '-f', 'null', '-'],
+                check=True, capture_output=True, timeout=60,
+            )
+        except (subprocess.SubprocessError, OSError) as error:
+            raise yt_dlp.utils.DownloadError(f"Audio validation failed: {error}") from error
+        return downloaded
+
+    async def _await_download(self, url: str, options: Dict[str, Any], output_path: str) -> None:
+        """Shares a download without allowing one cancellation to affect another waiter."""
+        job = self.downloads.get(output_path)
+        if job is None:
+            task = asyncio.create_task(asyncio.to_thread(self._download_file, url, options, output_path))
+            job = _DownloadJob(task)
+            self.downloads[output_path] = job
+            task.add_done_callback(lambda _: self._finish_download(output_path, job))
+        job.waiters += 1
+        try:
+            await asyncio.shield(job.task)
+            job.claimed = True
+        finally:
+            job.waiters -= 1
+            self._finish_download(output_path, job)
 
     async def download_audio(self, url: str, folder: str, ctx: PlaybackContext) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Download audio from YouTube.
@@ -499,7 +568,9 @@ class YouTubeManager:
         """
         info_dict = None
         try:
-            url = await expand_short_link(url)
+            url = await _media_url(url)
+            if url is None:
+                return None, "Unsupported music URL"
             await asyncio.to_thread(os.makedirs, folder, exist_ok=True)
             output_template = os.path.join(folder, '%(id)s')
 
@@ -513,8 +584,9 @@ class YouTubeManager:
                 if available_space < 100 * 1024 * 1024:
                     log.error(f"磁碟空間不足: {folder}")
                     return None, "磁碟空間不足"
-            except Exception as e:
-                log.error(f"檢查磁碟空間失敗: {e}")
+            except OSError as error:
+                log.error("Failed to inspect download disk space", exception=error)
+                return None, "Could not inspect the download directory"
 
             ytdlp_config = self.ffmpeg_config.get('ytdlp_options', {})
             http_headers = self.ffmpeg_config.get('http_headers', {})
@@ -584,7 +656,7 @@ class YouTubeManager:
                     }
 
                 try:
-                    # Single context: probe info and download in one YoutubeDL instance.
+                    # Probe metadata first; the shared worker owns the download context.
                     with _youtube_dl(ydl_opts) as ydl:
                         info_dict = await asyncio.to_thread(ydl.extract_info, url, download=False)
                         is_live = info_dict.get('is_live', False)
@@ -627,20 +699,8 @@ class YouTubeManager:
                             return None, "影片時長過長！超過 30 分鐘"
 
                         log.info(f"[音樂] 正在下載 (策略 {strategy_idx + 1}/{len(player_client_strategies)}, 伺服器 ID: {ctx.guild.id}): {url}")
-                        output_path = os.path.join(folder, f"{info_dict['id']}.mp3")
-                        while output_path in self.downloads:
-                            await asyncio.wait([self.downloads[output_path]])
-                        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-                            break  # another request for the same song has just downloaded it
-                        download = asyncio.ensure_future(asyncio.to_thread(ydl.download, [url]))
-                        self.downloads[output_path] = download
-                        download.add_done_callback(lambda done, path=output_path: self._download_ended(path, done))
-                        try:
-                            await asyncio.shield(download)
-                        except asyncio.CancelledError:
-                            # The download thread cannot be stopped; delete what it leaves behind.
-                            self._remove_files_when_done(download, folder, info_dict['id'])
-                            raise
+                        output_path = os.path.abspath(os.path.join(folder, f"{info_dict['id']}.mp3"))
+                        await self._await_download(url, ydl_opts, output_path)
                         log.info(f"[音樂] 下載完成 (伺服器 ID: {ctx.guild.id}): {url}")
                         break  # Success — exit strategy loop
 
@@ -669,27 +729,10 @@ class YouTubeManager:
                         continue
                     raise last_error
 
-            if info_dict is None:
-                raise last_error or Exception("所有策略均下載失敗")
+            else:
+                raise last_error or yt_dlp.utils.DownloadError("All audio download strategies failed")
 
-            # Validate the output file
-            file_path = os.path.join(folder, f"{info_dict['id']}.mp3")
-            if not await asyncio.to_thread(os.path.exists, file_path):
-                raise Exception("輸出檔案不存在")
-            if await asyncio.to_thread(os.path.getsize, file_path) == 0:
-                raise Exception("輸出檔案為空")
-
-            try:
-                ffmpeg_path = self.ffmpeg_config.get('location', '/usr/bin/ffmpeg')
-                await asyncio.to_thread(
-                    lambda: subprocess.run(
-                        [ffmpeg_path, '-v', 'error', '-i', file_path, '-f', 'null', '-'],
-                        check=True, capture_output=True,
-                    )
-                )
-            except subprocess.CalledProcessError as e:
-                raise Exception(f"檔案不是有效的 MP3 格式: {e.stderr.decode()}")
-
+            file_path = output_path
             return {
                 "file_path": file_path,
                 "title": info_dict.get('title', '未知標題'),
@@ -705,28 +748,12 @@ class YouTubeManager:
                 "is_live": False,
             }, None
 
-        except yt_dlp.utils.DownloadError as e:
-            log.error(f"[音樂] yt-dlp 下載錯誤: {e}")
-            # Clean up partial files if info_dict was obtained
-            if info_dict and os.path.join(folder, f"{info_dict['id']}.mp3") not in self.downloads:
-                try:
-                    partial = os.path.join(folder, f"{info_dict['id']}")
-                    for path in (partial, f"{partial}.mp3"):
-                        if await asyncio.to_thread(os.path.exists, path):
-                            await asyncio.to_thread(os.remove, path)
-                except Exception as cleanup_err:
-                    log.error(f"[音樂] 清理部分下載檔案失敗: {cleanup_err}")
-            return None, f"下載失敗: {str(e)}"
-        except Exception as e:
-            log.error(f"[音樂] 下載失敗: {e}")
-            if info_dict and os.path.join(folder, f"{info_dict['id']}.mp3") not in self.downloads:
-                try:
-                    partial = os.path.join(folder, f"{info_dict['id']}")
-                    for path in (partial, f"{partial}.mp3"):
-                        if await asyncio.to_thread(os.path.exists, path):
-                            await asyncio.to_thread(os.remove, path)
-                except Exception as cleanup_err:
-                    log.error(f"[音樂] 清理部分下載檔案失敗: {cleanup_err}")
+        except yt_dlp.utils.DownloadError as error:
+            log.error(f"Audio download failed: {error}")
+            return None, f"下載失敗: {error}"
+        except Exception as error:
+            # Return the lookup failure to the caller; it can try another song.
+            log.error("Audio download failed", exception=error, exc_info=True)
             return None, "下載失敗，請稍後再試"
 
     def get_thumbnail_url(self, video_id: str) -> str:

@@ -63,9 +63,9 @@ class QueueManager:
             self.guild_playlists[guild_id] = []
         self.guild_finished.pop(guild_id, None)
 
-    def set_playlist(self, guild_id: int, video_infos: List[Dict[str, Any]]):
-        """Set the server's playlist."""
-        self.guild_playlists[guild_id] = video_infos
+    def set_playlist(self, guild_id: int, video_infos: List[Dict[str, Any]]) -> None:
+        """Sets the buffered playlist, including when restoring an old session."""
+        self.guild_playlists[guild_id] = video_infos[:self.MAX_BUFFERED_SONGS]
 
     def extend_playlist(self, guild_id: int, video_infos: List[Dict[str, Any]]) -> int:
         """Appends songs to the buffered playlist instead of replacing what is still buffered.

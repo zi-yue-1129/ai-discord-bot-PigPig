@@ -9,7 +9,7 @@ import re
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 from addons.logging import get_logger
 
@@ -69,10 +69,18 @@ def classify_url(query: str, *, allowed_hosts: Tuple[str, ...], spotify_enabled:
         (an album, playlist or other Spotify page) or ``"search"``.
     """
     text = query.strip()
-    if not text or " " in text:
+    if not text or any(character.isspace() for character in text):
         return "search"
-    parsed = urlparse(text if "://" in text else f"https://{text}")
-    host = (parsed.hostname or "").lower()
+    try:
+        parsed = urlparse(text if "://" in text else f"https://{text}")
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return "search"
+    default_ports = {"http": 80, "https": 443}
+    if (parsed.scheme not in default_ports or parsed.username is not None
+            or parsed.password is not None or port not in (None, default_ports[parsed.scheme])):
+        return "search"
 
     if host == _SPOTIFY_HOST:
         if not spotify_enabled:
@@ -84,7 +92,7 @@ def classify_url(query: str, *, allowed_hosts: Tuple[str, ...], spotify_enabled:
 
     if not any(_host_matches(host, allowed) for allowed in allowed_hosts):
         return "search"
-    segments = [segment for segment in parsed.path.split("/") if segment]
+    segments = [segment for segment in unquote(parsed.path).split("/") if segment]
     if host in _YOUTUBE_HOSTS:
         if segments and segments[0].lower() in _YOUTUBE_REDIRECT_PAGES:
             return "search"
@@ -137,6 +145,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Reports a redirect as an error instead of following it."""
 
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        """Declines the requested HTTP redirect."""
         return None
 
 
@@ -179,9 +188,8 @@ async def expand_short_link(url: str) -> str:
     except (OSError, ValueError, http.client.HTTPException) as error:
         log.warning(f"[音樂] 讀取 SoundCloud 短網址失敗: {error}")
         return url
-    if target and (urlparse(target).hostname or "").lower() in _SOUNDCLOUD_HOSTS and classify_url(
-        target, allowed_hosts=tuple(_SOUNDCLOUD_HOSTS), spotify_enabled=False
-    ) == "video":
+    if (target and classify_url(target, allowed_hosts=tuple(_SOUNDCLOUD_HOSTS), spotify_enabled=False) == "video"
+            and (urlparse(target).hostname or "").lower() in _SOUNDCLOUD_HOSTS):
         return target
     return url
 
