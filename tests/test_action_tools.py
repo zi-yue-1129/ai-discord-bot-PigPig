@@ -341,7 +341,7 @@ async def test_an_event_in_a_channel_the_member_cannot_read_cannot_be_joined(wor
 def test_event_tools_never_take_another_member(world: SimpleNamespace) -> None:
     tools = _tools(world, EventTools)
 
-    assert set(tools) == {"list_upcoming_events", "create_event", "join_event"}
+    assert set(tools) == {"list_upcoming_events", "create_event", "join_event", "reschedule_event"}
     assert set(tools["create_event"].args) == {"title", "time", "limit", "remind_minutes"}
     assert set(tools["join_event"].args) == {"event_id", "status"}
     assert {tools_factory.tool_group(t) for t in tools.values()} == {"events"}

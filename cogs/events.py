@@ -211,6 +211,7 @@ class EventsCog(commands.Cog):
         # Questions the AI posted that wait for a member's button: (guild_id, member_id) -> view.
         self._drafts: Dict[Tuple[int, int], EventDraftView] = {}
         self._answer_asks: Dict[Tuple[int, int], ConfirmView] = {}
+        self._move_asks: Dict[Tuple[int, int], ConfirmView] = {}
         # Channels where an event is being created -> futures that finish when that creation ends.
         self._creations: Dict[Any, Set[asyncio.Future]] = {}
         self.hidden_ids: Callable[[int], Optional[Set[int]]] = self._read_hidden
@@ -880,8 +881,12 @@ class EventsCog(commands.Cog):
     async def _may_cancel_now(self, interaction: discord.Interaction, event: Event) -> Optional[str]:
         """Checks the member as they are now (the interaction's member is a snapshot): None when they
         may still cancel, otherwise the reply. A member who cannot be found may not."""
-        member = await current_member(interaction.guild, interaction.user.id)
-        channel = self._event_channel(interaction, event)
+        return await self._manage_refusal(interaction.guild, interaction.user.id, event)
+
+    async def _manage_refusal(self, guild: Any, user_id: int, event: Event) -> Optional[str]:
+        """``_may_cancel_now`` for a member given by id (the AI's buttons have no slash interaction)."""
+        member = await current_member(guild, user_id)
+        channel = guild.get_channel_or_thread(event.channel_id) if guild is not None else None
         if member is None or not can_read(channel, member):
             return "not_found"
         if event.creator_id != member.id:
@@ -956,45 +961,113 @@ class EventsCog(commands.Cog):
             return
         starts_at = starts.timestamp()
         await interaction.response.defer(ephemeral=True)
-        async with self._lock(event.id):
-            event = self.store.get(event.id)
-            refusal = "not_found" if event is None or event.status == CANCELLED else await self._may_cancel_now(interaction, event)
-            now = self._now()
-            if refusal is None:
-                if event.starts_at <= now:
-                    refusal = "event_started"
-                elif starts_at <= now:
-                    refusal = "past_time"
-                elif starts_at - now > MAX_HORIZON_SECONDS:
-                    refusal = "too_far"
-                elif event.rescheduled_at is not None and now - event.rescheduled_at < RESCHEDULE_COOLDOWN_SECONDS:
-                    refusal = "moved_recently"
+        problem, event = await self._move(interaction.guild, interaction.user.id, event.id, starts_at)
+        if problem is not None:
+            await interaction.followup.send(self._t(guild_id, problem), ephemeral=True)
+            return
+        await interaction.followup.send(
+            self._t(guild_id, "rescheduled", when=f"<t:{int(event.starts_at)}:F>"), ephemeral=True
+        )
+
+    def _move_refusal(self, event: Event, starts_at: float) -> Optional[str]:
+        """Why ``event`` cannot be moved to ``starts_at`` now (a response key), or None."""
+        now = self._now()
+        if event.starts_at <= now:
+            return "event_started"
+        if starts_at <= now:
+            return "past_time"
+        if starts_at - now > MAX_HORIZON_SECONDS:
+            return "too_far"
+        if event.rescheduled_at is not None and now - event.rescheduled_at < RESCHEDULE_COOLDOWN_SECONDS:
+            return "moved_recently"
+        return None
+
+    async def _move(
+        self, guild: Any, user_id: int, event_id: int, starts_at: float
+    ) -> Tuple[Optional[str], Optional[Event]]:
+        """Moves an event for ``user_id`` (its host, or someone with Manage Events), updates its
+        message and Discord's event list, and tells the others who are going.
+
+        Returns:
+            ``(None, moved event)``, or ``(response key, None)`` when nothing changed.
+        """
+        async with self._lock(event_id):
+            # Checked under the lock: a cancel or another move may have run while this one waited.
+            event = self.store.get(event_id)
+            if event is None or event.guild_id != guild.id or event.status == CANCELLED:
+                return "not_found", None
+            refusal = await self._manage_refusal(guild, user_id, event)
+            if refusal == "not_yours":
+                refusal = "not_yours_move"
+            refusal = refusal or self._move_refusal(event, starts_at)
             if refusal is not None:
-                key = "not_yours_move" if refusal == "not_yours" else refusal
-                await interaction.followup.send(self._t(guild_id, key), ephemeral=True)
-                return
-            if not self.store.reschedule(event.id, starts_at, now):
-                await interaction.followup.send(self._t(guild_id, "not_found"), ephemeral=True)
-                return
+                return refusal, None
+            if not self.store.reschedule(event.id, starts_at, self._now()):
+                return "not_found", None
             event = self.store.get(event.id)
             await self._refresh_message(event)
         if self._wake is not None:
             self._wake.set()
         await self.sync_native(event.id)
-        await self._announce_move(interaction, event)
-        await interaction.followup.send(
-            self._t(guild_id, "rescheduled", when=f"<t:{int(event.starts_at)}:F>"), ephemeral=True
-        )
+        await self._announce_move(guild, user_id, event)
+        return None, event
 
-    async def _announce_move(self, interaction: discord.Interaction, event: Event) -> None:
+    async def propose_reschedule(
+        self, channel: Any, member: Any, event_id: int, time_text: str
+    ) -> Tuple[Optional[str], Optional[float]]:
+        """Asks ``member`` in ``channel`` to confirm moving an event (the AI's ``reschedule_event``
+        tool); nothing changes until they press Confirm, and everything is checked again then.
+
+        Returns:
+            ``(None, new start)`` once the question is posted, otherwise ``(response key, None)``.
+        """
+        guild = channel.guild
+        event = self.store.get(event_id)
+        if event is None or event.guild_id != guild.id or event.status == CANCELLED:
+            return "not_found", None
+        refusal = await self._manage_refusal(guild, member.id, event)
+        if refusal is not None:
+            return "not_yours_move" if refusal == "not_yours" else refusal, None
+        starts = self.parse_time(str(time_text or ""), guild.id)
+        if starts is None:
+            return "invalid_time", None
+        starts_at = starts.timestamp()
+        refusal = self._move_refusal(event, starts_at)
+        if refusal is not None:
+            return refusal, None
+        key = (guild.id, member.id)
+        others = sum(1 for (server, user) in self._move_asks if server == guild.id and user != member.id)
+        if others >= MAX_PENDING_DRAFTS_PER_GUILD:
+            return "draft_limit", None
+
+        async def on_confirm() -> str:
+            problem, moved = await self._move(guild, member.id, event.id, starts_at)
+            if problem is not None:
+                return self._t(guild.id, problem)
+            return f"<@{member.id}> " + self._t(guild.id, "rescheduled", when=f"<t:{int(moved.starts_at)}:F>")
+
+        view = ConfirmView(member.id, lambda k: self._t(guild.id, k), on_confirm, self._move_asks, key)
+
+        def prompt() -> str:
+            title = self._shown_title(event, channel) if event.channel_id == channel.id else self._untitled(event)
+            if title == event.title:
+                title = f"**{title}**"
+            return self._t(
+                guild.id, "ask_move", member=f"<@{member.id}>", title=title, when=f"<t:{int(starts_at)}:F>"
+            )
+
+        await ask(channel, prompt, view)
+        return None, starts_at
+
+    async def _announce_move(self, guild: Any, mover_id: int, event: Event) -> None:
         """Tells the others who are going, in the event's channel; hidden members are not pinged."""
         hidden = self.hidden_ids(event.guild_id)
         if hidden is None:
             return
         roster = self.store.roster(event)
-        user_ids = [u for u in roster.going + roster.maybe if u not in hidden and u != interaction.user.id]
-        channel = self._event_channel(interaction, event)
-        if not user_ids or channel is None or not self._may_notify(event.guild_id, interaction.user.id):
+        user_ids = [u for u in roster.going + roster.maybe if u not in hidden and u != mover_id]
+        channel = guild.get_channel_or_thread(event.channel_id) if guild is not None else None
+        if not user_ids or channel is None or not self._may_notify(event.guild_id, mover_id):
             return
         text = self._t(
             event.guild_id, "moved_notice", title=self._shown_title(event, channel), when=f"<t:{int(event.starts_at)}:F>"

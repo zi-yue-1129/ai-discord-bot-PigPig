@@ -17,6 +17,16 @@
         "withdrawn": "这条名言已经撤下，答案不公开。",
         "not_quoted": "名言堂里找不到这条消息。",
         "not_yours": "只有原作者或能管理该频道消息的人可以撤下。",
+        "ask_confirm": "确认",
+        "ask_cancel": "取消",
+        "ask_not_yours": "只有被询问的人可以回答。",
+        "ask_done": "这个问题已经回答过了。",
+        "ask_cancelled": "已取消，什么都没有变。",
+        "ask_expired": "太久没有回答，什么都没有变。",
+        "ask_replaced": "已被新的询问取代，什么都没有变。",
+        "ask_guess": "{member}，要开始一局“这是谁说的？”吗？",
+        "guess_started": "开始啦！",
+        "cannot_post": "你不能在这个频道发言，所以无法在这里开始游戏。",
         "removed": "已从名言堂撤下。"
     }
 }

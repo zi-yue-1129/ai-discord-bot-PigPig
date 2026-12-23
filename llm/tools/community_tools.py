@@ -566,7 +566,8 @@ class EventTools:
 
             The event is posted with a Confirm button that only the host can press; it is made
             only when they press it (within 3 minutes). Call this when someone asks to organise
-            or schedule a get-together, game night, meetup, etc.
+            or schedule a get-together, game night, meetup, etc., or asks who wants to go
+            somewhere together (e.g. "約大家一起去吃拉麵"); ask for the time if they gave none.
 
             Args:
                 title: What the event is (up to 100 characters).
@@ -626,12 +627,111 @@ class EventTools:
                 "they press Confirm within 3 minutes; tell them so."
             )
 
+        async def reschedule_event(event_id: int, time: str) -> str:
+            """Asks the person asking, with buttons, to confirm moving an event to another time, like
+            /event reschedule. Only the event's host or someone with Manage Events can move it.
+
+            Call this when the person asking wants to postpone or move an event. Use
+            list_upcoming_events first if you do not know the event's number.
+
+            Args:
+                event_id: The event's number (shown as #N under the event).
+                time: The new start as they said it, e.g. "tomorrow 21:00", "週五晚上8點".
+
+            Returns:
+                Whether the question was posted, or why not.
+            """
+            try:
+                event_id = int(str(event_id).lstrip("#"))
+            except (TypeError, ValueError):
+                return "Give the event's number, e.g. 12."
+            try:
+                problem, starts_at = await events.propose_reschedule(message.channel, message.author, event_id, time)
+            except discord.HTTPException:
+                _logger.warning("reschedule_event: could not post the question", exc_info=True)
+                return "The question could not be posted in this channel."
+            if problem is not None:
+                return _EVENT_PROBLEMS.get(problem, "That event could not be moved.")
+            return (
+                f"Posted a question with Confirm and Cancel buttons to move event #{event_id} to "
+                f"<t:{int(starts_at)}:F>. It only moves when they press Confirm within 3 minutes; tell them so."
+            )
+
         events_group = {"target_agent_mode": "info", "tool_group": "events"}
         return [
             StructuredTool.from_function(coroutine=list_upcoming_events, metadata=events_group),
             StructuredTool.from_function(coroutine=create_event, metadata=events_group),
             StructuredTool.from_function(coroutine=join_event, metadata=events_group),
+            StructuredTool.from_function(coroutine=reschedule_event, metadata=events_group),
         ]
+
+
+class QuoteTools:
+    """The hall of fame (/quote)."""
+
+    def __init__(self, runtime: "OrchestratorRequest") -> None:
+        self.runtime = runtime
+
+    def get_tools(self) -> list:
+        message = getattr(self.runtime, "message", None)
+        guild = getattr(message, "guild", None)
+        bot = getattr(self.runtime, "bot", None)
+        quotes = bot.get_cog("QuotesCog") if bot is not None and hasattr(bot, "get_cog") else None
+        if guild is None or quotes is None:
+            return []
+
+        async def show_hall_of_fame_quote() -> str:
+            """Posts a random message from the server's hall of fame (名言堂) here, like /quote random.
+
+            Call this when someone asks for a quote, a classic line or something from the hall of fame.
+
+            Returns:
+                Whether it was posted. You are not told what it says: do not guess or invent it.
+            """
+            try:
+                result = await quotes.post_random(guild, message.channel)
+            except discord.HTTPException:
+                _logger.warning("show_hall_of_fame_quote: could not post", exc_info=True)
+                return "The quote could not be posted in this channel."
+            return _QUOTE_RESULTS[result]
+
+        async def start_quote_guess() -> str:
+            """Asks the person asking, with buttons, whether to start the "who said this?" game
+            (/quote guess) with a message from the hall of fame.
+
+            Call this when they want to play "who said this" / "猜猜是誰說的".
+
+            Returns:
+                Whether the question was posted. The round starts only when they press Confirm.
+            """
+            try:
+                result = await quotes.propose_guess(guild, message.channel, message.author)
+            except discord.HTTPException:
+                _logger.warning("start_quote_guess: could not post the question", exc_info=True)
+                return "The question could not be posted in this channel."
+            return _QUOTE_RESULTS[result]
+
+        community_group = {"target_agent_mode": "info", "tool_group": "community"}
+        return [
+            StructuredTool.from_function(coroutine=show_hall_of_fame_quote, metadata=community_group),
+            StructuredTool.from_function(coroutine=start_quote_guess, metadata=community_group),
+        ]
+
+
+_QUOTE_RESULTS = {
+    "posted": "Posted a quote from the hall of fame in the channel.",
+    "asked": (
+        "Posted a question with Confirm and Cancel buttons; the round starts only when they press Confirm "
+        "within 3 minutes. Tell them so."
+    ),
+    "off": "The hall of fame is off on this server (an admin can turn it on with /setup).",
+    "unavailable": "The hall of fame is not available right now.",
+    "empty": "There is nothing to show yet: messages in public channels get in with enough ⭐.",
+    "busy": "A quote was just posted here; try again in a few seconds.",
+    "too_few": "The hall of fame needs at least 3 quotes before the game can be played.",
+    "guess_busy": "A round is running or just ended in this channel; try again shortly.",
+    "ask_limit": "Too many rounds on this server are waiting for confirmation; try again later.",
+}
 
 
 _EVENT_PROBLEMS = {
@@ -647,4 +747,6 @@ _EVENT_PROBLEMS = {
     "not_found": "There is no such event here (or they cannot see its channel).",
     "event_gone": "That event was cancelled or no longer exists.",
     "event_started": "That event has already started, so sign-ups are closed.",
+    "not_yours_move": "Only the host or someone with Manage Events can move that event.",
+    "moved_recently": "That event was just moved; it can be moved again in 10 minutes.",
 }
