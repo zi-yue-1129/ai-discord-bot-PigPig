@@ -6,10 +6,19 @@ from collections import OrderedDict
 import discord
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from function import func
+from llm.utils.attachment_processor import strip_turn_markers
 from llm.utils.message_content import (
     QUOTED_TEXT_CHARS, all_embeds, fetch_replied_message, forwarded_text, is_forward,
     media_items, readable_text,
 )
+
+
+_ID_FIELD = re.compile(r"\b(User|Message)ID\s*:", re.IGNORECASE)
+
+
+def _safe_name(name: Any) -> str:
+    """A name that cannot close its place in the history prefix or claim another user's id."""
+    return _ID_FIELD.sub(r"\1ID ", strip_turn_markers(str(name))).replace("\n", " ")
 
 
 def _speaker_label(author: Any, is_own_message: bool) -> str:
@@ -28,8 +37,9 @@ def _speaker_label(author: Any, is_own_message: bool) -> str:
     """
     if is_own_message:
         return author.name
-    display_name = getattr(author, "display_name", None) or author.name
-    label = author.name if display_name == author.name else f"{display_name} ({author.name})"
+    name = _safe_name(author.name)
+    display_name = _safe_name(getattr(author, "display_name", None) or author.name)
+    label = name if display_name == name else f"{display_name} ({name})"
     return f"BOT {label}" if author.bot else label
 
 
@@ -104,7 +114,6 @@ class ShortTermMemoryProvider:
         """
         try:
             from llm.utils.attachment_processor import shrink_content_parts
-            from llm.utils.embed_processor import process_embed
             from addons.settings import attachment_config as _att_cfg
 
             # The bot posts its "..." placeholder before reading the history, and others may
@@ -126,7 +135,8 @@ class ShortTermMemoryProvider:
                 replied = await fetch_replied_message(history[-1])
             quoted = replied if replied is not None and all(m.id != replied.id for m in history) else None
 
-            media = await self._load_media(history + ([quoted] if quoted is not None else []))
+            read = history + ([quoted] if quoted is not None else [])
+            media, embeds = await asyncio.gather(self._load_media(read), self._load_embeds(read))
 
             # Older pictures are compressed harder than newer ones. All pictures of one
             # message (for example the frames of one video) get the same factor.
@@ -170,9 +180,9 @@ class ShortTermMemoryProvider:
                         ref_msg = replied
 
                     if ref_msg:
-                        ref_author = ref_msg.author.name
+                        ref_author = _safe_name(ref_msg.author.name)
                         # Create a brief summary of the referenced content
-                        ref_content = readable_text(ref_msg).replace('\n', ' ')
+                        ref_content = strip_turn_markers(readable_text(ref_msg)).replace('\n', ' ')
                         if len(ref_content) > 50:
                             ref_content = ref_content[:50] + "..."
                         ref_text = f"Replying to @{ref_author}: '{ref_content}' (MessageID:{msg.reference.message_id})"
@@ -190,7 +200,9 @@ class ShortTermMemoryProvider:
                 suffix = "" if is_own_message else f" [{' | '.join(content_suffix)}]"
                 cleaned_content = ""
                 if msg.content:
-                    cleaned_content = re.sub(rf'<@!?{self.bot.user.id}>', '', msg.content).strip()
+                    cleaned_content = strip_turn_markers(
+                        re.sub(rf'<@!?{self.bot.user.id}>', '', msg.content)
+                    ).strip()
                 body = f"<som> {cleaned_content} <eom>" if cleaned_content else "<som> <eom>"
                 content_parts.append({"type": "text", "text": f"[{content_prefix}] {body}{suffix}"})
 
@@ -205,12 +217,12 @@ class ShortTermMemoryProvider:
                     parts = await asyncio.to_thread(shrink_content_parts, parts, factor)
                 content_parts.extend(parts)
 
-                if _att_cfg.embeds.enabled:
-                    for embed in all_embeds(msg):
-                        content_parts.extend(process_embed(embed))
+                content_parts.extend(embeds.get(msg.id, []))
 
                 if quoted is not None and msg.id == answered_id:
-                    content_parts.extend(self._quoted_parts(quoted, media.get(quoted.id, [])))
+                    content_parts.extend(self._quoted_parts(
+                        quoted, media.get(quoted.id, []) + embeds.get(quoted.id, [])
+                    ))
 
                 # Only the bot's own messages are assistant turns. Other bots speak as
                 # participants: as assistant turns the model would take their words as its own.
@@ -228,6 +240,17 @@ class ShortTermMemoryProvider:
         except Exception as e:
             await func.report_error(e)
             return []
+
+    @staticmethod
+    async def _load_embeds(messages: List[Any]) -> Dict[int, List[dict]]:
+        """The content parts of every embed of *messages*, by message id."""
+        from llm.utils.embed_processor import load_embeds
+
+        owners = [(msg.id, embed) for msg in messages for embed in all_embeds(msg)]
+        found: Dict[int, List[dict]] = {}
+        for (msg_id, _), parts in zip(owners, await load_embeds([embed for _, embed in owners])):
+            found.setdefault(msg_id, []).extend(parts)
+        return found
 
     async def _load_media(self, messages: List[Any]) -> Dict[int, List[dict]]:
         """The content parts of every file and sticker of *messages*, by message id (cached)."""
@@ -300,9 +323,7 @@ class ShortTermMemoryProvider:
 
     def _quoted_parts(self, quoted: Any, media: List[dict]) -> List[dict]:
         """The replied-to message in full, for when it is older than the history."""
-        from llm.utils.attachment_processor import shorten_middle, strip_turn_markers
-        from llm.utils.embed_processor import process_embed
-        from addons.settings import attachment_config as _att_cfg
+        from llm.utils.attachment_processor import shorten_middle
 
         is_own = quoted.author.id == self.bot.user.id
         content = strip_turn_markers(quoted.content or "").strip()
@@ -317,8 +338,5 @@ class ShortTermMemoryProvider:
             f"{_speaker_label(quoted.author, is_own)} | UserID:{quoted.author.id} | MessageID:{quoted.id}{when}]\n{text}"
         )}]
         parts.extend(media)
-        if _att_cfg.embeds.enabled:
-            for embed in all_embeds(quoted):
-                parts.extend(process_embed(embed))
         parts.append({"type": "text", "text": "[End of the replied-to message]"})
         return parts
