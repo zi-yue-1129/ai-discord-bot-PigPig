@@ -42,7 +42,7 @@ Everything in the AI's recap is counted only in shareable channels (everyone can
 
 - Message totals (this week and last week), the most talkative members and the talker, night owl and funniest titles count only shareable channels. Activity in private or NSFW channels is neither counted nor rewarded.
 - Busiest channels leave out hidden members' messages.
-- Nothing about music (song of the week, DJ title): the play log does not record where a song was requested, so plays started from a private channel could not be told apart.
+- Nothing about music (song of the week, DJ title): only the weekly post has them.
 - Words and emojis are only kept per channel, not per member, so they are shown only while nobody on the server is hidden.
 - The quote of the week is the only part that is reused (for 10 minutes per server and period, since finding it fetches messages); its author and channel are checked again on every answer.
 

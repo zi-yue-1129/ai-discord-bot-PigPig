@@ -148,7 +148,7 @@ async def read_recap(community: Any, guild: Any, start: datetime, end: datetime,
     when nobody on the server is hidden. The quote of the week (it fetches messages) is reused
     for ``RECAP_CACHE_SECONDS``; everything else is read on every call. Left out: regulars who
     went quiet (their last message may be in a private channel, so the list would tell), and the
-    song of the week and DJ title (the play log does not record where a song was requested).
+    song of the week and DJ title (only the weekly post has them).
     """
     from cogs.community_lib.recap import (
         MAX_WORD_CHARS, TOP_CHANNELS, TOP_EMOJIS, TOP_TALKERS, TOP_WORDS, RecapBuilder, _visible,
