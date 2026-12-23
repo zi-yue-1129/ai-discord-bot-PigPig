@@ -178,6 +178,8 @@ def _build_test_app(owner_payload: dict | None, user_payload: dict | None = None
     fake_bot.guilds = []
     fake_bot.is_ready.return_value = True
     fake_bot.latency = 0.05
+    fake_bot.orchestrator.context_manager.procedural_provider.invalidate = AsyncMock()
+    fake_bot.vector_manager.store.delete_vectors_by_user = AsyncMock(return_value=-1)
     app.state.bot = fake_bot
     app.state.stats_collector = MagicMock()
 

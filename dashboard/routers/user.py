@@ -22,13 +22,20 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from addons.logging import get_logger
+from addons.visibility import can_read
 from dashboard.middleware.permission import get_current_user
+from dashboard.middleware.rate_limit import enforce_api_limit, read_json_limited
+from dashboard.services.bot_caches import forget_member
 from dashboard.services.member_stats import delete_member_stats
 from function import ROOT_DIR
 from llm.memory.source_label import drop_unknown_tags
 
 log = get_logger(server_id="Bot", source=__name__)
-router = APIRouter(prefix="/api/user", tags=["user"])
+router = APIRouter(prefix="/api/user", tags=["user"], dependencies=[Depends(enforce_api_limit)])
+
+# Longest text a member may store by hand in one memory field: it goes into every prompt of the
+# conversations they take part in.
+MAX_MEMORY_CHARS = 4000
 
 _PROCEDURAL_DB = Path(ROOT_DIR) / "data" / "memory" / "procedural.db"
 _EPISODIC_DB   = Path(ROOT_DIR) / "data" / "memory" / "episodic.db"
@@ -158,11 +165,11 @@ async def update_procedural_memory(
         JSON confirming the update with ``detail`` and ``user_id``.
 
     Raises:
-        HTTPException: 400 if unknown fields or no valid fields provided.
+        HTTPException: 400 if unknown fields, no valid fields or a too long text is provided.
         HTTPException: 404 if the memory database or user record is not found.
         HTTPException: 503 if the database operation fails.
     """
-    body: dict = await request.json()
+    body: dict = await read_json_limited(request)
 
     allowed = {"procedural_memory", "user_background"}
     unknown = set(body.keys()) - allowed
@@ -196,6 +203,15 @@ async def update_procedural_memory(
                 "SELECT procedural_memory, user_background FROM users WHERE discord_id = ?", (user_id,)
             )).fetchone()
 
+            for name, text, old in (
+                ("procedural_memory", procedural_memory, stored[0]),
+                ("user_background", user_background, stored[1]),
+            ):
+                # A text the bot itself wrote may be longer; it can still be edited, not extended.
+                limit = max(MAX_MEMORY_CHARS, len(old or ""))
+                if text is not None and len(str(text)) > limit:
+                    raise HTTPException(status_code=400, detail=f"'{name}' may be at most {limit} characters long")
+
             # [source: ...] tags say where a fact was told; a member cannot add one by hand.
             updates = []
             params = []
@@ -218,6 +234,7 @@ async def update_procedural_memory(
         log.error(f"update_procedural_memory failed for {user_id}: {exc}")
         raise HTTPException(status_code=503, detail="Memory database temporarily unavailable")
 
+    await forget_member(request.app.state.bot, user_id, erased=False)
     log.info(f"User {user_id} updated procedural memory")
     return JSONResponse({"detail": "Memory updated", "user_id": user_id})
 
@@ -303,14 +320,15 @@ async def get_episodic_memory(
         # Build mapping for this guild
         name_map = {c.name: str(c.id) for c in guild.channels}
         guild_channel_maps[gid] = name_map
+        # The counts are old: only summarize channels the user can still read today.
+        member = guild.get_member(int(user_id))
         
         try:
             tc = json.loads(row["top_channels"] or "{}")
             for key in tc.keys():
-                if key.isdigit():
-                    all_target_channel_ids.add(key)
-                elif key in name_map:
-                    all_target_channel_ids.add(name_map[key])
+                cid = key if key.isdigit() else name_map.get(key)
+                if cid and can_read(guild.get_channel_or_thread(int(cid)), member):
+                    all_target_channel_ids.add(cid)
         except:
             continue
 
@@ -453,7 +471,7 @@ async def delete_user_memory(
         HTTPException: 400 if confirmation is missing.
         HTTPException: 503 if database operations fail.
     """
-    body: dict[str, Any] = await request.json()
+    body: dict[str, Any] = await read_json_limited(request)
     if not body.get("confirm"):
         raise HTTPException(
             status_code=400,
@@ -476,6 +494,7 @@ async def delete_user_memory(
             raise HTTPException(
                 status_code=503, detail="Failed to delete memory data"
             )
+        await forget_member(request.app.state.bot, user_id, erased=True)
 
     # Delete from stats DB
     stats_db = Path(ROOT_DIR) / "data" / "stats" / "stats.db"

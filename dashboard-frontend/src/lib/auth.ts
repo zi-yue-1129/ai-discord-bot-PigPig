@@ -2,11 +2,19 @@
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
 
+// localStorage, not sessionStorage: on phones Discord may return in a different tab.
+export const OAUTH_STATE_KEY = 'oauth_state';
+
 export async function loginWithDiscord(): Promise<void> {
   const origin = window.location.origin;
   const res = await fetch(`${API_BASE}/auth/discord/authorize-url?origin=${encodeURIComponent(origin)}`);
   const { url } = await res.json() as { url: string };
-  window.location.href = url;
+  // Checked in AuthCallback, so that a link made by someone else cannot log this browser in.
+  const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+  localStorage.setItem(OAUTH_STATE_KEY, state);
+  const target = new URL(url);
+  target.searchParams.set('state', state);
+  window.location.href = target.toString();
 }
 
 export function logout(): void {

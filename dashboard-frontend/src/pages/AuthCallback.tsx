@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { OAUTH_STATE_KEY } from '../lib/auth';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
 
@@ -14,9 +15,13 @@ export default function AuthCallback() {
 
     const params = new URLSearchParams(window.location.search);
     const code = params.get('code');
-    const accessToken = params.get('access_token');
+    const expectedState = localStorage.getItem(OAUTH_STATE_KEY);
+    localStorage.removeItem(OAUTH_STATE_KEY);
 
-    if (code) {
+    if (code && (!expectedState || params.get('state') !== expectedState)) {
+      setError('Login failed: this login was not started in this browser. Please try again.');
+      setTimeout(() => navigate('/login', { replace: true }), 4000);
+    } else if (code) {
       const redirectUri = `${window.location.origin}/callback`;
       // Use plain fetch without credentials to avoid CF bot-management cookie validation (403).
       // The exchange endpoint creates a new session and doesn't need existing cookies.
@@ -44,9 +49,6 @@ export default function AuthCallback() {
           setError(`Login failed (${status}): ${detail}`);
           setTimeout(() => navigate('/login', { replace: true }), 4000);
         });
-    } else if (accessToken) {
-      localStorage.setItem('access_token', accessToken);
-      navigate('/admin', { replace: true });
     } else {
       const stored = localStorage.getItem('access_token');
       navigate(stored ? '/admin' : '/login', { replace: true });

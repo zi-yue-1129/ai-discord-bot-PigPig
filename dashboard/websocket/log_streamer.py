@@ -10,9 +10,19 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 
 from addons.logging import get_logger
 from dashboard.auth.jwt_handler import verify_access_token
+from dashboard.middleware.permission import is_current_guild_admin
 
 log = get_logger(server_id="Bot", source=__name__)
 router = APIRouter()
+
+# A client that does not take a record within this time is dropped, so it cannot hold up the others.
+SEND_TIMEOUT_SECONDS = 5
+
+
+def _update_filter(filters: dict[str, Any], update: Any, key: str) -> None:
+    """Takes over a filter value a client sent; anything but text or null is ignored."""
+    if isinstance(update, dict) and key in update and isinstance(update[key], (str, type(None))):
+        filters[key] = update[key]
 
 
 class LogStreamer:
@@ -49,18 +59,25 @@ class LogStreamer:
         self._buffer.append(record)
         if len(self._buffer) > self.BUFFER_SIZE:
             self._buffer = self._buffer[-self.BUFFER_SIZE:]
-        dead = []
         # Values such as functions (OpenAI request options carry a post_parser) are sent as text.
         msg = json.dumps(record, default=repr)
-        for ws, filters in list(self._clients):
-            if not self._matches(record, filters):
-                continue
-            try:
-                await ws.send_text(msg)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            await self.disconnect(ws)
+        await asyncio.gather(
+            *(self._send_or_drop(ws, msg) for ws, filters in list(self._clients) if self._matches(record, filters))
+        )
+
+    async def _send_or_drop(self, websocket: WebSocket, msg: str) -> None:
+        """Sends one record; a client that fails or stopped reading is unsubscribed and closed."""
+        try:
+            await asyncio.wait_for(websocket.send_text(msg), timeout=SEND_TIMEOUT_SECONDS)
+            return
+        except Exception:
+            await self.disconnect(websocket)
+        try:
+            # Closing lets the page notice and reconnect instead of showing a log that stopped.
+            await asyncio.wait_for(websocket.close(code=1013), timeout=SEND_TIMEOUT_SECONDS)
+        except Exception:
+            # Not logged: every log record is broadcast, so this could feed itself.
+            pass
 
     @staticmethod
     def _matches(record: dict[str, Any], filters: dict[str, Any]) -> bool:
@@ -90,12 +107,7 @@ def may_read_guild_logs(app: Any, payload: dict[str, Any], guild_id: str) -> boo
     if guild_id not in payload.get("admin_guild_ids", []):
         return False
     bot = getattr(getattr(app, "state", None), "bot", None)
-    try:
-        guild = bot.get_guild(int(guild_id))
-        member = guild.get_member(int(payload.get("sub", 0)))
-    except (AttributeError, TypeError, ValueError):
-        return False
-    return member is not None and bool(member.guild_permissions.administrator)
+    return is_current_guild_admin(bot, payload, guild_id)
 
 
 @router.websocket("/ws/admin/logs")
@@ -120,10 +132,8 @@ async def ws_admin_logs(
             data = await websocket.receive_text()
             try:
                 update = json.loads(data)
-                if "guild_id" in update:
-                    filters["guild_id"] = update["guild_id"]
-                if "level" in update:
-                    filters["level"] = update["level"]
+                _update_filter(filters, update, "guild_id")
+                _update_filter(filters, update, "level")
             except (json.JSONDecodeError, TypeError):
                 pass
     except WebSocketDisconnect:
@@ -166,8 +176,7 @@ async def ws_guild_logs(
                 return True
             try:
                 update = json.loads(data)
-                if "level" in update:
-                    filters["level"] = update["level"]
+                _update_filter(filters, update, "level")
             except (json.JSONDecodeError, TypeError):
                 pass
 

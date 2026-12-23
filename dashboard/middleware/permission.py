@@ -103,12 +103,22 @@ def require_guild_access(guild_id: str, user: dict[str, Any]) -> None:
         )
 
 
-def require_guild_admin_access(guild_id: str, user: dict[str, Any]) -> None:
+def is_current_guild_admin(bot: Any, user: dict[str, Any], guild_id: str) -> bool:
+    """Whether the bot sees the token's holder as an administrator of the guild right now."""
+    try:
+        member = bot.get_guild(int(guild_id)).get_member(int(user.get("sub", 0)))
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return member is not None and bool(member.guild_permissions.administrator)
+
+
+def require_guild_admin_access(guild_id: str, user: dict[str, Any], bot: Any) -> None:
     """Verify that the user holds administrator permissions for the specified guild.
 
     Bot Owners have unrestricted access. All other users must have the target
     guild listed in the ``admin_guild_ids`` JWT claim, which is populated only
-    for guilds where they hold Discord administrator permissions.
+    for guilds where they hold Discord administrator permissions, and still be
+    an administrator there now (the claim is up to an hour old).
 
     Use this function (instead of ``require_guild_access``) on any endpoint
     that mutates guild configuration.
@@ -116,6 +126,7 @@ def require_guild_admin_access(guild_id: str, user: dict[str, Any]) -> None:
     Args:
         guild_id: The guild ID being modified.
         user: Decoded JWT payload.
+        bot: The running bot, whose view of the member decides.
 
     Raises:
         HTTPException: 403 if the user does not have admin rights for the guild.
@@ -124,7 +135,7 @@ def require_guild_admin_access(guild_id: str, user: dict[str, Any]) -> None:
         return  # Owner has unrestricted access
 
     admin_guilds = user.get("admin_guild_ids", [])
-    if guild_id not in admin_guilds:
+    if guild_id not in admin_guilds or not is_current_guild_admin(bot, user, guild_id):
         raise HTTPException(
             status_code=403,
             detail=f"Administrator access required for guild {guild_id}",

@@ -12,7 +12,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Request, Response, HTTPException
+from fastapi import APIRouter, Depends, Request, Response, HTTPException
 from fastapi.responses import RedirectResponse, JSONResponse
 
 from addons.logging import get_logger
@@ -27,10 +27,11 @@ from dashboard.auth.jwt_handler import (
     verify_refresh_token_async,
     revoke_refresh_token_async,
 )
+from dashboard.middleware.rate_limit import enforce_api_limit, enforce_auth_limit, read_json_limited
 
 log = get_logger(server_id="Bot", source=__name__)
 
-router = APIRouter(prefix="/auth", tags=["auth"])
+router = APIRouter(prefix="/auth", tags=["auth"], dependencies=[Depends(enforce_api_limit)])
 
 # ── Discord OAuth2 endpoints ──────────────────────────────────────────
 DISCORD_API_BASE = "https://discord.com/api/v10"
@@ -69,7 +70,7 @@ def _get_bot(request: Request):
 
 # ── Routes ────────────────────────────────────────────────────────────
 
-@router.get("/discord/login")
+@router.get("/discord/login", dependencies=[Depends(enforce_auth_limit)])
 async def discord_login(request: Request) -> RedirectResponse:
     """Redirect the user to the Discord OAuth2 authorization page.
 
@@ -106,7 +107,7 @@ async def discord_login(request: Request) -> RedirectResponse:
     return response
 
 
-@router.get("/discord/authorize-url")
+@router.get("/discord/authorize-url", dependencies=[Depends(enforce_auth_limit)])
 async def discord_authorize_url(request: Request) -> JSONResponse:
     """Return the Discord OAuth2 authorization URL as JSON.
 
@@ -165,7 +166,7 @@ async def discord_authorize_url(request: Request) -> JSONResponse:
     return JSONResponse({"url": url})
 
 
-@router.post("/discord/exchange")
+@router.post("/discord/exchange", dependencies=[Depends(enforce_auth_limit)])
 async def discord_exchange(request: Request) -> JSONResponse:
     """Exchange a Discord authorization code for a JWT.
 
@@ -173,8 +174,8 @@ async def discord_exchange(request: Request) -> JSONResponse:
     with ?code=. The browser never visits the backend domain.
     """
     log.info("[discord_exchange] Exchange request initiated")
+    body = await read_json_limited(request)
     try:
-        body = await request.json()
         code: Optional[str] = body.get("code")
         redirect_uri: Optional[str] = body.get("redirect_uri")
         log.info(f"[discord_exchange] Received code={'present' if code else 'missing'}, redirect_uri={redirect_uri}")
@@ -272,7 +273,7 @@ async def discord_exchange(request: Request) -> JSONResponse:
 
 
 
-@router.get("/discord/callback")
+@router.get("/discord/callback", dependencies=[Depends(enforce_auth_limit)])
 async def discord_callback(
     request: Request,
     code: Optional[str] = None,

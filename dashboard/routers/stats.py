@@ -7,13 +7,14 @@ from fastapi.responses import JSONResponse
 
 from addons.logging import get_logger
 from dashboard.middleware.permission import require_owner, get_current_user
+from dashboard.middleware.rate_limit import enforce_api_limit
 
 import aiosqlite
 from pathlib import Path
 from function import ROOT_DIR
 
 log = get_logger(server_id="Bot", source=__name__)
-router = APIRouter(prefix="/api", tags=["stats"])
+router = APIRouter(prefix="/api", tags=["stats"], dependencies=[Depends(enforce_api_limit)])
 
 _PROCEDURAL_DB = Path(ROOT_DIR) / "data" / "memory" / "procedural.db"
 

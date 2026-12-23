@@ -8,6 +8,7 @@ bot's asyncio event loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING
 
 import uvicorn
@@ -143,10 +144,23 @@ async def start_dashboard(bot: "PigPig") -> None:
         access_log=False,
     )
     server = uvicorn.Server(config)
+    # The bot handles Ctrl+C and SIGTERM itself; uvicorn would catch them and only stop the dashboard.
+    server.capture_signals = contextlib.nullcontext
     bot._dashboard_server = server
 
     log.info(f"Dashboard starting on http://{host}:{port}")
-    asyncio.create_task(server.serve())
+    bot._dashboard_task = asyncio.create_task(_serve(server))
+
+
+async def _serve(server: uvicorn.Server) -> None:
+    """Runs the server; when it can't start (port in use), the bot goes on without a dashboard."""
+    try:
+        await server.serve()
+    except SystemExit as exc:
+        # uvicorn exits the process on a failed start, which would end the whole bot.
+        log.error(f"Dashboard could not start (exit code {exc.code}); is its port already in use? The bot runs without it.")
+    except Exception as exc:
+        log.error(f"Dashboard stopped: {type(exc).__name__}: {exc}")
 
 
 async def stop_dashboard(bot: "PigPig") -> None:

@@ -14,6 +14,7 @@ from .language_manager import LanguageManager
 from llm.relevance_judge import judge_relevance
 from addons.tokens import tokens
 from addons.settings import base_config
+from dashboard.services.atomic_json import write_json_atomic
 from function import func
 import asyncio
 
@@ -132,6 +133,8 @@ class ChannelManager(commands.Cog):
         self.tokens = tokens
         # guild_id -> (file mtime, config); re-read only when the file changes (the dashboard writes it too).
         self._config_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        # Guilds whose file cannot be read right now; see load_config.
+        self._unreadable: set = set()
         # (channel_id, user_id) -> when the bot last replied to that user there.
         self._last_reply_at: Dict[Tuple[int, int], float] = {}
         # channel_id -> when the model last judged a message there ("relevant" mode).
@@ -150,12 +153,17 @@ class ChannelManager(commands.Cog):
         return os.path.join(self.data_dir, f"{guild_id}.json")
 
     def load_config(self, guild_id: str) -> Dict[str, Any]:
-        """Load configuration for a specific guild (cached until the file changes)."""
+        """Load configuration for a specific guild (cached until the file changes).
+
+        When the file is damaged the last good configuration stays in use. Without one, the bot
+        stays silent there (an empty whitelist) rather than answering in every channel.
+        """
         config_path = self.get_config_path(guild_id)
         try:
             mtime = os.path.getmtime(config_path)
         except OSError:
             self._config_cache.pop(guild_id, None)
+            self._unreadable.discard(guild_id)
             return self._get_default_config()
 
         cached = self._config_cache.get(guild_id)
@@ -165,8 +173,16 @@ class ChannelManager(commands.Cog):
         try:
             with open(config_path, "r", encoding="utf-8") as f:
                 config = json.load(f)
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-            return self._get_default_config()
+            if not isinstance(config, dict):
+                raise ValueError("not a JSON object")
+        except (ValueError, OSError) as e:
+            if guild_id not in self._unreadable:
+                self._unreadable.add(guild_id)
+                log.error(f"Config file of guild {guild_id} is unreadable: {e}")
+            if cached:
+                return copy.deepcopy(cached[1])
+            return {**self._get_default_config(), "mode": "whitelist"}
+        self._unreadable.discard(guild_id)
         # Ensure necessary keys exist
         config.setdefault("auto_response", {})
         config.setdefault("auto_response_settings", {})
@@ -190,8 +206,10 @@ class ChannelManager(commands.Cog):
         """Save configuration for a specific guild."""
         config_path = self.get_config_path(guild_id)
         try:
-            with open(config_path, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=4, ensure_ascii=False)
+            if guild_id in self._unreadable and guild_id not in self._config_cache:
+                raise ValueError(f"the damaged file {config_path} must be repaired or removed first")
+            write_json_atomic(config_path, config, indent=4)
+            self._unreadable.discard(guild_id)
             self._config_cache[guild_id] = (os.path.getmtime(config_path), copy.deepcopy(config))
         except Exception as e:
             # Report it, then let the command fail instead of telling the user the setting was saved.
@@ -579,7 +597,9 @@ class ChannelManager(commands.Cog):
 
         # 1. Check for a channel-specific mode override
         channel_mode = config.get("channel_modes", {}).get(channel_id)
-        if channel_mode: # e.g., 'story'
+        if channel_mode == "disabled":
+            return False, False, channel_mode
+        if channel_mode and channel_mode != "inherit": # e.g., 'story'
             return True, auto_response_enabled, channel_mode
 
         # 2. If no override, use the server-wide mode

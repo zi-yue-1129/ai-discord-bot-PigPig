@@ -21,11 +21,13 @@ from fastapi import Query
 from addons.logging import get_logger
 from addons.tokens import tokens
 from dashboard.middleware.permission import require_owner
+from dashboard.middleware.rate_limit import enforce_api_limit
+from dashboard.services.bot_caches import forget_member
 from dashboard.services.member_stats import delete_member_stats
 from function import ROOT_DIR
 
 log = get_logger(server_id="Bot", source=__name__)
-router = APIRouter(prefix="/api/admin", tags=["admin"])
+router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(enforce_api_limit)])
 
 _START_TIME = time.time()
 
@@ -213,13 +215,17 @@ async def write_config(
         except OSError as exc:
             log.warning(f"Could not read existing config '{file}.yaml': {exc}, starting fresh")
 
+    _restore_masked(config_data, existing)
     existing.update(config_data)
+    if file == "base":
+        _check_dashboard_section(existing)
 
     try:
         tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
                 yaml.dump(existing, f, default_flow_style=False, allow_unicode=True)
+            _check_loadable(file, tmp_path)
             os.replace(tmp_path, path)
         except Exception:
             try:
@@ -235,21 +241,118 @@ async def write_config(
     return JSONResponse({"detail": f"{file}.yaml updated successfully"})
 
 
+def _check_dashboard_section(config: dict[str, Any]) -> None:
+    """Refuses dashboard settings that would lock everybody out of the dashboard."""
+    section = config.get("dashboard", {})
+    if not isinstance(section, dict):
+        raise HTTPException(status_code=400, detail="'dashboard' must be a mapping")
+    origins = section.get("cors_origins", ["http://localhost:5173"])
+    if (
+        not isinstance(origins, list)
+        or not all(isinstance(origin, str) for origin in origins)
+        # Logins return to the first address when the page's own is not listed.
+        or not (origins and origins[0].startswith(("http://", "https://")))
+    ):
+        raise HTTPException(
+            status_code=400, detail="'dashboard.cors_origins' must start with an address like https://example.com"
+        )
+    port = section.get("port", 8005)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise HTTPException(status_code=400, detail="'dashboard.port' must be a whole number from 1 to 65535")
+
+
+def _check_loadable(file: str, path: str) -> None:
+    """Builds the bot's own config object from a written file, as the next start will.
+
+    Raises:
+        HTTPException: 400 when the bot could not start with this file.
+    """
+    # Imported here because the settings module is replaced wholesale by some dashboard tests.
+    from addons.rate_limiter import RateLimiter
+    from addons.settings import BaseConfig, LLMConfig, MemoryConfig, MusicConfig
+
+    config_class = {"base": BaseConfig, "llm": LLMConfig, "memory": MemoryConfig, "music": MusicConfig}[file]
+    try:
+        config = config_class(path)
+        if file == "base":
+            RateLimiter.from_config(config.rate_limits)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"The bot could not start with this {file}.yaml, so it was not saved: {exc}"
+        ) from exc
+
+
+_MASK = "****"
+
+
+def _is_secret_key(key: Any) -> bool:
+    """Whether a config field holds a secret, judged by its name."""
+    name = str(key).lower().replace("keyword", "")
+    return not name.endswith("_env") and any(kw in name for kw in ("key", "secret", "token", "password"))
+
+
+def _mask(value: str) -> str:
+    """The form of a secret shown on the page; a short one shows nothing of itself."""
+    if not value:
+        return value
+    return value[:4] + _MASK + value[-4:] if len(value) > 8 else _MASK
+
+
+def _restore_masked(new: Any, old: Any, secret: bool = False) -> Any:
+    """Puts the stored secrets back where the page returned their masked form.
+
+    Args:
+        new: The submitted value; mappings and lists are changed in place.
+        old: The stored value at the same place.
+        secret: Whether the value belongs to a secret field.
+
+    Returns:
+        The value to store.
+
+    Raises:
+        HTTPException: 400 when a masked value has no stored secret it stands for.
+    """
+    if isinstance(new, dict):
+        stored = old if isinstance(old, dict) else {}
+        for key, value in new.items():
+            new[key] = _restore_masked(value, stored.get(key), _is_secret_key(key))
+    elif isinstance(new, list):
+        stored = old if isinstance(old, list) else []
+        for i, value in enumerate(new):
+            candidate = stored[i] if i < len(stored) else None
+            if secret and isinstance(value, str) and (len(new) != len(stored) or value != _mask(str(candidate))):
+                # Entries were added, removed or reordered: find the one secret this mask stands for.
+                matches = {s for s in stored if isinstance(s, str) and _mask(s) == value}
+                candidate = matches.pop() if len(matches) == 1 else None
+            new[i] = _restore_masked(value, candidate, secret)
+    elif secret and isinstance(new, str) and _MASK in new:
+        if isinstance(old, str) and new in (old, _mask(old)):
+            return old
+        raise HTTPException(status_code=400, detail="A hidden secret was changed or moved; enter it in full")
+    return new
+
+
 def _mask_secrets(data: Any, depth: int = 0) -> None:
     """Recursively mask values that look like API keys.
 
     Fields ending in ``_env`` hold the name of an environment variable, not a secret, so
     they stay readable (masking them would corrupt the name when the page saves it back).
     """
-    if depth > 10 or not isinstance(data, dict):
+    if depth > 10:
+        return
+    if isinstance(data, list):
+        for item in data:
+            _mask_secrets(item, depth + 1)
+        return
+    if not isinstance(data, dict):
         return
     for key, value in data.items():
-        if isinstance(value, str) and not key.lower().endswith("_env") and any(
-            kw in key.lower() for kw in ("key", "secret", "token", "password")
-        ):
-            if len(value) > 8:
-                data[key] = value[:4] + "****" + value[-4:]
-        elif isinstance(value, dict):
+        if _is_secret_key(key) and isinstance(value, str):
+            data[key] = _mask(value)
+        elif _is_secret_key(key) and isinstance(value, list):
+            data[key] = [_mask(item) if isinstance(item, str) else item for item in value]
+            _mask_secrets(data[key], depth + 1)
+        else:
             _mask_secrets(value, depth + 1)
 
 
@@ -283,19 +386,11 @@ async def execute_update(
     request: Request,
     user: dict = Depends(require_owner),
 ) -> JSONResponse:
-    """Execute a bot update (requires confirmation)."""
-    body = await request.json()
-    if not body.get("confirm"):
-        raise HTTPException(status_code=400, detail="Confirmation required")
-    try:
-        from addons.update import VersionChecker
-        from addons.settings import update_config
-        checker = VersionChecker(update_config.github)
-        result = await checker.perform_update()
-        return JSONResponse({"detail": "Update initiated", "result": result})
-    except Exception as e:
-        log.error(f"Update execution failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    """Refuse to update: only the bot command can run an update."""
+    raise HTTPException(
+        status_code=501,
+        detail="The dashboard cannot run updates. Use the /update_now command in Discord instead.",
+    )
 
 
 # ── User Management (Bot Owner) ───────────────────────────────────────
@@ -544,6 +639,7 @@ async def admin_delete_user_memory(
 
     # Delete vectors from Qdrant (admin-only; affects channel memory continuity)
     bot = request.app.state.bot
+    vectors_failed = False
     vector_manager = getattr(bot, "vector_manager", None)
     if vector_manager and getattr(vector_manager, "store", None):
         try:
@@ -552,12 +648,15 @@ async def admin_delete_user_memory(
             log.info(f"Qdrant vectors deleted for user {user_id}")
         except Exception as exc:
             log.warning(f"Qdrant vector deletion failed for {user_id}: {exc}")
-            deleted["qdrant_vectors"] = 0
+            vectors_failed = True
 
     # What the running bot recalled or cached of this member must go too, not just the stored vectors
-    provider = getattr(getattr(getattr(bot, "orchestrator", None), "context_manager", None), "episodic_provider", None)
-    if provider is not None and user_id.isdigit():
-        provider.forget_user(int(user_id))
+    await forget_member(bot, user_id, erased=True)
+    if vectors_failed:
+        raise HTTPException(
+            status_code=503,
+            detail="The member's profile was deleted, but their conversation memories could not be. Please try again.",
+        )
 
     log.info(f"Admin GDPR deletion for user {user_id} by owner: {deleted}")
     return JSONResponse({"detail": "User memory deleted", "user_id": user_id, "deleted_rows": deleted})
