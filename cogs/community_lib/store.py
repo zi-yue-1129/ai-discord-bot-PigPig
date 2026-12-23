@@ -9,8 +9,10 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
-# How long a read-only opt-out check waits for a locked database before it counts as unreadable.
-OPTOUT_READ_TIMEOUT = 5.0
+# How long a read waits for a locked database before it fails (an opt-out list then counts as unreadable).
+READ_TIMEOUT = 5.0
+# How long a write (or creating the tables) waits.
+WRITE_TIMEOUT = 10.0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS guild_settings (
@@ -255,44 +257,71 @@ class CommunityStore:
 
     def __init__(self, path: Union[str, Path]) -> None:
         self.path = Path(path)
+        # Writes run one at a time; reads never take this lock (see ``_reader``).
         self._lock = threading.Lock()
+        # Guards creating and migrating the file, apart from ``_lock`` so that a read never waits
+        # behind a write that is itself waiting for the database.
+        self._prepare_lock = threading.Lock()
         self._ready = False
+
+    def _connect(self, mode: str, timeout: float) -> sqlite3.Connection:
+        """Opens the existing file (``mode`` "ro" or "rw"); a missing one raises ``sqlite3.Error``."""
+        return sqlite3.connect(f"{self.path.resolve().as_uri()}?mode={mode}", uri=True, timeout=timeout)
+
+    def _prepare(self) -> None:
+        """Creates the folder, the file and the tables (or adds what an older file lacks), once."""
+        if self._ready:
+            return
+        with self._prepare_lock:
+            if self._ready:
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(self.path, timeout=WRITE_TIMEOUT)
+            try:
+                connection.executescript(_SCHEMA)
+                _add_missing_columns(connection)
+                connection.commit()
+                self._ready = True
+            finally:
+                connection.close()
 
     @contextmanager
     def _session(self, create: bool = True) -> Iterator[sqlite3.Connection]:
-        """Yields a connection (folder and tables created the first time) that commits and closes.
+        """Yields a connection for writing (the file is created the first time) that commits and closes.
 
-        With ``create=False`` the file is opened read-write but never created or migrated: a missing
-        file or table raises ``sqlite3.Error`` (for writes that must not bring back a lost database).
+        With ``create=False`` nothing is created or migrated: a missing file or table raises
+        ``sqlite3.Error`` (for writes that must not bring back a lost database). A file lost after the
+        first use is not brought back either way.
         """
-        if not create:
-            with self._lock:
-                uri = f"{self.path.resolve().as_uri()}?mode=rw"
-                connection = sqlite3.connect(uri, uri=True, timeout=10)
-                try:
-                    with connection:
-                        yield connection
-                finally:
-                    connection.close()
-            return
+        if create:
+            self._prepare()
         with self._lock:
-            if not self._ready:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(self.path, timeout=10)
+            connection = self._connect("rw", WRITE_TIMEOUT)
             try:
-                if not self._ready:
-                    connection.executescript(_SCHEMA)
-                    _add_missing_columns(connection)
-                    self._ready = True
                 with connection:
                     yield connection
             finally:
                 connection.close()
 
+    @contextmanager
+    def _reader(self, create: bool = True) -> Iterator[sqlite3.Connection]:
+        """Yields a read-only connection, without the store's lock; see ``_session`` for ``create``.
+
+        A write on a worker thread may hold the lock for as long as it waits for the database, and a
+        read on the event loop must not wait for that.
+        """
+        if create:
+            self._prepare()
+        connection = self._connect("ro", READ_TIMEOUT)
+        try:
+            yield connection
+        finally:
+            connection.close()
+
     # ------------------------------------------------------------ settings
     def get_settings(self, guild_id: int, create: bool = True) -> GuildSettings:
         """Returns a guild's settings (defaults when it has none); see ``_session`` for ``create``."""
-        with self._session(create) as connection:
+        with self._reader(create) as connection:
             row = connection.execute(
                 f"SELECT {', '.join(_COLUMNS)} FROM guild_settings WHERE guild_id = ?", (guild_id,)
             ).fetchone()
@@ -307,14 +336,10 @@ class CommunityStore:
         A slow read there must not make the event loop wait for the lock. Never creates or
         migrates the file: a missing file or table raises ``sqlite3.Error``.
         """
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=OPTOUT_READ_TIMEOUT)
-        try:
+        with self._reader(create=False) as connection:
             row = connection.execute(
                 f"SELECT {', '.join(_COLUMNS)} FROM guild_settings WHERE guild_id = ?", (guild_id,)
             ).fetchone()
-        finally:
-            connection.close()
         if row is None:
             return GuildSettings(guild_id=guild_id)
         values = {name: (bool(value) if name in _BOOL_COLUMNS else value) for name, value in zip(_COLUMNS, row)}
@@ -339,7 +364,7 @@ class CommunityStore:
 
     def guilds_with_daily_jobs(self) -> List[GuildSettings]:
         """Returns the settings of every guild with birthdays, anniversaries or the weekly recap on."""
-        with self._session() as connection:
+        with self._reader() as connection:
             ids = [
                 guild_id
                 for (guild_id,) in connection.execute(
@@ -351,7 +376,7 @@ class CommunityStore:
 
     def guilds_with_playing(self) -> List[GuildSettings]:
         """Returns the settings of every guild with "what everyone is playing" on."""
-        with self._session() as connection:
+        with self._reader() as connection:
             ids = [guild_id for (guild_id,) in connection.execute("SELECT guild_id FROM guild_settings WHERE playing_enabled = 1")]
         return [self.get_settings(guild_id) for guild_id in ids]
 
@@ -377,14 +402,14 @@ class CommunityStore:
 
     def last_playing_post(self, guild_id: int, game_key: str) -> Optional[float]:
         """When the guild last got a post about this game, or None."""
-        with self._session() as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT MAX(posted_at) FROM playing_posts WHERE guild_id = ? AND game_key = ?", (guild_id, game_key)
             ).fetchone()
         return row[0] if row and row[0] is not None else None
 
     def count_playing_posts(self, guild_id: int, since: float) -> int:
-        with self._session() as connection:
+        with self._reader() as connection:
             return int(
                 connection.execute(
                     "SELECT COUNT(*) FROM playing_posts WHERE guild_id = ? AND posted_at >= ?", (guild_id, since)
@@ -393,7 +418,7 @@ class CommunityStore:
 
     def playing_post(self, message_id: int) -> Optional[Dict[str, Any]]:
         """The post with this message, as a dict of its columns, or None."""
-        with self._session() as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT message_id, guild_id, channel_id, game_key, game, posted_at, voice_channel_id,"
                 " room_claimed_at, room_used_at FROM playing_posts WHERE message_id = ?",
@@ -459,7 +484,7 @@ class CommunityStore:
         A claim that was marked used (its room exists) but whose room could not be recorded is
         included: its token is all that is left to find the room by.
         """
-        with self._session() as connection:
+        with self._reader() as connection:
             return connection.execute(
                 "SELECT message_id, room_token, room_claimed_at, room_used_at FROM playing_posts"
                 " WHERE guild_id = ? AND voice_channel_id = -1 AND room_token IS NOT NULL",
@@ -506,14 +531,14 @@ class CommunityStore:
 
     def post_of_temp_voice(self, channel_id: int) -> Optional[int]:
         """The post a recorded room was opened from, or None."""
-        with self._session() as connection:
+        with self._reader() as connection:
             row = connection.execute("SELECT post_message_id FROM temp_voice_rooms WHERE channel_id = ?", (channel_id,)).fetchone()
         return row[0] if row else None
 
     def playing_rooms(self, guild_id: Optional[int] = None) -> List[Tuple[int, int, float]]:
         """``(guild_id, channel_id, claimed_at)`` for every room a post points to."""
         query = "SELECT guild_id, voice_channel_id, COALESCE(room_claimed_at, posted_at) FROM playing_posts WHERE voice_channel_id > 0"
-        with self._session() as connection:
+        with self._reader() as connection:
             if guild_id is None:
                 return connection.execute(query).fetchall()
             return connection.execute(query + " AND guild_id = ?", (guild_id,)).fetchall()
@@ -560,7 +585,7 @@ class CommunityStore:
 
     def temp_voice_for_post(self, post_message_id: int) -> Optional[int]:
         """The recorded room a post opened, or None."""
-        with self._session() as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT channel_id FROM temp_voice_rooms WHERE post_message_id = ?", (post_message_id,)
             ).fetchone()
@@ -568,7 +593,7 @@ class CommunityStore:
 
     def temp_voice_rooms(self, guild_id: Optional[int] = None) -> List[Tuple[int, int, float]]:
         """Returns ``(guild_id, channel_id, created_at)`` for the bot's voice rooms (of one guild, if given)."""
-        with self._session() as connection:
+        with self._reader() as connection:
             if guild_id is None:
                 return connection.execute("SELECT guild_id, channel_id, created_at FROM temp_voice_rooms").fetchall()
             return connection.execute(
@@ -576,7 +601,7 @@ class CommunityStore:
             ).fetchall()
 
     def is_temp_voice(self, channel_id: int) -> bool:
-        with self._session() as connection:
+        with self._reader() as connection:
             return connection.execute("SELECT 1 FROM temp_voice_rooms WHERE channel_id = ?", (channel_id,)).fetchone() is not None
 
     def forget_temp_voice(self, channel_id: int) -> None:
@@ -600,7 +625,7 @@ class CommunityStore:
 
     def get_birthday(self, guild_id: int, user_id: int) -> Optional[Tuple[int, int]]:
         """Returns a member's ``(month, day)`` in one guild, or None."""
-        with self._session() as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT month, day FROM birthdays WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
             ).fetchone()
@@ -609,19 +634,15 @@ class CommunityStore:
     def read_birthday(self, guild_id: int, user_id: int) -> Optional[Tuple[int, int]]:
         """Like ``get_birthday`` but read-only: a missing file or table raises ``sqlite3.Error``
         instead of being created (a new empty file would read as "nobody opted out")."""
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=OPTOUT_READ_TIMEOUT)
-        try:
+        with self._reader(create=False) as connection:
             row = connection.execute(
                 "SELECT month, day FROM birthdays WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
             ).fetchone()
-        finally:
-            connection.close()
         return (row[0], row[1]) if row else None
 
     def birthdays(self, guild_id: int) -> List[Tuple[int, int, int]]:
         """Returns every ``(user_id, month, day)`` saved in a guild."""
-        with self._session() as connection:
+        with self._reader() as connection:
             return connection.execute(
                 "SELECT user_id, month, day FROM birthdays WHERE guild_id = ? ORDER BY month, day", (guild_id,)
             ).fetchall()
@@ -639,7 +660,7 @@ class CommunityStore:
 
     def birthday_proposals_blocked(self, guild_id: int, user_id: int, create: bool = True) -> bool:
         """Whether a member declined a proposed birthday and has not asked for one since."""
-        with self._session(create) as connection:
+        with self._reader(create) as connection:
             row = connection.execute(
                 "SELECT 1 FROM birthday_declines WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
             ).fetchone()
@@ -647,7 +668,7 @@ class CommunityStore:
 
     def has_run(self, guild_id: int, job: str, period: str) -> bool:
         """Whether a job was already marked done for a period (see ``claim_run``)."""
-        with self._session() as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT 1 FROM job_runs WHERE guild_id = ? AND job = ? AND period = ?", (guild_id, job, period)
             ).fetchone()
@@ -678,7 +699,7 @@ class CommunityStore:
 
     def optouts(self, guild_id: int) -> Set[int]:
         """Returns the IDs of a guild's members who opted out."""
-        with self._session() as connection:
+        with self._reader() as connection:
             return {user_id for (user_id,) in connection.execute("SELECT user_id FROM optouts WHERE guild_id = ?", (guild_id,))}
 
     def is_opted_out(self, guild_id: int, user_id: int) -> bool:
@@ -690,12 +711,8 @@ class CommunityStore:
         Never creates or migrates the file: a missing file, a missing ``optouts`` table or a file that is not
         a database raises ``sqlite3.Error`` instead of reading as "nobody opted out".
         """
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=OPTOUT_READ_TIMEOUT)
-        try:
+        with self._reader(create=False) as connection:
             rows = connection.execute("SELECT user_id FROM optouts WHERE guild_id = ?", (guild_id,)).fetchall()
-        finally:
-            connection.close()
         return {user_id for (user_id,) in rows}
 
     # ------------------------------------------------------------ achievements
@@ -715,7 +732,7 @@ class CommunityStore:
 
     def was_checked(self, guild_id: int, user_id: int) -> bool:
         """Whether a member's achievements were checked before (so earlier progress is already recorded)."""
-        with self._session() as connection:
+        with self._reader() as connection:
             row = connection.execute(
                 "SELECT 1 FROM achievement_checked WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
             ).fetchone()
@@ -737,7 +754,7 @@ class CommunityStore:
 
     def game_counts(self, guild_id: int, user_id: int) -> Dict[str, int]:
         """How many finished games of each kind a member scored in."""
-        with self._session() as connection:
+        with self._reader() as connection:
             return dict(connection.execute(
                 "SELECT game, COUNT(*) FROM game_scores WHERE guild_id = ? AND user_id = ? GROUP BY game",
                 (guild_id, user_id),
@@ -745,7 +762,7 @@ class CommunityStore:
 
     def achievements(self, guild_id: int, user_id: int) -> List[Tuple[str, float]]:
         """Returns a member's ``(achievement_id, unlocked_at)`` pairs, oldest first."""
-        with self._session() as connection:
+        with self._reader() as connection:
             return connection.execute(
                 "SELECT achievement_id, unlocked_at FROM user_achievements WHERE guild_id = ? AND user_id = ? "
                 "ORDER BY unlocked_at, achievement_id",
@@ -764,7 +781,7 @@ class CommunityStore:
 
     def titles_of(self, guild_id: int, user_id: int) -> List[str]:
         """Returns the rotating titles a member holds now."""
-        with self._session() as connection:
+        with self._reader() as connection:
             return [
                 title_id
                 for (title_id,) in connection.execute(
@@ -804,19 +821,15 @@ class CommunityStore:
             connection.execute("DELETE FROM quotes WHERE message_id = ?", (message_id,))
 
     def count_quotes_since(self, guild_id: int, since: float) -> int:
-        with self._session() as connection:
+        with self._reader() as connection:
             return int(connection.execute(
                 "SELECT COUNT(*) FROM quotes WHERE guild_id = ? AND added_at >= ?", (guild_id, since)
             ).fetchone()[0])
 
     def _read_quotes(self, where: str, parameters: tuple) -> List[Quote]:
         """Read-only, so it never creates the database; raises ``sqlite3.Error`` when it cannot read."""
-        uri = f"{self.path.resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(uri, uri=True, timeout=OPTOUT_READ_TIMEOUT)
-        try:
+        with self._reader(create=False) as connection:
             rows = connection.execute(f"SELECT {_QUOTE_COLUMNS} FROM quotes WHERE {where}", parameters).fetchall()
-        finally:
-            connection.close()
         return [Quote(*row[:-1], removed=bool(row[-1])) for row in rows]
 
     def read_quote(self, message_id: int) -> Optional[Quote]:
@@ -865,7 +878,7 @@ class CommunityStore:
             args.append(game)
         if public_only:
             query += " AND public = 1"
-        with self._session() as connection:
+        with self._reader() as connection:
             return connection.execute(query + " GROUP BY user_id ORDER BY total DESC, user_id", args).fetchall()
 
     # ------------------------------------------------------------ birthday roles
@@ -883,7 +896,7 @@ class CommunityStore:
         ``given_by_bot`` is False for entries from before the bot checked whether the member
         already had the role; those are dropped without taking the role away.
         """
-        with self._session() as connection:
+        with self._reader() as connection:
             rows = connection.execute(
                 "SELECT guild_id, user_id, role_id, given_by_bot FROM birthday_roles WHERE remove_at <= ?", (now,)
             ).fetchall()
