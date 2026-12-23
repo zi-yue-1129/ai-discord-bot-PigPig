@@ -1,7 +1,9 @@
 """A failed update must restore the code and never touch data/, logs/, configs/ or the backups."""
 import json
 import os
+import sqlite3
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,6 +13,7 @@ import pytest
 from addons.update import manager as manager_module
 from addons.update import security
 from addons.update.manager import UpdateManager
+from cogs.community_lib.store import CommunityStore
 
 PROTECTED = ["configs/", ".env", ".git/", ".gitignore", "data/", "logs/"]
 
@@ -217,3 +220,27 @@ async def test_missing_code_in_backup_is_a_failed_rollback(install: Path) -> Non
 
     assert backups.rollback_to_backup(backup_id) is False
     assert Path("bot.py").read_text() == "old"
+
+
+@pytest.mark.asyncio
+async def test_rollback_preserves_optouts_committed_to_wal(install: Path) -> None:
+    """A legacy main-file backup cannot overwrite current community opt-outs."""
+    community = CommunityStore(Path("data/community.db"))
+    community.set_optout(42, 1, True)
+    backups = security.BackupManager()
+    with closing(sqlite3.connect(community.path, timeout=10)) as connection:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        connection.execute("INSERT INTO optouts (guild_id, user_id) VALUES (42, 2)")
+        connection.commit()
+        assert Path("data/community.db-wal").stat().st_size > 0
+        backup_id = backups.create_backup(["data/community.db"])
+        community.set_optout(42, 3, True)
+
+    saved_db = Path(backups.backup_dir, backup_id, "data/community.db")
+    with closing(sqlite3.connect(saved_db, timeout=10)) as snapshot:
+        saved_optouts = {row[0] for row in snapshot.execute("SELECT user_id FROM optouts WHERE guild_id = 42")}
+        assert 1 in saved_optouts and 3 not in saved_optouts
+    assert community.read_optouts(42) == {1, 2, 3}
+    assert backups.rollback_to_backup(backup_id)
+    assert community.read_optouts(42) == {1, 2, 3}

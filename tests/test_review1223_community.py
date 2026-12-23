@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List
+from unittest.mock import AsyncMock
 
 import aiohttp
 import discord
@@ -110,6 +113,121 @@ async def test_the_event_list_does_not_count_hidden_members(store: EventStore, h
     await EventsCog.list_events.callback(cog, interaction)
 
     assert expected in interaction.sent[0][0]
+
+
+@pytest.mark.asyncio
+async def test_the_event_list_waits_until_the_announcement_is_saved(store: EventStore) -> None:
+    """Only announced events appear in the list, even though pending events reserve quota."""
+    channel = FakeChannel()
+    cog = _events_cog(store, channel)
+    event_id = store.add(GUILD_ID, channel.id, 1, "Pending raid", NOW + 3600, 0, 15, NOW)
+    store.sign_up(event_id, 1, GOING, NOW)
+    interaction = FakeInteraction(5)
+    interaction.channel = channel
+
+    await EventsCog.list_events.callback(cog, interaction)
+
+    assert interaction.sent[0][0] == "none_upcoming|"
+    assert store.upcoming(GUILD_ID, NOW) == []
+    assert store.count_upcoming(GUILD_ID, NOW) == 1
+    store.set_message(event_id, 1234)
+    await EventsCog.list_events.callback(cog, interaction)
+    assert "Pending raid" in interaction.sent[1][0]
+    assert "going=1" in interaction.sent[1][0]
+
+
+@pytest.mark.asyncio
+async def test_an_unannounced_event_cannot_be_joined_by_id(store: EventStore) -> None:
+    """Direct sign-ups must wait until the event has an announcement."""
+    channel = FakeChannel()
+    cog = _events_cog(store, channel)
+    interaction = FakeInteraction(5)
+    interaction.channel = channel
+    interaction.guild.id = GUILD_ID
+    event_id = store.add(GUILD_ID, channel.id, 1, "Pending raid", NOW + 3600, 0, 15, NOW)
+    store.sign_up(event_id, 1, GOING, NOW)
+
+    assert (await cog.answer_for_member(interaction.guild, 5, event_id, GOING))[0] == "not_found"
+    assert store.roster(store.get(event_id)).going == [1]
+    store.set_message(event_id, 1234)
+    problem, _, roster = await cog.answer_for_member(interaction.guild, 5, event_id, GOING)
+    assert problem is None and roster.going == [1, 5]
+
+
+@pytest.mark.asyncio
+async def test_an_unannounced_event_cannot_receive_a_signup_proposal(store: EventStore) -> None:
+    """A guessed event ID cannot produce a confirmation question before announcement."""
+    channel = FakeChannel()
+    cog = _events_cog(store, channel)
+    interaction = FakeInteraction(5)
+    interaction.channel = channel
+    channel.guild = interaction.guild
+    channel.guild.id = GUILD_ID
+    event_id = store.add(GUILD_ID, channel.id, 1, "Pending raid", NOW + 3600, 0, 15, NOW)
+
+    assert await cog.propose_answer(channel, interaction.user, event_id, GOING) == "not_found"
+    assert channel.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_native_creation_recovers_after_the_id_write_fails(
+    store: EventStore, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    """Recover the created Discord entry even if the bot reloads before retrying."""
+    channel = FakeChannel()
+    cog = _events_cog(store, channel)
+    event = _event(store)
+    entries: List[Any] = []
+    create = AsyncMock()
+    bot_user = SimpleNamespace(id=99)
+
+    async def create_entry(**fields: Any) -> Any:
+        """Record the scheduled event created on Discord."""
+        entry = SimpleNamespace(
+            id=777 + len(entries), creator_id=bot_user.id,
+            description=fields["description"], edit=AsyncMock(), delete=AsyncMock(),
+        )
+        entries.append(entry)
+        return entry
+
+    create.side_effect = create_entry
+    guild = SimpleNamespace(
+        id=GUILD_ID, get_channel_or_thread=lambda _: channel,
+        create_scheduled_event=create,
+        fetch_scheduled_events=AsyncMock(side_effect=lambda: list(entries)),
+        fetch_scheduled_event=AsyncMock(side_effect=lambda entry_id: next(e for e in entries if e.id == entry_id)),
+    )
+    cog.bot.user = bot_user
+    cog.bot.get_guild = lambda _: guild
+    cog._sync_enabled = lambda _: True
+    monkeypatch.setattr(events_module, "is_public", lambda _: True)
+    with closing(sqlite3.connect(store.path, timeout=10)) as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_native_id BEFORE UPDATE OF discord_event_id ON events "
+            "WHEN NEW.discord_event_id > 0 BEGIN SELECT RAISE(ABORT, 'write failed'); END"
+        )
+        connection.commit()
+        first_result = (await asyncio.gather(cog.sync_native(event.id), return_exceptions=True))[0]
+        assert create.await_count == 1
+        connection.execute("DROP TRIGGER fail_native_id")
+        connection.commit()
+
+    if cancelled:
+        store.cancel(event.id)
+    reloaded = _events_cog(store, channel)
+    reloaded.bot.user = bot_user
+    reloaded.bot.get_guild = lambda _: guild
+    reloaded._sync_enabled = lambda _: True
+    await reloaded.sync_native(event.id)
+
+    assert create.await_count == 1
+    if cancelled:
+        entries[0].delete.assert_awaited_once()
+        assert store.get(event.id).discord_event_id is None
+    else:
+        assert store.get(event.id).discord_event_id == entries[0].id
+    assert first_result is None
 
 
 def test_the_uncounted_line_exists_in_every_language() -> None:

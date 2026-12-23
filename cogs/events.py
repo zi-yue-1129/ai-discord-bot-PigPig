@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple
@@ -30,7 +30,7 @@ from addons.confirm import ConfirmView, ask, close_late
 from addons.visibility import audience_can_read, can_post, can_read, current_member, is_public
 
 from .community_lib.store import CommunityStore
-from .events_lib.store import CANCELLED, GOING, MAYBE, NATIVE_REMOVED, OPEN, Event, EventStore, Roster
+from .events_lib.store import CANCELLED, GOING, MAYBE, NATIVE_PENDING, NATIVE_REMOVED, OPEN, Event, EventStore, Roster
 from .language_manager import LanguageManager
 
 EVENTS_DB_PATH = "data/events.db"
@@ -61,6 +61,7 @@ RESCHEDULE_NOTICES_PER_HOUR = 3
 NATIVE_DURATION = timedelta(hours=2)
 # How often a cancelled event that could not be taken off that list is tried again.
 NATIVE_RETRY_SECONDS = 600
+NATIVE_REQUEST_TIMEOUT_SECONDS = 30
 # What a Discord call raises when it is refused, or when the network drops.
 _DISCORD_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
 
@@ -364,7 +365,11 @@ class EventsCog(commands.Cog):
 
         The list is seen by the whole server, so only events announced in a public channel
         (see ``addons.visibility.is_public``) are listed, and only while the server has the
-        option on. Nobody is named in the entry. Failures only leave the entry out.
+        option on. Nobody is named in the entry. Interrupted creations are reconciled
+        before another Discord entry can be created.
+
+        Args:
+            event_id: Identifier of the announced event to synchronize.
         """
         async with self._lock(event_id):
             event = self.store.get(event_id)
@@ -379,13 +384,28 @@ class EventsCog(commands.Cog):
                 and self._sync_enabled(event.guild_id) and is_public(channel)
             )
             try:
+                link = f"https://discord.com/channels/{event.guild_id}/{event.channel_id}/{event.message_id}"
+                if event.discord_event_id == NATIVE_PENDING:
+                    # The creation request may have succeeded before SQLite saved its ID.
+                    # Recover the bot's entry by its unique announcement link.
+                    entries = await asyncio.wait_for(
+                        guild.fetch_scheduled_events(), timeout=NATIVE_REQUEST_TIMEOUT_SECONDS
+                    )
+                    entry = next(
+                        (entry for entry in entries
+                         if entry.creator_id == self.bot.user.id and entry.description
+                         and entry.description.endswith(link)),
+                        None,
+                    )
+                    recovered_id = entry.id if entry is not None else None
+                    self.store.set_discord_event(event.id, recovered_id)
+                    event = replace(event, discord_event_id=recovered_id)
                 if not wanted:
                     await self._remove_native(guild, event)
                     return
                 if event.discord_event_id == NATIVE_REMOVED:
                     return
                 start = datetime.fromtimestamp(event.starts_at, timezone.utc)
-                link = f"https://discord.com/channels/{event.guild_id}/{event.channel_id}/{event.message_id}"
                 fields = dict(
                     name=event.title[:100],
                     start_time=start,
@@ -401,12 +421,19 @@ class EventsCog(commands.Cog):
                     except discord.NotFound:
                         self.store.set_discord_event(event.id, NATIVE_REMOVED)
                         return  # an admin removed it: leave it removed
-                entry = await guild.create_scheduled_event(
-                    entity_type=discord.EntityType.external,
-                    privacy_level=discord.PrivacyLevel.guild_only,
-                    **fields,
+                self.store.set_discord_event(event.id, NATIVE_PENDING)
+                entry = await asyncio.wait_for(
+                    guild.create_scheduled_event(
+                        entity_type=discord.EntityType.external,
+                        privacy_level=discord.PrivacyLevel.guild_only,
+                        **fields,
+                    ),
+                    timeout=NATIVE_REQUEST_TIMEOUT_SECONDS,
                 )
                 self.store.set_discord_event(event.id, entry.id)
+            except sqlite3.Error:
+                # The announcement remains valid, and a pending creation can be recovered on the next sync.
+                self.logger.error("events: could not save Discord event state for event %s", event.id, exc_info=True)
             except (*_DISCORD_ERRORS, ValueError):
                 self.logger.warning(f"events: could not list event {event.id} in Discord's events", exc_info=True)
 
@@ -521,7 +548,7 @@ class EventsCog(commands.Cog):
         async with self._lock(event_id):
             # Checked under the lock: a cancel may have finished, or the start passed, while this one waited.
             event = self.store.get(event_id)
-            if event is None or event.status == CANCELLED:
+            if event is None or event.message_id is None or event.status == CANCELLED:
                 return "event_gone", None, None, None
             if event.starts_at <= self._now():
                 return "event_started", None, None, None
@@ -551,7 +578,7 @@ class EventsCog(commands.Cog):
             ``(problem, event, roster after)``; ``problem`` is a response key when nothing was recorded.
         """
         event = self.store.get(event_id)
-        if event is None or event.guild_id != guild.id or event.status == CANCELLED:
+        if event is None or event.message_id is None or event.guild_id != guild.id or event.status == CANCELLED:
             return "not_found", None, None
         channel = guild.get_channel_or_thread(event.channel_id)
 
@@ -580,7 +607,7 @@ class EventsCog(commands.Cog):
         """
         guild = channel.guild
         event = self.store.get(event_id)
-        if event is None or event.guild_id != guild.id or event.status == CANCELLED:
+        if event is None or event.message_id is None or event.guild_id != guild.id or event.status == CANCELLED:
             return "not_found"
         if not can_read(guild.get_channel_or_thread(event.channel_id), member):
             return "not_found"
