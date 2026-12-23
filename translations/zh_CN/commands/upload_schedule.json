@@ -1,6 +1,7 @@
 {
     "responses": {
         "error": "上传日程文件时发生错误。",
-        "success": "日程文件上传成功。"
+        "success": "日程文件上传成功。",
+        "too_large": "行程表文件太大了（上限 {limit} KB）。"
     }
 }

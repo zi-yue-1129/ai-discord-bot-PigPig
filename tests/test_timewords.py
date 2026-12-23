@@ -59,7 +59,7 @@ def test_days_and_clock_times(text: str, moment: datetime) -> None:
     assert parse_time_words(text, NOW) == moment
 
 
-@pytest.mark.parametrize("text", ["", "隨便", "開會", "明天開會", "晚上8點吃藥", "3日", "8分", "99點", "in 2 hours", "8pm"])
+@pytest.mark.parametrize("text", ["", "隨便", "開會", "明天開會", "晚上8點吃藥", "3日間", "8分", "99點", "in 2 hours", "8pm"])
 def test_other_text_is_left_to_the_general_parser(text: str) -> None:
     assert parse_time_words(text, NOW) is None
 

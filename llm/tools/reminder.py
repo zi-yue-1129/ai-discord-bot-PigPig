@@ -228,6 +228,7 @@ class ReminderTools:
                     except ValueError:
                         # Direct-message reminders ("@me") belong to no server, so there is no list to read.
                         hidden_by_guild[reminder.guild_id] = None
+            zone = cog.guild_zone(getattr(answering_guild, "id", None))
             lines = []
             for title, reminders in (
                 ("Pending reminders you set (ID | due | target | text):", pending),
@@ -237,7 +238,7 @@ class ReminderTools:
                     continue
                 lines.append(title)
                 for reminder in reminders:
-                    due = datetime.fromtimestamp(reminder.due_at).strftime("%Y-%m-%d %H:%M")
+                    due = datetime.fromtimestamp(reminder.due_at, zone).strftime("%Y-%m-%d %H:%M")
                     person_id = reminder.target_id if reminder.creator_id == user_id else reminder.creator_id
                     hidden = hidden_by_guild[reminder.guild_id]
                     concealed = hidden is None or hidden_here is None or person_id in hidden or person_id in hidden_here

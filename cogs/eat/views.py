@@ -276,12 +276,12 @@ class EatDetailView(_ExpiringView):
                             responses += token.content
                             if len(responses) >= buffer_size:
                                 responsesall += responses
-                                await safe_edit_message(message_to_edit, responsesall)
+                                await safe_edit_message(message_to_edit, responsesall[:2000])
                                 responses = ""
                     responsesall += responses
                     responsesall = responsesall.strip()
                     if responsesall:
-                        await safe_edit_message(message_to_edit, responsesall)
+                        await safe_edit_message(message_to_edit, responsesall[:2000])
                         success = True
                         break
                     else:
@@ -472,7 +472,7 @@ class EatBrowseView(_ExpiringView):
     @discord.ui.button(label="Previous", emoji="◀️", style=discord.ButtonStyle.secondary, row=1)
     async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         """Go to the previous restaurant result."""
-        self.current_index -= 1
+        self.current_index = max(self.current_index - 1, 0)
         self._rebuild_select()
         self._update_nav_buttons()
         embed = browseEmbed(self.results, self.current_index, lang_manager=self.lang_manager, guild_id=self.guild_id)
@@ -481,7 +481,7 @@ class EatBrowseView(_ExpiringView):
     @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary, row=1)
     async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         """Go to the next restaurant result."""
-        self.current_index += 1
+        self.current_index = min(self.current_index + 1, len(self.results) - 1)
         self._rebuild_select()
         self._update_nav_buttons()
         embed = browseEmbed(self.results, self.current_index, lang_manager=self.lang_manager, guild_id=self.guild_id)
