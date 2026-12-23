@@ -42,11 +42,9 @@ class LogStreamer:
         entry = (websocket, filters or {})
         async with self._lock:
             self._clients.append(entry)
-        for record in self._buffer:
+        for record in list(self._buffer):
             if self._matches(record, filters or {}):
-                try:
-                    await websocket.send_text(json.dumps(record, default=repr))
-                except Exception:
+                if not await self._send_or_drop(websocket, json.dumps(record, default=repr)):
                     break
 
     async def disconnect(self, websocket: WebSocket) -> None:
@@ -65,27 +63,33 @@ class LogStreamer:
             *(self._send_or_drop(ws, msg) for ws, filters in list(self._clients) if self._matches(record, filters))
         )
 
-    async def _send_or_drop(self, websocket: WebSocket, msg: str) -> None:
-        """Sends one record; a client that fails or stopped reading is unsubscribed and closed."""
+    async def _send_or_drop(self, websocket: WebSocket, msg: str) -> bool:
+        """Send one record, returning False when the client must be unsubscribed."""
         try:
             await asyncio.wait_for(websocket.send_text(msg), timeout=SEND_TIMEOUT_SECONDS)
-            return
+            return True
         except Exception:
             await self.disconnect(websocket)
+            # Other clients may continue receiving records once this client is unsubscribed.
+            log.error("Log stream send failed", exc_info=True)
         try:
             # Closing lets the page notice and reconnect instead of showing a log that stopped.
             await asyncio.wait_for(websocket.close(code=1013), timeout=SEND_TIMEOUT_SECONDS)
         except Exception:
-            # Not logged: every log record is broadcast, so this could feed itself.
-            pass
+            # The client is already unsubscribed, so its close failure cannot block others.
+            log.error("Log stream close failed", exc_info=True)
+        return False
 
     @staticmethod
     def _matches(record: dict[str, Any], filters: dict[str, Any]) -> bool:
         """Check if a log record matches client filters."""
         if filters.get("guild_id") and record.get("server_id") != filters["guild_id"]:
             return False
-        if filters.get("level") and record.get("level", "").upper() != filters["level"].upper():
-            return False
+        level = filters.get("level")
+        if isinstance(level, str) and level:
+            record_level = record.get("level")
+            if not isinstance(record_level, str) or record_level.upper() != level.upper():
+                return False
         return True
 
 
@@ -135,11 +139,14 @@ async def ws_admin_logs(
                 _update_filter(filters, update, "guild_id")
                 _update_filter(filters, update, "level")
             except (json.JSONDecodeError, TypeError):
-                pass
+                # Malformed filter messages have no effect on the active subscription.
+                continue
     except WebSocketDisconnect:
         await log_streamer.disconnect(websocket)
     except Exception:
         await log_streamer.disconnect(websocket)
+        # This subscription is gone; other clients may keep receiving records.
+        log.error("Owner log stream failed", exc_info=True)
 
 
 @router.websocket("/ws/guild/{guild_id}/logs")
@@ -178,7 +185,8 @@ async def ws_guild_logs(
                 update = json.loads(data)
                 _update_filter(filters, update, "level")
             except (json.JSONDecodeError, TypeError):
-                pass
+                # Malformed filter messages have no effect on the active subscription.
+                continue
 
     async def watch() -> None:
         """Returns once access has ended. It runs from the start, so a replay that stalls on a client

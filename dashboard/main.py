@@ -26,6 +26,7 @@ from dashboard.routers.user import router as user_router
 from dashboard.routers.stats import router as stats_router
 from dashboard.websocket.log_streamer import router as ws_router
 from dashboard.middleware.rate_limit import limiter, rate_limit_exceeded_handler
+from dashboard.services.frontend_origins import frontend_origins
 from dashboard.services.stats_collector import StatsCollector
 
 if TYPE_CHECKING:
@@ -74,7 +75,7 @@ def create_app(bot: "PigPig") -> FastAPI:
 
     # ── CORS ──────────────────────────────────────────────────────────
     dashboard_cfg = getattr(base_config, "dashboard", {}) or {}
-    cors_origins = dashboard_cfg.get("cors_origins", ["http://localhost:5173"])
+    cors_origins = frontend_origins(dashboard_cfg)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,

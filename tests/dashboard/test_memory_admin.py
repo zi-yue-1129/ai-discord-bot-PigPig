@@ -66,7 +66,7 @@ _stub_module(
 # -- function (ROOT_DIR) ----------------------------------------------------
 _stub_module(
     "function",
-    ROOT_DIR="/tmp/pigpig_test_root",
+    ROOT_DIR=os.path.join(tempfile.gettempdir(), "pigpig_test_root"),
     func=MagicMock(report_error=AsyncMock(return_value=None)),
 )
 

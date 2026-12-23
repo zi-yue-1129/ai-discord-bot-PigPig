@@ -2,7 +2,7 @@
 
 - Login endpoints: ``AUTH_RATE_LIMIT`` per endpoint and client
 - All endpoints: ``API_RATE_LIMIT`` per user (from the JWT sub claim), or per IP without a token
-- ``read_json_limited``: body size cap for endpoints anyone can call
+- ``read_json_limited``: body size cap for JSON writes
 """
 
 from __future__ import annotations
@@ -29,13 +29,10 @@ def _get_user_or_ip(request: Request) -> str:
     """
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
-        try:
-            from dashboard.auth.jwt_handler import verify_access_token
-            payload = verify_access_token(auth_header[7:])
-            if payload and payload.get("sub"):
-                return f"user:{payload['sub']}"
-        except Exception:
-            pass
+        from dashboard.auth.jwt_handler import verify_access_token
+        payload = verify_access_token(auth_header[7:])
+        if payload and payload.get("sub"):
+            return f"user:{payload['sub']}"
     return get_remote_address(request)
 
 
@@ -47,7 +44,7 @@ limiter = Limiter(key_func=_get_user_or_ip)
 AUTH_RATE_LIMIT = "30/minute"
 API_RATE_LIMIT = "300/minute"
 
-# Largest request body accepted from people who are not (yet) known to be administrators.
+# Largest JSON request body accepted by the API.
 MAX_BODY_BYTES = 64 * 1024
 
 
@@ -72,7 +69,7 @@ async def enforce_api_limit(request: Request) -> None:
 
 
 async def read_json_limited(request: Request) -> dict[str, Any]:
-    """Reads a JSON object without ever holding more than ``MAX_BODY_BYTES`` of it.
+    """Read a JSON object while limiting the accumulated body to ``MAX_BODY_BYTES``.
 
     Args:
         request: The current FastAPI request.
@@ -85,9 +82,9 @@ async def read_json_limited(request: Request) -> dict[str, Any]:
     """
     body = bytearray()
     async for chunk in request.stream():
-        body += chunk
-        if len(body) > MAX_BODY_BYTES:
+        if len(body) + len(chunk) > MAX_BODY_BYTES:
             raise HTTPException(status_code=413, detail="Request body too large")
+        body.extend(chunk)
     try:
         data = json.loads(body)
     except (ValueError, RecursionError):

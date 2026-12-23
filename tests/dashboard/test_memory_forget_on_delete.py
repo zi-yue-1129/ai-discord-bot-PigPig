@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, List
+from typing import Any, AsyncIterator, List
 
 import pytest
 
@@ -25,6 +25,10 @@ class _Request:
     async def json(self) -> dict:
         """The confirmation the owner's page sends."""
         return {"confirm": True}
+
+    async def stream(self) -> AsyncIterator[bytes]:
+        """Yield the confirmation body through the bounded request reader."""
+        yield b'{"confirm": true}'
 
 
 def _bot(deleted: List[str]) -> Any:

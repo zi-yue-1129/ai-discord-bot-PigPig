@@ -9,16 +9,21 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import parse_qs, urlsplit
 
+import discord
+import httpx
 import pytest
 import yaml
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from cogs.channel_manager import ChannelManager
 from cogs.memory.db.connection import DatabaseConnection
 from cogs.memory.db.procedural_storage import ProceduralStorage
 from cogs.memory.users.manager import SQLiteUserManager
+from cogs.system_prompt.exceptions import ConfigurationError
+from cogs.system_prompt.manager import SystemPromptManager
 from dashboard.auth import discord_oauth
 from dashboard.middleware import rate_limit
 from dashboard.middleware.permission import get_current_user
@@ -497,3 +502,295 @@ def test_a_client_that_stopped_reading_does_not_hold_up_the_others(monkeypatch: 
         assert [socket for socket, _ in streamer._clients] == [healthy]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("suffix", ["prompt", "prompt/effective", "prompt/modules"])
+def test_a_former_member_cannot_read_server_prompts(guild_dir: Path, suffix: str) -> None:
+    """A membership claim must not expose prompt configuration after leaving."""
+    client = _client(_Bot(in_guild=False), PLAIN)
+    assert client.get(f"/api/guild/{GUILD}/{suffix}").status_code == 403
+
+
+@pytest.mark.parametrize("private_thread", [False, True])
+def test_channel_prompts_require_history_access(guild_dir: Path, private_thread: bool) -> None:
+    """Reject channels without history permission and private threads without membership."""
+    bot = _Bot()
+    channel = bot.get_channel(int(OPEN))
+    channel.type = discord.ChannelType.private_thread if private_thread else discord.ChannelType.text
+    channel.members = []
+    channel.permissions_for = lambda member: SimpleNamespace(
+        read_messages=True, view_channel=True, read_message_history=private_thread, manage_threads=False
+    )
+    client = _client(bot, PLAIN)
+    for suffix in ("prompt", "prompt/modules"):
+        assert client.get(f"/api/guild/{GUILD}/channels/{OPEN}/{suffix}").status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_permission_is_rechecked_after_receiving_body(guild_dir: Path) -> None:
+    """An administrator who loses the role during a slow upload cannot save settings."""
+    bot = _Bot(administrator=True)
+    app = FastAPI()
+    app.state.bot = bot
+
+    async def receive() -> dict[str, Any]:
+        """Revoke administrator as the body arrives."""
+        bot.member.guild_permissions.administrator = False
+        return {"type": "http.request", "body": b'{"channel_mode":"disabled"}', "more_body": False}
+
+    request = Request({"type": "http", "app": app}, receive=receive)
+    with pytest.raises(HTTPException) as denied:
+        await guild.update_channel(GUILD, OPEN, request, ADMIN)
+    assert denied.value.status_code == 403
+    assert not (guild_dir / f"{GUILD}.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("file", "change"),
+    [
+        ("memory", {"short_term_limit": 0}),
+        ("memory", {"short_term_limit": "15"}),
+        ("memory", {"short_term_trim_step": "invalid"}),
+        ("memory", {"procedural_max_cache_size": -1}),
+        ("memory", {"processing_concurrency": -1}),
+        ("memory", {"procedural_data_path": None}),
+        ("base", {"ipc_server": None}),
+        ("base", {"auto_response": ["invalid"]}),
+        ("base", {"dashboard": {"cors_origins": ["https://"]}}),
+    ],
+)
+def test_config_rejects_values_that_fail_after_loading(config_dir: Path, file: str, change: dict) -> None:
+    """Reject settings that load into config objects but fail in startup consumers."""
+    test_a_config_the_bot_could_not_run_with_is_refused(config_dir, file, change)
+
+
+def test_a_nonmapping_yaml_file_cannot_be_replaced(config_dir: Path) -> None:
+    """Keep a damaged settings file intact for recovery."""
+    path = config_dir / "base.yaml"
+    path.write_text("- damaged\n", encoding="utf-8")
+    response = _client(_Bot(), OWNER).put("/api/admin/config/base", json={"config": {"prefix": "!"}})
+    assert response.status_code == 500
+    assert path.read_text(encoding="utf-8") == "- damaged\n"
+
+
+@pytest.mark.parametrize("policy", [{"mode": "whitelist", "whitelist": OPEN}, {"channel_modes": {OPEN: "typo"}}])
+def test_malformed_channel_policy_fails_closed(tmp_path: Path, policy: dict) -> None:
+    """A valid JSON document with a damaged permission policy must not permit replies."""
+    (tmp_path / f"{GUILD}.json").write_text(json.dumps(policy), encoding="utf-8")
+    assert _manager(tmp_path).is_allowed_channel(SimpleNamespace(id=int(OPEN)), GUILD)[0] is False
+
+
+def test_unreadable_file_does_not_look_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An inaccessible configuration must never be replaced with unrestricted defaults."""
+    manager = _manager(tmp_path)
+    monkeypatch.setattr("cogs.channel_manager.os.path.getmtime", MagicMock(side_effect=PermissionError("denied")))
+    assert manager.is_allowed_channel(SimpleNamespace(id=int(OPEN)), GUILD)[0] is False
+
+
+def test_atomic_write_does_not_clobber_another_writers_temporary_file(tmp_path: Path) -> None:
+    """Independent atomic writes must have independent temporary paths."""
+    path = tmp_path / "config.json"
+    other_writer = tmp_path / "config.json.tmp"
+    other_writer.write_text("another writer", encoding="utf-8")
+    write_json_atomic(path, {"mode": "whitelist"})
+    assert other_writer.read_text(encoding="utf-8") == "another writer"
+    assert json.loads(path.read_text(encoding="utf-8")) == {"mode": "whitelist"}
+
+
+def test_prompt_manager_cannot_replace_corrupt_channel_policy(tmp_path: Path) -> None:
+    """The Discord prompt writer shares the dashboard's permission policy file."""
+    path = tmp_path / f"{GUILD}.json"
+    path.write_text('{"mode":', encoding="utf-8")
+    manager = SystemPromptManager.__new__(SystemPromptManager)
+    manager.data_dir = tmp_path
+    manager.logger = MagicMock()
+
+    async def load() -> None:
+        """Read through the real prompt manager in an async context."""
+        manager._load_guild_config(GUILD)
+
+    with pytest.raises(ConfigurationError):
+        asyncio.run(load())
+    assert path.read_text(encoding="utf-8") == '{"mode":'
+
+
+@pytest.mark.parametrize("route", [f"/api/guild/{GUILD}/channels/{OPEN}", f"/api/guild/{GUILD}/prompt", "/api/admin/config/base"])
+def test_privileged_json_writes_also_have_body_limits(guild_dir: Path, config_dir: Path, route: str) -> None:
+    """Apply a body cap to authenticated configuration writes as well as login."""
+    response = _client(_Bot(), OWNER).put(route, json={"config": {"prefix": "x" * 100_000}})
+    assert response.status_code == 413
+
+
+def test_frontend_oauth_exchange_requires_valid_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing, tampered or wrong-origin state is refused before contacting Discord."""
+    client = _client(_Bot())
+    called = MagicMock(side_effect=AssertionError("Discord must not be called"))
+    monkeypatch.setattr(discord_oauth.httpx, "AsyncClient", called)
+    body = {"code": "test-code", "redirect_uri": "http://localhost:5173/callback"}
+    assert client.post("/auth/discord/exchange", json=body).status_code == 400
+    url = client.get("/auth/discord/authorize-url", params={"origin": "http://localhost:5173"}).json()["url"]
+    state = parse_qs(urlsplit(url).query)["state"][0]
+    assert state
+    assert client.post("/auth/discord/exchange", json={**body, "state": state + "x"}).status_code == 400
+    assert client.post("/auth/discord/exchange", json={**body, "state": state, "redirect_uri": "https://elsewhere.invalid/callback"}).status_code == 400
+    called.assert_not_called()
+
+
+def test_frontend_oauth_valid_state_still_exchanges_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A legitimate frontend login still exchanges its code and gets an access token."""
+    client = _client(_Bot())
+    url = client.get("/auth/discord/authorize-url", params={"origin": "http://localhost:5173"}).json()["url"]
+    params = parse_qs(urlsplit(url).query)
+    discord_client = AsyncMock()
+    discord_client.post.return_value = httpx.Response(200, json={"access_token": "discord-test-token"})
+    discord_client.get.side_effect = [httpx.Response(200, json={"id": MEMBER}), httpx.Response(200, json=[{"id": GUILD}])]
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=discord_client)
+    context.__aexit__ = AsyncMock(return_value=None)
+    monkeypatch.setattr(discord_oauth.httpx, "AsyncClient", MagicMock(return_value=context))
+    monkeypatch.setattr(discord_oauth, "create_refresh_token", lambda user_id: "test-refresh-token")
+    response = client.post("/auth/discord/exchange", json={"code": "test-code", "redirect_uri": params["redirect_uri"][0], "state": params["state"][0]})
+    assert response.status_code == 200, response.text
+    assert response.json()["user"]["id"] == MEMBER
+    discord_client.post.assert_awaited_once()
+
+
+def test_empty_cors_origins_uses_the_same_default_for_login_and_cors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Older empty origin lists still allow the default development frontend to log in."""
+    from dashboard import main
+
+    monkeypatch.setattr(discord_oauth.base_config, "dashboard", {"cors_origins": []})
+    from addons.settings import memory_config
+    monkeypatch.setattr(memory_config, "enabled", False)
+    bot = _Bot()
+    bot.stats_collector = None
+    response = TestClient(main.create_app(bot)).get("/auth/discord/authorize-url", headers={"Origin": "http://localhost:5173"})
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert parse_qs(urlsplit(response.json()["url"]).query)["redirect_uri"] == ["http://localhost:5173/callback"]
+
+
+def test_personal_stats_do_not_reveal_revoked_channel_names() -> None:
+    """The user's historic statistics cannot resolve current names of hidden channels."""
+    bot = _Bot()
+    client = _client(bot, PLAIN)
+    client.app.state.stats_collector = SimpleNamespace(get_user_stats=AsyncMock(return_value={
+        "channel_breakdown": [{"guild_id": GUILD, "channel_id": OPEN}, {"guild_id": GUILD, "channel_id": STAFF}]
+    }))
+    response = client.get("/api/user/stats")
+    assert response.status_code == 200
+    assert [entry["channel_name"] for entry in response.json()["channel_breakdown"]] == ["open"]
+
+
+def test_legacy_episodic_channel_names_are_filtered(memory: _Memory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Legacy name-keyed top channel counts must respect current channel visibility too."""
+    path = user._PROCEDURAL_DB
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE user_stats SET top_channels = ?", (json.dumps({"open": 3, "staff-secret": 2}),))
+    monkeypatch.setattr(user, "_EPISODIC_DB", path.parent / "missing.db")
+    response = _client(_Bot(), PLAIN).get("/api/user/memory/episodic")
+    assert response.status_code == 200
+    assert response.json()["records"][0]["top_channels"] == {"open": 3}
+
+
+def test_nonstring_personal_memory_is_refused(memory: _Memory) -> None:
+    """Accept text memory fields only, including when the malformed input is short."""
+    bot = _Bot()
+    memory.attach(bot)
+    response = _client(bot, PLAIN).put("/api/user/memory/procedural", json={"procedural_memory": {"text": "x"}})
+    assert response.status_code == 400
+    assert memory.seen_by_bot().procedural_memory == "SECRET pref"
+
+
+def test_nonstring_log_level_does_not_interrupt_later_logs() -> None:
+    """A malformed record must not crash a broadcast to filtered owner clients."""
+    async def run() -> None:
+        streamer = streamer_module.LogStreamer()
+        socket = _Socket()
+        await streamer.connect(socket, {"level": "INFO"})
+        await streamer.broadcast({"level": 12, "message": "invalid level"})
+        await streamer.broadcast({"level": "INFO", "message": "follow-up"})
+        assert [json.loads(text)["message"] for text in socket.sent] == ["follow-up"]
+
+    asyncio.run(run())
+
+
+def test_a_hidden_category_name_is_not_returned(guild_dir: Path) -> None:
+    """A visible channel may belong to a category whose name is private."""
+    bot = _Bot()
+    bot.get_channel(int(OPEN)).category = bot._channel("1234", "hidden category", False)
+    response = _client(bot, PLAIN).get(f"/api/guild/{GUILD}/channels")
+    assert response.status_code == 200
+    assert response.json()["channels"][0]["category"] is None
+
+
+def test_channel_memory_rechecks_permission_after_database_read(guild_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not return retrieved channel memory if its viewer lost access during the read."""
+    path = guild_dir / "episodic.db"
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE channel_memory_state (channel_id TEXT, last_summary_text TEXT)")
+        connection.execute("INSERT INTO channel_memory_state VALUES (?, ?)", (OPEN, "private summary"))
+    monkeypatch.setattr(guild, "_EPISODIC_DB", path)
+    monkeypatch.setattr(guild, "_PROCEDURAL_DB", guild_dir / "missing.db")
+    bot = _Bot()
+    channel = bot.get_channel(int(OPEN))
+    allowed = SimpleNamespace(view_channel=True, read_messages=True, read_message_history=True)
+    denied = SimpleNamespace(view_channel=False, read_messages=False, read_message_history=False)
+    channel.permissions_for = MagicMock(side_effect=[allowed, denied])
+    response = _client(bot, PLAIN).get(f"/api/guild/{GUILD}/channels/{OPEN}/memory")
+    assert response.status_code == 403
+    assert "private summary" not in response.text
+
+
+def test_prompt_manager_reads_legacy_server_modules(tmp_path: Path) -> None:
+    """Existing dashboard overrides are available to the bot before an administrator edits them."""
+    config = {
+        "system_prompts": {
+            "enabled": True,
+            "modules": {"identity": "legacy identity", "interaction": "legacy interaction"},
+            "server_level": {"modules": {"interaction": "current interaction"}},
+        },
+    }
+    (tmp_path / f"{GUILD}.json").write_text(json.dumps(config), encoding="utf-8")
+    manager = SystemPromptManager.__new__(SystemPromptManager)
+    manager.data_dir = tmp_path
+    manager.logger = MagicMock()
+    loaded = manager._load_guild_config(GUILD)["system_prompts"]
+    assert loaded["server_level"]["modules"] == {"identity": "legacy identity", "interaction": "current interaction"}
+    assert "modules" not in loaded
+
+
+@pytest.mark.parametrize("simple_request", [True, False])
+def test_oauth_exchange_cannot_set_a_session_from_another_origin(
+    monkeypatch: pytest.MonkeyPatch, simple_request: bool
+) -> None:
+    """A foreign website cannot submit its own login state into another browser's session."""
+    client = _client(_Bot())
+    url = client.get("/auth/discord/authorize-url", params={"origin": "http://localhost:5173"}).json()["url"]
+    params = parse_qs(urlsplit(url).query)
+    body = {"code": "test-code", "redirect_uri": params["redirect_uri"][0], "state": params["state"][0]}
+    called = MagicMock(side_effect=AssertionError("Discord must not be called"))
+    monkeypatch.setattr(discord_oauth.httpx, "AsyncClient", called)
+    headers = {"Origin": "https://foreign.invalid"}
+    if simple_request:
+        headers["Content-Type"] = "text/plain"
+        response = client.post("/auth/discord/exchange", content=json.dumps(body), headers=headers)
+    else:
+        response = client.post("/auth/discord/exchange", json=body, headers=headers)
+    assert response.status_code == 403
+    called.assert_not_called()
+
+
+def test_prompt_writer_failed_serialization_preserves_the_policy(tmp_path: Path) -> None:
+    """A failed prompt save reports a configuration error and leaves policy intact."""
+    path = tmp_path / f"{GUILD}.json"
+    policy = {"mode": "whitelist", "whitelist": [OPEN]}
+    path.write_text(json.dumps(policy), encoding="utf-8")
+    manager = SystemPromptManager.__new__(SystemPromptManager)
+    manager.data_dir = tmp_path
+    manager.logger = MagicMock()
+    manager.bot = SimpleNamespace(get_cog=lambda name: None)
+    with pytest.raises(ConfigurationError):
+        manager._save_guild_config(GUILD, {**policy, "system_prompts": {"prompt": object()}})
+    assert json.loads(path.read_text(encoding="utf-8")) == policy
+    assert list(tmp_path.iterdir()) == [path]

@@ -15,6 +15,7 @@ from llm.relevance_judge import judge_relevance
 from addons.tokens import tokens
 from addons.settings import base_config
 from dashboard.services.atomic_json import write_json_atomic
+from dashboard.services.guild_config import validate_guild_config
 from function import func
 import asyncio
 
@@ -157,24 +158,27 @@ class ChannelManager(commands.Cog):
 
         When the file is damaged the last good configuration stays in use. Without one, the bot
         stays silent there (an empty whitelist) rather than answering in every channel.
+
+        Args:
+            guild_id: Discord guild ID.
+
+        Returns:
+            A copy of the current channel configuration.
         """
         config_path = self.get_config_path(guild_id)
-        try:
-            mtime = os.path.getmtime(config_path)
-        except OSError:
-            self._config_cache.pop(guild_id, None)
-            self._unreadable.discard(guild_id)
-            return self._get_default_config()
-
         cached = self._config_cache.get(guild_id)
-        if cached and cached[0] == mtime:
-            return copy.deepcopy(cached[1])
-
         try:
+            try:
+                mtime = os.path.getmtime(config_path)
+            except FileNotFoundError:
+                self._config_cache.pop(guild_id, None)
+                self._unreadable.discard(guild_id)
+                return self._get_default_config()
+            if cached and cached[0] == mtime:
+                return copy.deepcopy(cached[1])
             with open(config_path, "r", encoding="utf-8") as f:
                 config = json.load(f)
-            if not isinstance(config, dict):
-                raise ValueError("not a JSON object")
+            validate_guild_config(config)
         except (ValueError, OSError) as e:
             if guild_id not in self._unreadable:
                 self._unreadable.add(guild_id)
@@ -202,18 +206,26 @@ class ChannelManager(commands.Cog):
             "channel_modes": {} # Per-channel mode overrides
         }
 
-    def save_config(self, guild_id: str, config: Dict[str, Any]):
-        """Save configuration for a specific guild."""
+    def save_config(self, guild_id: str, config: Dict[str, Any]) -> None:
+        """Save a guild's validated configuration atomically.
+
+        Args:
+            guild_id: Discord guild ID.
+            config: Channel configuration to persist.
+
+        Raises:
+            ValueError: The configuration is invalid or the existing file needs repair.
+        """
         config_path = self.get_config_path(guild_id)
         try:
             if guild_id in self._unreadable and guild_id not in self._config_cache:
                 raise ValueError(f"the damaged file {config_path} must be repaired or removed first")
+            validate_guild_config(config)
             write_json_atomic(config_path, config, indent=4)
             self._unreadable.discard(guild_id)
             self._config_cache[guild_id] = (os.path.getmtime(config_path), copy.deepcopy(config))
-        except Exception as e:
-            # Report it, then let the command fail instead of telling the user the setting was saved.
-            asyncio.create_task(func.report_error(e, f"saving config for guild {guild_id}"))
+        except Exception:
+            log.error(f"Failed to save configuration for guild {guild_id}", exc_info=True)
             raise
 
     async def check_admin_permissions(self, interaction: discord.Interaction, *, defer: bool = False) -> bool:
@@ -588,6 +600,10 @@ class ChannelManager(commands.Cog):
         """
         Determine if the bot is allowed to respond in a channel and get its effective mode.
 
+        Args:
+            channel: The channel where the bot would respond.
+            guild_id: Discord guild ID.
+
         Returns:
             A tuple of (is_allowed, auto_response_enabled, effective_mode).
         """
@@ -599,7 +615,7 @@ class ChannelManager(commands.Cog):
         channel_mode = config.get("channel_modes", {}).get(channel_id)
         if channel_mode == "disabled":
             return False, False, channel_mode
-        if channel_mode and channel_mode != "inherit": # e.g., 'story'
+        if channel_mode == "story":
             return True, auto_response_enabled, channel_mode
 
         # 2. If no override, use the server-wide mode

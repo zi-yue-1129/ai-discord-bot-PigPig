@@ -65,16 +65,18 @@ async def user_stats(
             guild = bot.get_guild(int(g_entry["guild_id"]))
             g_entry["guild_name"] = guild.name if guild else f"Unknown ({g_entry['guild_id']})"
 
-        # Resolve channel names
+        # Resolve channel names only while the member can still read the channel.
+        visible_channels = []
         for c_entry in data.get("channel_breakdown", []):
             channel = bot.get_channel(int(c_entry["channel_id"]))
-            if channel:
+            guild = getattr(channel, "guild", None)
+            if guild is None or str(guild.id) != str(c_entry["guild_id"]):
+                continue
+            if can_read(channel, guild.get_member(int(user_id))):
                 c_entry["channel_name"] = channel.name
-                c_entry["guild_name"] = channel.guild.name if hasattr(channel, "guild") else "Unknown"
-            else:
-                c_entry["channel_name"] = f"Unknown ({c_entry['channel_id']})"
-                guild = bot.get_guild(int(c_entry["guild_id"]))
-                c_entry["guild_name"] = guild.name if guild else "Unknown"
+                c_entry["guild_name"] = guild.name
+                visible_channels.append(c_entry)
+        data["channel_breakdown"] = visible_channels
 
         return JSONResponse(data)
     except Exception as e:
@@ -179,6 +181,9 @@ async def update_procedural_memory(
 
     procedural_memory = body.get("procedural_memory")
     user_background = body.get("user_background")
+    for field, value in (("procedural_memory", procedural_memory), ("user_background", user_background)):
+        if value is not None and not isinstance(value, str):
+            raise HTTPException(status_code=400, detail=f"'{field}' must be text")
 
     if procedural_memory is None and user_background is None:
         raise HTTPException(
@@ -211,7 +216,7 @@ async def update_procedural_memory(
                 ):
                     # A text the bot itself wrote may be longer; it can still be edited, not extended.
                     limit = max(MAX_MEMORY_CHARS, len(old or ""))
-                    if text is not None and len(str(text)) > limit:
+                    if text is not None and len(text) > limit:
                         raise HTTPException(status_code=400, detail=f"'{name}' may be at most {limit} characters long")
 
                 # [source: ...] tags say where a fact was told; a member cannot add one by hand.
@@ -219,10 +224,10 @@ async def update_procedural_memory(
                 params = []
                 if procedural_memory is not None:
                     updates.append("procedural_memory = ?")
-                    params.append(drop_unknown_tags(str(procedural_memory), stored[0]))
+                    params.append(drop_unknown_tags(procedural_memory, stored[0]))
                 if user_background is not None:
                     updates.append("user_background = ?")
-                    params.append(drop_unknown_tags(str(user_background), stored[1]))
+                    params.append(drop_unknown_tags(user_background, stored[1]))
 
                 params.append(user_id)
                 await db.execute(
@@ -242,6 +247,47 @@ async def update_procedural_memory(
 
 
 # ── Episodic Memory ───────────────────────────────────────────────────
+
+def _top_channels(row: aiosqlite.Row) -> dict[str, Any]:
+    """Decode historical per-channel counts, omitting an invalid record's counts."""
+    try:
+        counts = json.loads(row["top_channels"] or "{}")
+        if not isinstance(counts, dict):
+            raise ValueError("Top channels must be a JSON object")
+        return counts
+    except (ValueError, TypeError):
+        # The remaining statistics are independent of the damaged channel counts.
+        log.error("Invalid historical top channel counts", exc_info=True)
+        return {}
+
+
+def _readable_channel_ids(guild: Any, user_id: str, counts: dict[str, Any]) -> dict[str, str]:
+    """Resolve historical ID or name keys to currently readable channel IDs.
+
+    Args:
+        guild: Current Discord guild, if still available to the bot.
+        user_id: Discord member ID.
+        counts: Historical channel counts, keyed by IDs or legacy names.
+
+    Returns:
+        Mapping from each readable historical key to its resolved channel ID.
+    """
+    if guild is None:
+        return {}
+    member = guild.get_member(int(user_id))
+    if member is None:
+        return {}
+    readable = {}
+    for key in counts:
+        if key.isdigit():
+            channel = guild.get_channel_or_thread(int(key))
+        else:
+            matches = [channel for channel in guild.channels if channel.name == key]
+            channel = matches[0] if len(matches) == 1 else None
+        if can_read(channel, member):
+            readable[key] = str(channel.id)
+    return readable
+
 
 @router.get("/memory/episodic")
 async def get_episodic_memory(
@@ -266,7 +312,8 @@ async def get_episodic_memory(
         JSON with episodic memory records and pagination info.
     """
     user_id: str = user["sub"]
-    limit = min(limit, 100)
+    limit = max(1, min(limit, 100))
+    offset = max(0, offset)
 
     if not _PROCEDURAL_DB.exists():
         return JSONResponse({"user_id": user_id, "records": [], "total": 0})
@@ -307,32 +354,14 @@ async def get_episodic_memory(
 
     # Enrichment: Fetch episodic memory summaries if episodic db exists
     bot = request.app.state.bot
-    channel_summaries = {}
-    
-    # Pre-fetch all relevant channel IDs across all guilds for this user
-    all_target_channel_ids = set()
-    guild_channel_maps = {} # guild_id -> {name: id}
-
+    channel_summaries: dict[str, str] = {}
+    all_target_channel_ids: set[str] = set()
+    channel_counts = []
     for row in rows:
-        gid = row["guild_id"]
-        guild = bot.get_guild(int(gid))
-        if not guild:
-            continue
-            
-        # Build mapping for this guild
-        name_map = {c.name: str(c.id) for c in guild.channels}
-        guild_channel_maps[gid] = name_map
-        # The counts are old: only summarize channels the user can still read today.
-        member = guild.get_member(int(user_id))
-        
-        try:
-            tc = json.loads(row["top_channels"] or "{}")
-            for key in tc.keys():
-                cid = key if key.isdigit() else name_map.get(key)
-                if cid and can_read(guild.get_channel_or_thread(int(cid)), member):
-                    all_target_channel_ids.add(cid)
-        except:
-            continue
+        counts = _top_channels(row)
+        channel_counts.append(counts)
+        guild = bot.get_guild(int(row["guild_id"]))
+        all_target_channel_ids.update(_readable_channel_ids(guild, user_id, counts).values())
 
     if _EPISODIC_DB.exists() and all_target_channel_ids:
         try:
@@ -346,29 +375,17 @@ async def get_episodic_memory(
                 mrows = await m_cursor.fetchall()
                 for mrow in mrows:
                     channel_summaries[str(mrow["channel_id"])] = mrow["last_summary_text"]
-        except Exception as e:
-            log.warning(f"Failed to fetch episodic enrichment: {e}")
+        except Exception:
+            # The basic activity statistics remain available without summary enrichment.
+            log.error("Failed to fetch episodic enrichment", exc_info=True)
 
     records = []
-    for row in rows:
+    for row, counts in zip(rows, channel_counts):
         gid = row["guild_id"]
-        try:
-            tc = json.loads(row["top_channels"] or "{}")
-        except (json.JSONDecodeError, TypeError):
-            tc = {}
-        
-        # Build memories dict for this guild's top channels.
-        # Keys in top_channels may be either digit channel IDs or channel names,
-        # so resolve both cases to avoid silent empty results.
-        mems = {}
-        name_map = guild_channel_maps.get(gid, {})
-        for ckey in tc.keys():
-            cid = ckey if ckey.isdigit() else name_map.get(ckey)
-            if cid and cid in channel_summaries:
-                mems[ckey] = channel_summaries[cid]
-        
-        # Resolve guild name
         guild = bot.get_guild(int(gid))
+        # Permissions can change while the database query is in progress.
+        readable = _readable_channel_ids(guild, user_id, counts)
+        mems = {key: channel_summaries[cid] for key, cid in readable.items() if cid in channel_summaries}
         guild_name = guild.name if guild else gid
         
         record: dict[str, Any] = {
@@ -384,10 +401,7 @@ async def get_episodic_memory(
             record["active_hours"] = json.loads(row["active_hours"] or "{}")
         except (json.JSONDecodeError, TypeError):
             record["active_hours"] = {}
-        try:
-            record["top_channels"] = tc
-        except:
-            record["top_channels"] = {}
+        record["top_channels"] = {key: counts[key] for key in readable}
         records.append(record)
 
     return JSONResponse({

@@ -5,15 +5,20 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? ''
 // localStorage, not sessionStorage: on phones Discord may return in a different tab.
 export const OAUTH_STATE_KEY = 'oauth_state';
 
+/** Start a Discord login and remember the server's one-time state in this browser. */
 export async function loginWithDiscord(): Promise<void> {
   const origin = window.location.origin;
-  const res = await fetch(`${API_BASE}/auth/discord/authorize-url?origin=${encodeURIComponent(origin)}`);
+  const res = await fetch(`${API_BASE}/auth/discord/authorize-url?origin=${encodeURIComponent(origin)}`, {
+    signal: AbortSignal.timeout(10000),
+    cache: 'no-store',
+  });
+  if (!res.ok) throw new Error(`Discord login could not start (${res.status})`);
   const { url } = await res.json() as { url: string };
-  // Checked in AuthCallback, so that a link made by someone else cannot log this browser in.
-  const state = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
-  localStorage.setItem(OAUTH_STATE_KEY, state);
   const target = new URL(url);
-  target.searchParams.set('state', state);
+  const state = target.searchParams.get('state');
+  if (!state) throw new Error('Discord login did not provide an OAuth state');
+  // AuthCallback checks this state before sending it back to the API.
+  localStorage.setItem(OAUTH_STATE_KEY, state);
   window.location.href = target.toString();
 }
 

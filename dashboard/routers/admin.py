@@ -22,8 +22,9 @@ from addons.logging import get_logger
 from addons.memory_locks import user_memory_lock
 from addons.tokens import tokens
 from dashboard.middleware.permission import require_owner
-from dashboard.middleware.rate_limit import enforce_api_limit
+from dashboard.middleware.rate_limit import enforce_api_limit, read_json_limited
 from dashboard.services.bot_caches import forget_member
+from dashboard.services.frontend_origins import DEFAULT_FRONTEND_ORIGIN, is_http_origin
 from dashboard.services.member_stats import delete_member_stats
 from function import ROOT_DIR
 
@@ -157,7 +158,7 @@ async def write_config(
     """Write/update a YAML configuration file (merge-based: only submitted top-level keys are overwritten)."""
     if file not in _ALLOWED_CONFIGS:
         raise HTTPException(status_code=400, detail=f"Unknown config: {file}")
-    body = await request.json()
+    body = await read_json_limited(request)
     config_data = body.get("config")
     if config_data is None:
         raise HTTPException(status_code=400, detail="Missing 'config' in request body")
@@ -206,15 +207,16 @@ async def write_config(
 
     # Merge: read existing config, overwrite only the submitted top-level keys.
     # This ensures unsubmitted keys (e.g. deeply nested fields not shown in the GUI) are preserved.
-    existing: dict = {}
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                loaded = yaml.safe_load(f)
-                if isinstance(loaded, dict):
-                    existing = loaded
-        except OSError as exc:
-            log.warning(f"Could not read existing config '{file}.yaml': {exc}, starting fresh")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            existing = yaml.safe_load(f)
+        if not isinstance(existing, dict):
+            raise ValueError("Configuration must be a mapping")
+    except FileNotFoundError:
+        existing = {}
+    except (OSError, ValueError, yaml.YAMLError):
+        log.error(f"Could not read existing config '{file}.yaml'", exc_info=True)
+        raise HTTPException(status_code=500, detail="Existing configuration is unreadable; nothing was saved")
 
     _restore_masked(config_data, existing)
     existing.update(config_data)
@@ -225,15 +227,13 @@ async def write_config(
         tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                yaml.dump(existing, f, default_flow_style=False, allow_unicode=True)
+                yaml.safe_dump(existing, f, default_flow_style=False, allow_unicode=True)
+                f.flush()
+                os.fsync(f.fileno())
             _check_loadable(file, tmp_path)
             os.replace(tmp_path, path)
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
     except OSError as exc:
         log.error(f"Failed to write config '{file}.yaml': {exc}")
         raise HTTPException(status_code=500, detail="Failed to write configuration file")
@@ -247,15 +247,14 @@ def _check_dashboard_section(config: dict[str, Any]) -> None:
     section = config.get("dashboard", {})
     if not isinstance(section, dict):
         raise HTTPException(status_code=400, detail="'dashboard' must be a mapping")
-    origins = section.get("cors_origins", ["http://localhost:5173"])
+    origins = section.get("cors_origins", [DEFAULT_FRONTEND_ORIGIN])
     if (
         not isinstance(origins, list)
-        or not all(isinstance(origin, str) for origin in origins)
-        # Logins return to the first address when the page's own is not listed.
-        or not (origins and origins[0].startswith(("http://", "https://")))
+        or not origins
+        or not all(is_http_origin(origin) for origin in origins)
     ):
         raise HTTPException(
-            status_code=400, detail="'dashboard.cors_origins' must start with an address like https://example.com"
+            status_code=400, detail="'dashboard.cors_origins' must contain HTTP(S) origins like https://example.com"
         )
     port = section.get("port", 8005)
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
@@ -277,10 +276,74 @@ def _check_loadable(file: str, path: str) -> None:
         config = config_class(path)
         if file == "base":
             RateLimiter.from_config(config.rate_limits)
+        _check_runtime_settings(file, config)
     except Exception as exc:
         raise HTTPException(
             status_code=400, detail=f"The bot could not start with this {file}.yaml, so it was not saved: {exc}"
         ) from exc
+
+
+def _check_runtime_settings(file: str, config: Any) -> None:
+    """Validate loaded fields consumed directly by startup components.
+
+    The config constructors leave some fields untyped. Check their consumers'
+    constraints without opening databases, starting threads or contacting services.
+
+    Args:
+        file: Name of the configuration file.
+        config: Loaded configuration object.
+
+    Raises:
+        ValueError: A setting cannot be used safely by a startup component.
+    """
+    if file == "base":
+        for field in ("ipc_server", "auto_response", "community", "reminders", "backup"):
+            if not isinstance(getattr(config, field), dict):
+                raise ValueError(f"'{field}' must be a mapping")
+        for field in ("welcome", "birthday", "weekly", "playing", "quotes"):
+            if config.community.get(field) is not None and not isinstance(config.community[field], dict):
+                raise ValueError(f"'community.{field}' must be a mapping")
+        if not isinstance(config.prefix, str) and not (
+            isinstance(config.prefix, list) and all(isinstance(prefix, str) for prefix in config.prefix)
+        ):
+            raise ValueError("'prefix' must be text or a list of strings")
+        if not isinstance(config.dashboard.get("host", "0.0.0.0"), str):
+            raise ValueError("'dashboard.host' must be text")
+        async_logging = config.logging["async"]
+        if int(async_logging["batch_size"]) < 1 or not 0 < float(async_logging["flush_interval"]) < math.inf:
+            raise ValueError("Logging batch size and flush interval must be positive")
+        if not isinstance(config.logging["console"]["level"], str):
+            raise ValueError("Logging level must be text")
+    elif file == "memory":
+        for field in ("short_term_limit", "processing_concurrency", "embedding_dim", "episodic_recent_max"):
+            value = getattr(config, field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"'{field}' must be a positive integer")
+        if config.short_term_trim_step is not None:
+            int(config.short_term_trim_step)
+        if config.procedural_max_cache_size < 0 or config.episodic_max_cache_size < 0:
+            raise ValueError("Memory cache sizes must be non-negative")
+        for field in ("procedural_cache_ttl", "processing_delay"):
+            if not 0 <= getattr(config, field) < math.inf:
+                raise ValueError(f"'{field}' must be finite and non-negative")
+        if not 0 < config.episodic_recent_ttl < math.inf:
+            raise ValueError("'episodic_recent_ttl' must be finite and positive")
+        for field in ("procedural_data_path", "episodic_data_path"):
+            value = getattr(config, field)
+            if not isinstance(value, str) or not value or "\x00" in value:
+                raise ValueError(f"'{field}' must be a nonempty path")
+        if config.provider_options is not None and not isinstance(config.provider_options, dict):
+            raise ValueError("'provider_options' must be a mapping")
+    elif file == "music":
+        for field, value in (
+            ("music_temp_base", config.music_temp_base),
+            ("autoplay.database_path", config.autoplay.database_path),
+            ("library.database_path", config.library.database_path),
+        ):
+            if not isinstance(value, str) or not value or "\x00" in value:
+                raise ValueError(f"'{field}' must be a nonempty path")
+        if not isinstance(config.ffmpeg, dict):
+            raise ValueError("'ffmpeg' must be a mapping")
 
 
 _MASK = "****"
@@ -609,7 +672,7 @@ async def admin_delete_user_memory(
     user: dict = Depends(require_owner),
 ) -> JSONResponse:
     """Delete all memory data for a specific user (Bot Owner only)."""
-    body: dict = await request.json()
+    body: dict = await read_json_limited(request)
     if not body.get("confirm"):
         raise HTTPException(status_code=400, detail="Requires {'confirm': true}")
 

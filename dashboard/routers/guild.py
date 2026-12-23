@@ -27,15 +27,18 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from addons.logging import get_logger
-from addons.visibility import can_view
+from addons.visibility import can_read, can_view
 from dashboard.middleware.permission import (
     get_current_user,
     require_guild_access,
     require_guild_admin_access,
 )
-from dashboard.middleware.rate_limit import enforce_api_limit
+from dashboard.middleware.rate_limit import enforce_api_limit, read_json_limited
 from dashboard.services.atomic_json import write_json_atomic
 from dashboard.services.bot_caches import clear_prompt_cache
+from dashboard.services.guild_config import (
+    CHANNEL_MODES, GUILD_MODES, migrate_server_modules, validate_guild_config,
+)
 from function import ROOT_DIR
 
 log = get_logger(server_id="Bot", source=__name__)
@@ -53,7 +56,13 @@ from addons.settings import memory_config
 def _read_guild_config(guild_id: str) -> dict[str, Any]:
     """Load channel config JSON for a guild; return empty structure on miss."""
     path = _CHANNEL_CONFIG_DIR / f"{guild_id}.json"
-    if not path.exists():
+    try:
+        with path.open(encoding="utf-8") as f:
+            data = json.load(f)
+        validate_guild_config(data)
+        migrate_server_modules(data)
+        return data
+    except FileNotFoundError:
         return {
             "mode": "unrestricted",
             "whitelist": [],
@@ -71,26 +80,21 @@ def _read_guild_config(guild_id: str) -> dict[str, Any]:
             },
             "channel_modes": {},
         }
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            raise ValueError("not a JSON object")
     except (OSError, ValueError) as exc:
         # Never fall back to defaults here: saving them would replace the guild's settings.
         log.error(f"Guild config {path} is unreadable: {exc}")
         raise HTTPException(status_code=500, detail="This server's settings file is damaged; nothing was changed")
-    return data
 
 
 def _write_guild_config(guild_id: str, data: dict[str, Any]) -> None:
     """Persist channel config JSON for a guild."""
+    validate_guild_config(data)
     _CHANNEL_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     path = _CHANNEL_CONFIG_DIR / f"{guild_id}.json"
     write_json_atomic(path, data)
 
 
-def _get_bot(request: Request):
+def _get_bot(request: Request) -> Any:
     """Retrieve bot instance from app state."""
     return request.app.state.bot
 
@@ -98,6 +102,25 @@ def _get_bot(request: Request):
 def _get_stats(request: Request):
     """Retrieve stats collector from app state."""
     return request.app.state.stats_collector
+
+
+def _require_current_guild_access(request: Request, guild_id: str, user: dict[str, Any]) -> None:
+    """Require membership in the guild at the time of the request."""
+    require_guild_access(guild_id, user)
+    if user.get("role") == "owner":
+        return
+    guild = _get_bot(request).get_guild(int(guild_id))
+    if guild is None or guild.get_member(int(user["sub"])) is None:
+        raise HTTPException(status_code=403, detail="No current access to this guild")
+
+
+async def _read_admin_body(request: Request, guild_id: str, user: dict[str, Any]) -> dict[str, Any]:
+    """Read bounded JSON from a guild admin, rechecking the role after the upload."""
+    bot = _get_bot(request)
+    require_guild_admin_access(guild_id, user, bot)
+    body = await read_json_limited(request)
+    require_guild_admin_access(guild_id, user, bot)
+    return body
 
 
 # ── Guild Overview ────────────────────────────────────────────────────
@@ -173,17 +196,20 @@ async def list_channels(
     guild_mode: str = cfg.get("mode", "unrestricted")
 
     visible = guild.text_channels
-    if user.get("role") != "owner":
+    owner = user.get("role") == "owner"
+    member = None
+    if not owner:
         member = guild.get_member(int(user.get("sub", 0)))
         visible = [ch for ch in visible if can_view(ch, member)]
 
     channels = []
     for ch in sorted(visible, key=lambda c: c.position):
         ch_id = str(ch.id)
+        category = ch.category
         channels.append({
             "id": ch_id,
             "name": ch.name,
-            "category": ch.category.name if ch.category else None,
+            "category": category.name if category and (owner or can_view(category, member)) else None,
             "position": ch.position,
             "guild_mode": guild_mode,
             "in_whitelist": ch_id in whitelist,
@@ -197,10 +223,6 @@ async def list_channels(
         "guild_mode": guild_mode,
         "channels": channels,
     })
-
-
-_GUILD_MODES = ("unrestricted", "whitelist", "blacklist")
-_CHANNEL_MODES = ("inherit", "story", "disabled")
 
 
 @router.put("/{guild_id}/channels/{channel_id}")
@@ -228,10 +250,8 @@ async def update_channel(
     Returns:
         JSON confirmation with updated settings.
     """
-    require_guild_admin_access(guild_id, user, _get_bot(request))
-
-    body: dict[str, Any] = await request.json()
-    for field, allowed in (("guild_mode", _GUILD_MODES), ("channel_mode", _CHANNEL_MODES)):
+    body = await _read_admin_body(request, guild_id, user)
+    for field, allowed in (("guild_mode", GUILD_MODES), ("channel_mode", CHANNEL_MODES)):
         if field in body and body[field] not in allowed:
             raise HTTPException(status_code=400, detail=f"{field} must be one of: {', '.join(allowed)}")
     cfg = _read_guild_config(guild_id)
@@ -306,13 +326,9 @@ _CUSTOMIZABLE_MODULES: frozenset[str] = frozenset({
 
 
 def _server_modules(system_prompts: dict[str, Any]) -> dict[str, Any]:
-    """The guild's server-wide module overrides.
-
-    The bot reads ``server_level.modules``. The dashboard used to save them in ``modules``, so
-    overrides still there are included until the next save moves them.
-    """
+    """Return the guild's normalized server-wide module overrides."""
     server_level = system_prompts.get("server_level") or {}
-    return {**(system_prompts.get("modules") or {}), **(server_level.get("modules") or {})}
+    return dict(server_level.get("modules") or {})
 
 
 def _load_yaml_config() -> dict[str, Any]:
@@ -365,6 +381,7 @@ def _read_base_prompt_yaml() -> str:
 @router.get("/{guild_id}/prompt/effective")
 async def get_effective_prompt(
     guild_id: str,
+    request: Request,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> JSONResponse:
     """Return the currently *effective* system prompt for a guild.
@@ -376,12 +393,13 @@ async def get_effective_prompt(
 
     Args:
         guild_id: The target Discord guild ID.
+        request: The request used to verify current guild membership.
         user: Authenticated user payload.
 
     Returns:
         JSON with ``base_prompt`` and ``override`` fields.
     """
-    require_guild_access(guild_id, user)
+    _require_current_guild_access(request, guild_id, user)
 
     cfg = _read_guild_config(guild_id)
     sp = cfg.get("system_prompts", {})
@@ -401,6 +419,7 @@ async def get_effective_prompt(
 @router.get("/{guild_id}/prompt/modules")
 async def list_prompt_modules(
     guild_id: str,
+    request: Request,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> JSONResponse:
     """Return all prompt modules with their base content and any custom overrides.
@@ -410,12 +429,13 @@ async def list_prompt_modules(
 
     Args:
         guild_id: The target Discord guild ID.
+        request: The request used to verify current guild membership.
         user: Authenticated user payload.
 
     Returns:
         JSON with module list, each entry including protection status and content.
     """
-    require_guild_access(guild_id, user)
+    _require_current_guild_access(request, guild_id, user)
 
     yaml_cfg = _load_yaml_config()
     guild_cfg = _read_guild_config(guild_id)
@@ -500,7 +520,7 @@ async def update_prompt_module(
             detail=f"Unknown module '{module_name}'.",
         )
 
-    body: dict[str, Any] = await request.json()
+    body = await _read_admin_body(request, guild_id, user)
     guild_cfg = _read_guild_config(guild_id)
     sp = guild_cfg.setdefault("system_prompts", {
         "enabled": True,
@@ -509,7 +529,6 @@ async def update_prompt_module(
         "permissions": {"allowed_roles": [], "allowed_users": [], "manage_server_prompts": []},
     })
     modules_store: dict[str, Any] = _server_modules(sp)
-    sp.pop("modules", None)
     sp.setdefault("server_level", {})["modules"] = modules_store
 
     if body.get("reset"):
@@ -531,18 +550,20 @@ async def update_prompt_module(
 @router.get("/{guild_id}/prompt")
 async def get_prompt(
     guild_id: str,
+    request: Request,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> JSONResponse:
     """Return the system prompt configuration for a guild.
 
     Args:
         guild_id: The target Discord guild ID.
+        request: The request used to verify current guild membership.
         user: Authenticated user payload.
 
     Returns:
         JSON with prompt enabled flag and server-level prompt text.
     """
-    require_guild_access(guild_id, user)
+    _require_current_guild_access(request, guild_id, user)
 
     cfg = _read_guild_config(guild_id)
     sp = cfg.get("system_prompts", {})
@@ -578,9 +599,7 @@ async def update_prompt(
     Returns:
         JSON confirmation.
     """
-    require_guild_admin_access(guild_id, user, _get_bot(request))
-
-    body: dict[str, Any] = await request.json()
+    body = await _read_admin_body(request, guild_id, user)
     cfg = _read_guild_config(guild_id)
     sp = cfg.setdefault("system_prompts", {})
 
@@ -658,9 +677,7 @@ async def update_channel_prompt(
     Returns:
         JSON confirmation.
     """
-    require_guild_admin_access(guild_id, user, _get_bot(request))
-
-    body: dict[str, Any] = await request.json()
+    body = await _read_admin_body(request, guild_id, user)
     cfg = _read_guild_config(guild_id)
     sp = cfg.setdefault("system_prompts", {
         "enabled": True,
@@ -711,7 +728,7 @@ def _require_channel_access(request: Request, guild_id: str, channel_id: str, us
     if user.get("role") == "owner":
         return channel
     member = channel.guild.get_member(int(user.get("sub", 0)))
-    if member is None or not channel.permissions_for(member).read_messages:
+    if not can_read(channel, member):
         raise HTTPException(status_code=403, detail="No access to this channel")
     return channel
 
@@ -799,6 +816,8 @@ async def get_channel_memory(
             except Exception as exc:
                 log.warning(f"Qdrant episodic fetch failed for channel {channel_id}: {exc}")
 
+    # Database and vector queries may yield while a member's permissions change.
+    _require_channel_access(request, guild_id, channel_id, user)
     return JSONResponse({
         "channel_id": channel_id,
         "summary": summary,
@@ -916,7 +935,7 @@ async def update_channel_prompt_module(
             detail=f"Unknown module '{module_name}'.",
         )
 
-    body: dict[str, Any] = await request.json()
+    body = await _read_admin_body(request, guild_id, user)
     cfg = _read_guild_config(guild_id)
     sp = cfg.setdefault("system_prompts", {
         "enabled": True,
@@ -1188,12 +1207,7 @@ async def update_music_settings(
     guild = _get_music_guild(request, guild_id)
     cog = _get_music_cog(request)
 
-    try:
-        body: Any = await request.json()
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Request body must be JSON")
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    body = await _read_admin_body(request, guild_id, user)
     unknown = set(body) - _MUSIC_EDITABLE_FIELDS
     if unknown:
         raise HTTPException(status_code=400, detail=f"Unknown field(s): {', '.join(sorted(unknown))}")
