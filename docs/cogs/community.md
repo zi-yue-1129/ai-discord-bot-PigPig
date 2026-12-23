@@ -120,7 +120,7 @@ community:
 
 ## Storage
 
-`data/community.db` (SQLite): `guild_settings`, `birthdays` (per server), `job_runs`, `birthday_roles`, `birthday_declines` (members who turned away proposed birthdays), and for the leaderboard cog `optouts`, `user_achievements`, `achievement_checked`, `titles`, plus `playing_posts` (posts of the last two days, for the cooldown, the daily cap and the button) and `temp_voice_rooms` (rooms the bot opened and still has to delete). Columns added later (such as `achievement_mode`) are added to older files on first use.
+`data/community.db` (SQLite in WAL mode; recent changes can be in `community.db-wal`, so never copy, move or restore the `.db` file by itself while the bot runs, see [Backups](../backup.md)): `guild_settings`, `birthdays` (per server), `job_runs`, `birthday_roles`, `birthday_declines` (members who turned away proposed birthdays), and for the leaderboard cog `optouts`, `user_achievements`, `achievement_checked`, `titles`, plus `playing_posts` (posts of the last two days, for the cooldown, the daily cap and the button) and `temp_voice_rooms` (rooms the bot opened and still has to delete). Columns added later (such as `achievement_mode`) are added to older files on first use.
 
 ## Code
 

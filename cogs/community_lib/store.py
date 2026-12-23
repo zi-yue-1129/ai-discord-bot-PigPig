@@ -9,10 +9,16 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
+from addons.logging import get_logger
+
+_logger = get_logger(server_id="Bot", source="community_store")
+
 # How long a read waits for a locked database before it fails (an opt-out list then counts as unreadable).
 READ_TIMEOUT = 5.0
 # How long a write (or creating the tables) waits.
 WRITE_TIMEOUT = 10.0
+# How long switching the file to WAL waits; the store works without it.
+WAL_SWITCH_TIMEOUT = 1.0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS guild_settings (
@@ -278,6 +284,7 @@ class CommunityStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             connection = sqlite3.connect(self.path, timeout=WRITE_TIMEOUT)
             try:
+                _use_wal(connection)
                 connection.executescript(_SCHEMA)
                 _add_missing_columns(connection)
                 connection.commit()
@@ -308,7 +315,8 @@ class CommunityStore:
         """Yields a read-only connection, without the store's lock; see ``_session`` for ``create``.
 
         A write on a worker thread may hold the lock for as long as it waits for the database, and a
-        read on the event loop must not wait for that.
+        read on the event loop must not wait for that. In WAL mode SQLite does not make it wait for a
+        write either: it sees what was last committed.
         """
         if create:
             self._prepare()
@@ -909,6 +917,23 @@ class CommunityStore:
                 "DELETE FROM birthday_roles WHERE guild_id = ? AND user_id = ? AND role_id = ?",
                 (guild_id, user_id, role_id),
             )
+
+
+def _use_wal(connection: sqlite3.Connection) -> None:
+    """Switches the database to WAL (it stays that way), so reads and writes do not wait for each other.
+
+    Where that is not possible (a file system without shared memory, or another connection busy with the
+    file right now) the store works as before, with reads and writes waiting for each other.
+    """
+    connection.execute(f"PRAGMA busy_timeout = {int(WAL_SWITCH_TIMEOUT * 1000)}")
+    try:
+        mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+    except sqlite3.OperationalError as error:
+        mode = str(error)
+    finally:
+        connection.execute(f"PRAGMA busy_timeout = {int(WRITE_TIMEOUT * 1000)}")
+    if mode != "wal":
+        _logger.warning(f"the community database could not be switched to WAL ({mode}); reads may wait for writes")
 
 
 def _add_missing_columns(connection: sqlite3.Connection) -> None:

@@ -237,6 +237,8 @@ def test_a_locked_database_counts_as_unreadable(tmp_path: Any, monkeypatch: pyte
     monkeypatch.setattr(store_module, "READ_TIMEOUT", 0.1)
     holder = sqlite3.connect(path)
     try:
+        # In WAL mode a write never locks readers out; a connection that wants the file to itself does.
+        holder.execute("PRAGMA locking_mode = EXCLUSIVE")
         holder.execute("BEGIN EXCLUSIVE")
         assert hidden_member_ids(_with_store(store), GUILD_ID) is None
     finally:
