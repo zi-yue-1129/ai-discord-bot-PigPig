@@ -14,7 +14,7 @@ def parse_timezone(name: Optional[str]) -> Optional[tzinfo]:
         return None
     try:
         return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
+    except (ZoneInfoNotFoundError, ValueError, OSError):  # OSError: "Asia" is a folder, not a zone
         return None
 
 
