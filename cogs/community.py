@@ -171,10 +171,7 @@ class BirthdayProposalView(discord.ui.View):
         """Ends the proposal unanswered: "birthday_proposal_expired" or "birthday_proposal_replaced"."""
         if not self._finish() or self.message is None:
             return
-        try:
-            await self.message.edit(content=self.cog._t(self.guild_id, key), view=None)
-        except discord.HTTPException:
-            pass
+        await close_late(self.message, self.cog._t(self.guild_id, key))
 
     async def on_timeout(self) -> None:
         # Not answering is not a decline: later proposals are still asked.

@@ -178,10 +178,7 @@ class EventDraftView(discord.ui.View):
         """Ends the draft without making the event: "draft_expired" or "draft_replaced"."""
         if not self.finish() or self.message is None:
             return
-        try:
-            await self.message.edit(content=self.cog._t(self.draft.guild_id, key), view=None)
-        except discord.HTTPException:
-            pass
+        await close_late(self.message, self.cog._t(self.draft.guild_id, key))
 
     async def on_timeout(self) -> None:
         await self.close("draft_expired")
