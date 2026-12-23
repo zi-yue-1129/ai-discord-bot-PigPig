@@ -47,7 +47,7 @@ import asyncio
 import aiohttp
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
-from typing import Optional
+from typing import Any, Optional
 from .language_manager import LanguageManager
 from llm.utils.send_message import safe_edit_message
 from function import func
@@ -79,22 +79,25 @@ class LazyRestaurantProvider:
     """
 
     def __init__(self) -> None:
+        """Initialize the provider lazily and serialize its construction."""
         self._provider = None
         self._lock = asyncio.Lock()
 
-    async def _get(self):
+    async def _get(self) -> Any:
         async with self._lock:
             if self._provider is None:
                 self._provider = await asyncio.to_thread(get_restaurant_provider)
             return self._provider
 
     async def async_search_list(self, keyword: str, lang: str = "zh_TW") -> list:
+        """Search for restaurants using the configured provider."""
         provider = await self._get()
         # The Foursquare provider only has search(), whose results are complete.
         search = getattr(provider, "async_search_list", None) or provider.search
         return await search(keyword, lang=lang)
 
     async def async_fetch_detail(self, url: str, lang: str = "zh_TW") -> dict:
+        """Load additional details for providers that require a second request."""
         fetch = getattr(await self._get(), "async_fetch_detail", None)
         return await fetch(url, lang=lang) if fetch else {}
 
@@ -119,12 +122,13 @@ class InternetSearchCog(commands.Cog):
         """Initialize LanguageManager when the cog is loaded."""
         self.lang_manager = LanguageManager.get_instance(self.bot)
 
-    async def cog_unload(self):
+    async def cog_unload(self) -> None:
         """Close the restaurant provider's HTTP session when the cog is unloaded."""
         try:
             await self.provider.close()
-        except Exception:
-            pass
+        except Exception as error:
+            # The cog must still unload if its browser or HTTP session fails to close.
+            self.logger.error("Failed to close the restaurant provider", exception=error, exc_info=True)
 
     @app_commands.command(
         name="search",
@@ -145,6 +149,17 @@ class InternetSearchCog(commands.Cog):
         Ensures Discord message length limits are respected by splitting long
         markdown outputs into multiple followups.
         """
+        selected_type = type.value if isinstance(type, app_commands.Choice) else (type or "general")
+        guild_id = str(interaction.guild_id) if interaction.guild_id is not None else "0"
+        query = query.strip()
+        if not query and selected_type != "eat":
+            await interaction.response.send_message(
+                self.lang_manager.translate(guild_id, "commands", "internet_search", "errors", "invalid_query")
+                if self.lang_manager else "Please enter a search query.",
+                ephemeral=True,
+            )
+            return
+
         # Each search costs a model or browser request, so it counts like a chat message.
         limiter = getattr(self.bot, "rate_limiter", None)
         retry_after = limiter.hit("chat", interaction.user.id, interaction.guild_id) if limiter else 0
@@ -158,8 +173,6 @@ class InternetSearchCog(commands.Cog):
             return
 
         await interaction.response.defer(thinking=True)
-        selected_type = type.value if isinstance(type, app_commands.Choice) else (type or "general")
-        guild_id = str(interaction.guild_id) if interaction.guild_id is not None else "0"
     
         def _split_markdown(md: str, limit: int = 1900) -> list:
             """Split markdown text into chunks not exceeding `limit` chars."""
@@ -583,7 +596,7 @@ class InternetSearchCog(commands.Cog):
         except discord.HTTPException:
             self.logger.warning("Could not remove the eat loading card", exc_info=True)
 
-    async def eat_search(self, ctx, keyword: str = "_", message_to_edit: discord.Message = None):
+    async def eat_search(self, ctx: Any, keyword: str = "_", message_to_edit: Optional[discord.Message] = None) -> Optional[str]:
         """Food recommendation search using WeightedRecommender and restaurant providers."""
         guild_id = "0"
         if isinstance(ctx, discord.Interaction):
@@ -596,7 +609,7 @@ class InternetSearchCog(commands.Cog):
         if keyword in ("", "_"):
             keywords_list = self.db.getKeywords() or []
             # Blank keywords were stored by earlier versions; they find nothing.
-            keywords = [k[0] for k in keywords_list if k[0] and k[0].strip()]
+            keywords = [k[0].strip() for k in keywords_list if k[0] and k[0].strip() not in ("", "_")]
             if not keywords:
                 return self.lang_manager.translate(
                     guild_id, "commands", "internet_search", "errors", "eat_no_food"

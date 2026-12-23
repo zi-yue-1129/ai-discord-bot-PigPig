@@ -103,7 +103,6 @@ class GifTools(commands.Cog):
                     guild_id, "commands", "gif_tools","api_error", error=response.status_code
                 ) if self.lang_manager else f"Tenor API 回應錯誤: {response.status_code}"
                 self.logger.error(api_error_log)
-                self.logger.debug(f"回應內容: {response.text}")
                 return []
             
         except Exception as e:

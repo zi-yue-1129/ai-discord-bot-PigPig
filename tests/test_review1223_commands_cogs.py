@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,11 +14,12 @@ from addons.rate_limiter import LimitRule, RateLimiter
 from cogs import gif_tools, internet_search, message_menus, summarizer
 from cogs.system_prompt import commands as sp_commands
 from cogs.system_prompt import views as sp_views
-from cogs.system_prompt.exceptions import SystemPromptError
+from cogs.system_prompt import ui as sp_ui
+from cogs.system_prompt.exceptions import ContentTooLongError, SystemPromptError, ValidationError
 from cogs.system_prompt.manager import SystemPromptManager
 from cogs.system_prompt_manager import SystemPromptManagerCog
-from tests.test_message_understanding import _Interaction, _bot, _cog, _model, _msg
-from tests.test_message_understanding import _Channel as _History
+from test_message_understanding import _Interaction, _bot, _cog, _model, _msg
+from test_message_understanding import _Channel as _History
 
 pytestmark = pytest.mark.asyncio
 ERRORS = json.loads(Path("translations/en_US/commands/system_prompt.json").read_text(encoding="utf-8"))["errors"]
@@ -134,6 +136,50 @@ async def test_error_texts_have_their_placeholders_filled(monkeypatch):
     assert interaction.sent == ["❌ Operation failed: boom"]
 
 
+async def test_prompt_error_translations_receive_format_arguments() -> None:
+    """UI and exception translations supply the actual template parameters."""
+    calls = []
+
+    class StrictLanguage:
+        """Format every translation, including those called without arguments."""
+
+        def translate(self, guild_id: str, *keys: str, **kwargs: object) -> str:
+            """Require all placeholders to be supplied by the caller."""
+            calls.append((keys[-1], kwargs))
+            return ERRORS[keys[-1]].format(**kwargs)
+
+    lang = StrictLanguage()
+    assert sp_views._failed(_click(lang), "boom") == "Operation failed: boom"
+    assert str(ValidationError(field="prompt", lang_manager=lang, guild_id="1")) == "Validation failed: prompt"
+    assert str(ContentTooLongError(10, 12, lang_manager=lang, guild_id="1")) == (
+        "Content too long (current 12 characters, max 10 characters)"
+    )
+    assert calls == [("operation_failed", {"error": "boom"}), ("validation_failed", {"error": "prompt"}),
+                     ("content_too_long", {"length": 12, "max": 10})]
+
+
+async def test_modal_errors_supply_translation_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failing modal callback translates the actual error and sends it to the user."""
+    class StrictLanguage:
+        """Format every translation as requested by the caller."""
+
+        def translate(self, guild_id: str, *keys: str, **kwargs: object) -> str:
+            """Require all placeholders to be available."""
+            return ERRORS[keys[-1]].format(**kwargs)
+
+    async def fail(interaction: discord.Interaction, content: str) -> None:
+        raise ValueError("boom")
+
+    async def report(*args: object) -> None:
+        return None
+
+    monkeypatch.setattr(sp_ui.func, "report_error", report)
+    modal = sp_ui.SystemPromptModal(initial_value="hello", callback_func=fail)
+    interaction = _click(StrictLanguage())
+    await modal.on_submit(interaction)
+    assert interaction.sent == ["Error processing request: boom"]
+
+
 async def test_an_unexpected_command_error_is_reported(monkeypatch):
     reported = []
 
@@ -217,7 +263,8 @@ async def test_search_counts_against_the_chat_limit():
     assert len(searches) == 1 and "Try again" in interaction.sent[-1]["content"]
 
 
-async def test_the_tenor_key_is_not_reported(monkeypatch):
+async def test_the_tenor_key_is_not_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Connection errors containing a request URL cannot expose the Tenor key."""
     seen = []
 
     def fail(url, params, timeout):
@@ -231,10 +278,29 @@ async def test_the_tenor_key_is_not_reported(monkeypatch):
     monkeypatch.setattr(gif_tools.func, "report_error", report)
     cog = gif_tools.GifTools.__new__(gif_tools.GifTools)
     cog.tenor_api_key, cog.lang_manager = "SECRETKEY", None
-    note = lambda text, **kwargs: seen.append(str(text))  # noqa: E731
+    def note(text: str, **kwargs: object) -> None:
+        seen.append(str(text))
     cog.logger = SimpleNamespace(info=note, error=note, debug=note)
     assert await cog.search_gif("cat") == []
     assert "ConnectionError" in seen[-1] and "SECRETKEY" not in "".join(seen)
+
+
+async def test_tenor_error_response_cannot_echo_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An HTTP error body may contain credentials from the request URL."""
+    seen = []
+    monkeypatch.setattr(gif_tools.requests, "get", lambda *args, **kwargs: SimpleNamespace(
+        status_code=400, text="invalid key SECRETKEY",
+    ))
+    cog = gif_tools.GifTools.__new__(gif_tools.GifTools)
+    cog.tenor_api_key, cog.lang_manager = "SECRETKEY", None
+
+    def note(text: str, **kwargs: object) -> None:
+        seen.append(text)
+
+    cog.logger = SimpleNamespace(info=note, error=note, debug=note)
+    assert await cog.search_gif("cat") == []
+    assert "400" in "".join(seen)
+    assert "SECRETKEY" not in "".join(seen)
 
 
 def _failing_model(monkeypatch, module):
@@ -247,34 +313,96 @@ def _failing_model(monkeypatch, module):
     monkeypatch.setattr(module, "create_agent", lambda **kwargs: _Agent())
 
 
-async def test_a_summary_that_reached_the_model_is_charged(monkeypatch):
+async def test_a_failed_summary_refunds_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model timeout must return the reservation to the user."""
     _failing_model(monkeypatch, summarizer)
     bot = _bot()
     bot.rate_limiter = RateLimiter({"chat": LimitRule(1, 60)})
     await _cog(bot).summarize_from(_Interaction(_History([_msg(1, "hi", author=2)])), _msg(1))
-    assert bot.rate_limiter.hit("chat", 42) > 0
+    assert bot.rate_limiter.hit("chat", 42) == 0
 
 
-async def test_an_explanation_that_reached_the_model_is_charged(monkeypatch):
+async def test_a_failed_explanation_refunds_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed explanation does not consume a chat use."""
     _failing_model(monkeypatch, message_menus)
     bot = _bot()
     bot.rate_limiter = RateLimiter({"chat": LimitRule(1, 60)})
     cog = message_menus.MessageMenus.__new__(message_menus.MessageMenus)
     cog.bot, cog.lang_manager = bot, None
     await cog.explain_menu(_Interaction(None), _msg(1, "hi", author=2))
-    assert bot.rate_limiter.hit("chat", 42) > 0
+    assert bot.rate_limiter.hit("chat", 42) == 0
 
 
-def _room(blind: bool):
-    permissions = lambda read: discord.Permissions(view_channel=True, read_message_history=read)  # noqa: E731
+def _room(blind: bool) -> SimpleNamespace:
+    def permissions(read: bool) -> discord.Permissions:
+        return discord.Permissions(view_channel=True, read_message_history=read)
+
     members = [SimpleNamespace(bot=False, read=True), SimpleNamespace(bot=False, read=not blind)]
-    guild = SimpleNamespace(members=members, default_role=None)
-    return SimpleNamespace(guild=guild, permissions_for=lambda member: permissions(member.read))
+    guild = SimpleNamespace(members=members, default_role=SimpleNamespace(read=True))
+    overwrites = {object(): discord.PermissionOverwrite(read_message_history=False)} if blind else {}
+    return SimpleNamespace(guild=guild, permissions_for=lambda member: permissions(member.read), overwrites=overwrites)
 
 
-async def test_a_summary_is_private_where_someone_cannot_read_the_history():
+async def test_a_summary_is_private_where_someone_cannot_read_the_history() -> None:
+    """Only channels whose permissions allow history for their audience can publish summaries."""
     assert summarizer._viewers_can_read_history(_room(blind=False))
     assert not summarizer._viewers_can_read_history(_room(blind=True))
+
+
+async def test_public_summary_fails_closed_with_incomplete_member_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """History-denying role overwrites cannot be bypassed by a partial member cache."""
+    _model(monkeypatch, summarizer)
+    channel = _History([_msg(1, "older message", author=2)])
+    channel.guild = SimpleNamespace(default_role=object(), members=[])
+    channel.permissions_for = lambda member: discord.Permissions(view_channel=True, read_message_history=True)
+    channel.overwrites = {object(): discord.PermissionOverwrite(read_message_history=False)}
+    interaction = _Interaction(channel)
+    await summarizer.SummarizerCog.summarize.callback(_cog(_bot()), interaction)
+    assert interaction.sent and all(reply["ephemeral"] for reply in interaction.sent)
+
+
+async def test_explanation_inlines_embed_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Embed images must go through the bounded downloader before model invocation."""
+    from llm.utils import embed_processor
+    given = _model(monkeypatch, message_menus, "description")
+    inline = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}}
+    urls = []
+
+    async def fetch(url: str, **kwargs: object) -> bytes:
+        urls.append(url)
+        return b"image"
+
+    async def picture(data: bytes) -> dict:
+        assert data == b"image"
+        return inline
+
+    monkeypatch.setattr(embed_processor, "fetch_public", fetch)
+    monkeypatch.setattr(embed_processor, "picture_part", picture)
+    monkeypatch.setattr(embed_processor, "_picture_cache", OrderedDict())
+    embed = discord.Embed(title="Picture").set_image(url="https://example.com/embed.png")
+    cog = message_menus.MessageMenus(_bot())
+    await cog.explain_menu(_Interaction(None), _msg(1, "hi", embeds=[embed]))
+    assert urls == ["https://example.com/embed.png"]
+    assert inline in given[0].content
+
+
+@pytest.mark.parametrize("kind", ["general", "youtube"])
+async def test_blank_search_is_rejected_before_charging(kind: str) -> None:
+    """Empty general and YouTube searches cannot invoke their providers or cost quota."""
+    searches = []
+
+    async def run(**kwargs: object) -> str:
+        searches.append(kwargs)
+        return "ok"
+
+    cog = internet_search.InternetSearchCog.__new__(internet_search.InternetSearchCog)
+    cog.bot = SimpleNamespace(rate_limiter=RateLimiter({"chat": LimitRule(1, 60)}))
+    cog.lang_manager, cog.internet_search = None, run
+    interaction = _Interaction(None)
+    await internet_search.InternetSearchCog.search_command.callback(cog, interaction, kind, "  ")
+    assert searches == []
+    assert interaction.sent[0]["ephemeral"]
+    assert cog.bot.rate_limiter.hit("chat", 42) == 0
 
 
 async def test_a_failed_reminder_form_says_so(monkeypatch):
@@ -292,3 +420,16 @@ async def test_a_failed_reminder_form_says_so(monkeypatch):
     interaction = SimpleNamespace(response=SimpleNamespace(is_done=lambda: True), edit_original_response=edit)
     await modal.on_error(interaction, RuntimeError("x"))
     assert edits and "error" in edits[0]
+
+
+async def test_reminder_error_is_delivered_even_if_reporting_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A broken error reporter cannot prevent the user-facing modal error."""
+    async def report(*args: object) -> None:
+        raise RuntimeError("reporting failed")
+
+    monkeypatch.setattr(message_menus.func, "report_error", report)
+    modal = message_menus.RemindModal.__new__(message_menus.RemindModal)
+    modal.cog, modal.guild_id = SimpleNamespace(lang_manager=None), "1"
+    interaction = _click()
+    await modal.on_error(interaction, RuntimeError("x"))
+    assert interaction.sent and "error" in interaction.sent[0]

@@ -28,11 +28,11 @@ def _failed(interaction: discord.Interaction, error: object = None) -> str:
     """The "operation failed" text of the guild's language, with the error in it (or a generic reason)."""
     if error is None:
         error = _ti(interaction, "commands", "system_prompt", "errors", "unknown_error", fallback="unknown error")
-    text = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed: {error}")
-    return text.replace("{error}", str(error))
+    return _ti(interaction, "commands", "system_prompt", "errors", "operation_failed",
+               fallback="Operation failed: {error}", error=str(error))
 
 
-def _ti(interaction: discord.Interaction, *keys: str, fallback: str = "") -> str:
+def _ti(interaction: discord.Interaction, *keys: str, fallback: str = "", **kwargs: Any) -> str:
     """Translate a key using the guild language from an interaction context.
 
     Falls back to ``fallback`` (or the last key segment) when LanguageManager
@@ -42,10 +42,14 @@ def _ti(interaction: discord.Interaction, *keys: str, fallback: str = "") -> str
     try:
         lm = interaction.client.get_cog("LanguageManager") if interaction.client else None
         if lm:
-            return lm.translate(guild_id, *keys)
-    except Exception:
-        pass
-    return fallback or (keys[-1] if keys else "")
+            return lm.translate(guild_id, *keys, **kwargs)
+    except Exception as error:
+        # The user can still receive the supplied fallback when translation fails.
+        get_logger(source=__name__, server_id=guild_id).error(
+            "Could not translate prompt view text", exception=error, exc_info=True,
+        )
+    text = fallback or (keys[-1] if keys else "")
+    return text.format(**kwargs) if kwargs else text
 
 
 class LocalizedView(discord.ui.View):

@@ -19,6 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+"""Evaluate user math expressions with bounded, isolated SymPy workers."""
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -47,12 +48,14 @@ NUMBER_TYPE_NAMES = ('Integer', 'Float', 'Rational')
 
 CALC_TIMEOUT_SECONDS = 2.0
 WORKER_START_TIMEOUT_SECONDS = 20.0  # importing SymPy on a busy host
+WORKER_STOP_TIMEOUT_SECONDS = 5.0
 MAX_WORKERS = 2
 
 # Runs in its own process. One big-integer power holds the GIL until it is done, so inside the bot
 # neither a timeout nor the watchdog thread could stop it; a process can always be killed.
 _WORKER_SOURCE = """
-import json, sys
+import json, logging, sys
+from typing import Any
 import sympy
 from sympy.core.function import AppliedUndef
 from sympy.parsing.sympy_parser import (
@@ -62,23 +65,26 @@ from sympy.parsing.sympy_parser import (
 request = json.loads(sys.stdin.readline())
 try:
     import resource
+except ImportError:
+    print('OS resource limits are unavailable; using the parent process timeout.', file=sys.stderr)
+else:
     used = resource.getrusage(resource.RUSAGE_SELF)
     cpu = int(used.ru_utime + used.ru_stime) + int(request['cpu_seconds']) + 1
     resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
     resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
-except Exception:
-    pass  # not available on this system: the bot still kills the process after the timeout
 print('ready', flush=True)
 
 names = {name: getattr(sympy, name) for name in request['names']}
 names['e'] = sympy.E
 
-def supported(value):
+def supported(value: Any) -> bool:
+    '''Check whether the parsed expression has a numeric value.'''
     if isinstance(value, (list, tuple, set)):
         return all(supported(item) for item in value)
     return isinstance(value, sympy.Basic) and not value.free_symbols and not value.has(AppliedUndef)
 
-def numeric(value):
+def numeric(value: Any) -> Any:
+    '''Evaluate numeric expressions and containers to 15 digits.'''
     if isinstance(value, (list, tuple, set)):
         return type(value)(numeric(item) for item in value)
     return sympy.N(value, 15)
@@ -93,6 +99,8 @@ try:
     )
     answer = {'result': str(numeric(parsed))} if supported(parsed) else {'unsupported': True}
 except Exception as error:
+    # The worker sends a structured error to the parent before exiting.
+    logging.getLogger(__name__).error('Calculation failed', exc_info=True)
     answer = {'error': type(error).__name__ + ': ' + str(error)[:300]}
 print(json.dumps(answer), flush=True)
 """
@@ -115,11 +123,13 @@ async def evaluate_in_worker(expression: str, timeout: float = CALC_TIMEOUT_SECO
         UnsupportedExpressionError: The expression has no numeric value.
         RuntimeError: The expression could not be parsed or evaluated.
     """
-    process = await asyncio.create_subprocess_exec(
-        sys.executable, '-c', _WORKER_SOURCE,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+    process = await asyncio.wait_for(
+        asyncio.create_subprocess_exec(
+            sys.executable, '-c', _WORKER_SOURCE,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        ),
+        timeout=WORKER_START_TIMEOUT_SECONDS,
     )
     try:
         request = {
@@ -127,9 +137,13 @@ async def evaluate_in_worker(expression: str, timeout: float = CALC_TIMEOUT_SECO
             'names': FUNCTION_NAMES + NUMBER_TYPE_NAMES + tuple(n for n in CONSTANT_NAMES if n != 'e'),
             'cpu_seconds': timeout,
         }
+        if process.stdin is None or process.stdout is None:
+            raise RuntimeError('The calculation process did not open its pipes')
         process.stdin.write(json.dumps(request).encode() + b'\n')
+        await asyncio.wait_for(process.stdin.drain(), timeout=WORKER_START_TIMEOUT_SECONDS)
+        process.stdin.close()
         ready = await asyncio.wait_for(process.stdout.readline(), timeout=WORKER_START_TIMEOUT_SECONDS)
-        if not ready:
+        if ready != b'ready\n':
             raise RuntimeError('The calculation process did not start')
         line = await asyncio.wait_for(process.stdout.readline(), timeout=timeout)
     finally:
@@ -137,8 +151,8 @@ async def evaluate_in_worker(expression: str, timeout: float = CALC_TIMEOUT_SECO
             try:
                 process.kill()
             except ProcessLookupError:
-                pass
-        await process.wait()
+                log.debug('Calculation worker already exited')
+        await asyncio.wait_for(process.wait(), timeout=WORKER_STOP_TIMEOUT_SECONDS)
     if not line:
         raise RuntimeError('The calculation process ended without an answer (too much memory or time)')
     answer = json.loads(line)
@@ -151,16 +165,18 @@ async def evaluate_in_worker(expression: str, timeout: float = CALC_TIMEOUT_SECO
 class MathCalculatorCog(commands.Cog):
     """Cog for advanced mathematical calculations using SymPy."""
 
-    def __init__(self, bot):
+    def __init__(self, bot: commands.Bot) -> None:
+        """Initialize the calculator and cap its concurrent workers."""
         self.bot = bot
         self.lang_manager: Optional[LanguageManager] = None
         self._worker_slots = asyncio.Semaphore(MAX_WORKERS)
 
-    async def cog_load(self):
+    async def cog_load(self) -> None:
         """Initialize LanguageManager when the cog is loaded."""
         self.lang_manager = LanguageManager.get_instance(self.bot)
 
-    async def calculate_math(self, expression: str, message_to_edit=None, guild_id: Optional[str] = None) -> str:
+    async def calculate_math(self, expression: str, message_to_edit: Optional[discord.Message] = None,
+                             guild_id: Optional[str] = None) -> str:
         """Parse and evaluate a mathematical expression, returning a localized result string."""
         if not self.lang_manager:
             self.lang_manager = LanguageManager.get_instance(self.bot)
@@ -197,7 +213,7 @@ class MathCalculatorCog(commands.Cog):
             candidates = [m.group(1) for m in pattern.finditer(expr_norm)]
 
             # Filter valid candidates
-            def _is_valid_candidate(s):
+            def _is_valid_candidate(s: str) -> bool:
                 s_strip = re.sub(r'^[=\s]+|[=\s]+$', '', s)
                 if not s_strip:
                     return False
@@ -289,12 +305,12 @@ class MathCalculatorCog(commands.Cog):
             return result_message
         except Exception as e:
             await func.report_error(e, "Calculation error in MathCalculatorCog")
-            log.error("Calculation error", exception=e)
+            log.error("Calculation error", exception=e, exc_info=True)
             error_message = self.lang_manager.translate(
                 guild_id, "commands", "math", "responses", "error_general"
             ) if self.lang_manager else "Calculation error: Unable to parse or evaluate the expression."
             return error_message
 
-async def setup(bot):
+async def setup(bot: commands.Bot) -> None:
     """Set up the MathCalculatorCog."""
     await bot.add_cog(MathCalculatorCog(bot))

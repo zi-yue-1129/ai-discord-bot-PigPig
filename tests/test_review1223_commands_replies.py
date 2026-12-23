@@ -14,7 +14,8 @@ from langchain_core.messages import AIMessageChunk
 import bot as bot_module
 from bot import PigPig, run_answer
 from llm.utils import send_message as sm
-from tests.test_chat_quota_paths import BOT_ID, _Channel, _Message, _bot, _edited
+from llm.utils.repetition_guard import MAX_REPLY_CHARS
+from test_chat_quota_paths import BOT_ID, _Channel, _Message, _bot, _edited
 
 pytestmark = pytest.mark.asyncio
 
@@ -55,10 +56,12 @@ def _words(start, end):
 
 
 @pytest.mark.parametrize("chunks", [
-    ["<som>" + _words(1000, 2100) + "<eom>"],
+    # Exercise several continuations within the existing 6000-character reply cap.
+    ["<som>" + _words(1000, 2000) + "<eom>"],
     ["<som>", _words(1000, 1250), _words(1250, 1700), _words(1700, 1850), "<eom>"],
 ])
-async def test_a_long_chunk_is_split_and_nothing_is_lost(chunks):
+async def test_a_long_chunk_is_split_and_nothing_is_lost(chunks: list[str]) -> None:
+    """Preserve long replies within the safety cap across multiple Discord messages."""
     message, sent = _place()
     first = _Sent()
     remembered = {}
@@ -72,14 +75,98 @@ async def test_a_long_chunk_is_split_and_nothing_is_lost(chunks):
     assert remembered == {5: sent}
 
 
-async def test_a_failed_reply_removes_its_extra_messages():
+async def test_a_failed_reply_removes_its_extra_messages() -> None:
+    """A retry reuses the original reply after deleting failed continuations."""
     message, sent = _place()
+    first = _Sent()
     with pytest.raises(RuntimeError):
         await sm.send_message(
-            SimpleNamespace(), _Sent(), message, _stream(["<som>" + _words(1000, 1500)], RuntimeError("gone")),
+            SimpleNamespace(), first, message,
+            _stream(["<som>" + _words(1000, 1250), _words(1250, 1500)], RuntimeError("gone")),
             update_interval=0, raise_exception=True,
         )
+    await sm.send_message(SimpleNamespace(), first, message, _stream(["<som>replacement<eom>"]),
+                          update_interval=0, raise_exception=True)
     assert sent and all(m.deleted for m in sent)
+    assert first.content == "replacement"
+
+
+async def test_long_reply_without_markers_is_preserved() -> None:
+    """The marker fallback must also split long responses without losing their tail."""
+    message, sent = _place()
+    first = _Sent()
+    original = _words(1000, 1700)
+    await sm.send_message(SimpleNamespace(), first, message, _stream([original]), update_interval=0, raise_exception=True)
+    assert "".join(m.content for m in [first, *sent]).replace(" ", "") == original.replace(" ", "")
+
+
+async def test_single_oversized_chunk_respects_reply_cap() -> None:
+    """Even one large model chunk keeps its prefix within the total reply safety cap."""
+    message, sent = _place()
+    first = _Sent()
+    original = _words(1000, 2100)
+    await sm.send_message(SimpleNamespace(), first, message, _stream(["<som>" + original + "<eom>"]),
+                          update_interval=0, raise_exception=True)
+    assert "".join(m.content for m in [first, *sent]) == original[:MAX_REPLY_CHARS - 1] + "…"
+
+
+async def test_long_reply_hides_tool_text_across_split_boundary() -> None:
+    """A written tool invocation spanning the split never reaches Discord."""
+    message, sent = _place()
+    first = _Sent()
+    prefix, suffix = _words(1000, 1315), _words(1315, 1700)
+    await sm.send_message(SimpleNamespace(), first, message,
+                          _stream(["<som>" + prefix + "[internal_tool: secret]" + suffix + "<eom>"]),
+                          tools=[SimpleNamespace(name="internal_tool")], update_interval=0, raise_exception=True)
+    assert "".join(m.content for m in [first, *sent]).replace(" ", "") == (prefix + suffix).replace(" ", "")
+
+
+async def test_failed_continuation_send_is_propagated() -> None:
+    """A failed Discord continuation must trigger the caller's fallback."""
+    message, _ = _place()
+
+    async def fail(**kwargs: object) -> None:
+        raise RuntimeError("continuation failed")
+
+    message.channel.send = fail
+    with pytest.raises(RuntimeError, match="continuation failed"):
+        await sm.send_message(SimpleNamespace(), _Sent(), message, _stream(["<som>" + _words(1000, 1700)]),
+                              update_interval=0, raise_exception=True)
+
+
+async def test_rapid_edits_wait_for_original_answer_cleanup() -> None:
+    """A third edit cannot cancel the wait for the original answer to stop."""
+    bot = SimpleNamespace()
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def first_answer() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            events.append("cleaned")
+
+    async def second_answer() -> None:
+        events.append("second")
+
+    async def third_answer() -> None:
+        events.append("third")
+
+    first = asyncio.create_task(run_answer(bot, 1, first_answer))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(run_answer(bot, 1, second_answer))
+    await asyncio.wait_for(cleaning.wait(), 2)
+    third = asyncio.create_task(run_answer(bot, 1, third_answer))
+    try:
+        await asyncio.sleep(0.05)
+        assert events == []
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second, third), 2)
+    assert events == ["cleaned", "third"]
 
 
 async def test_a_second_answer_stops_the_first():
@@ -100,6 +187,38 @@ async def test_a_second_answer_stops_the_first():
     assert await run_answer(bot, 1, quick) is True
     assert await first is False
     assert events == ["first stopped", "second"] and bot.running_answers == {}
+
+
+async def test_edit_event_stops_in_progress_message_answer() -> None:
+    """A real message edit replaces an in-progress answer before calling the model again."""
+    fake = _receiving(_bot("unrestricted", chat_limit=10))
+    fake.get_cog("ChannelManager").record_bot_reply = lambda *args: None
+    channel = _Channel()
+    original, edited = _edited(channel), _Message(channel)
+    started, stopped = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def model(bot: object, reply: object, message: _Message, logger: object, **kwargs: object) -> None:
+        if message is original:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+                events.append("original stopped")
+        else:
+            events.append("edited started")
+
+    fake.orchestrator.handle_message = model
+    answering = asyncio.create_task(PigPig.on_message(fake, original))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(PigPig.on_message_edit(fake, original, edited), 2)
+        assert stopped.is_set()
+        assert events == ["original stopped", "edited started"]
+    finally:
+        answering.cancel()
+        await asyncio.gather(answering, return_exceptions=True)
 
 
 async def test_an_error_of_the_answer_is_raised():
@@ -177,24 +296,38 @@ async def test_no_relevance_check_where_the_bot_may_not_speak():
     assert reported == [] and fake.handled == []
 
 
-async def test_sigterm_closes_like_ctrl_c():
+async def test_sigterm_closes_like_ctrl_c() -> None:
+    """SIGTERM cancels the main task even with the integrated dashboard running."""
     script = textwrap.dedent("""
-        import asyncio, contextlib, os, signal
+        import asyncio, os, signal
+        from types import SimpleNamespace
         from bot import handle_sigterm_like_ctrl_c
-        from dashboard.main import _serve
-        import uvicorn
+        from dashboard import main as dashboard_main
+        from dashboard.auth import token_store
 
-        async def app(scope, receive, send): pass
+        async def nothing():
+            return None
+
+        class App:
+            state = SimpleNamespace(stats_collector=SimpleNamespace(initialize=nothing))
+            async def __call__(self, scope, receive, send):
+                raise RuntimeError("No lifespan")
 
         async def main():
             handle_sigterm_like_ctrl_c()
-            server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="error", lifespan="off"))
-            server.capture_signals = contextlib.nullcontext
-            asyncio.create_task(_serve(server))
+            dashboard_main.base_config = SimpleNamespace(dashboard={"host": "127.0.0.1", "port": 0})
+            dashboard_main.create_app = lambda bot: App()
+            token_store.initialize = nothing
+            bot = SimpleNamespace()
+            await dashboard_main.start_dashboard(bot)
             try:
-                await asyncio.sleep(1)
+                for _ in range(100):
+                    if bot._dashboard_server.started:
+                        break
+                    await asyncio.sleep(0.05)
+                assert bot._dashboard_server.started
                 os.kill(os.getpid(), signal.SIGTERM)
-                await asyncio.sleep(30)
+                await asyncio.sleep(5)
             finally:
                 await asyncio.sleep(0)
                 print("closed cleanly", flush=True)

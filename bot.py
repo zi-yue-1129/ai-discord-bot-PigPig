@@ -101,47 +101,71 @@ STOP_ANSWER_TIMEOUT_SECONDS = 10
 
 
 async def run_answer(bot: Any, message_id: int, answer: Callable[[], Awaitable[None]]) -> bool:
-    """Runs the answer to a message, first stopping one that is still being written for it.
-
-    Two answers at once would overwrite each other's text and run their tools twice.
+    """Run the newest answer after the previous answer has fully stopped.
 
     Returns:
-        False when this answer was itself stopped, by the answer to a newer edit.
+        Whether this answer completed. Superseded requests and requests whose
+        predecessor could not be stopped return False.
     """
     running = getattr(bot, "running_answers", None)
     if running is None:
         running = bot.running_answers = {}
-    previous = running.get(message_id)
-
-    async def start() -> None:
-        if previous is not None and not previous.done():
-            previous.cancel()
-            await asyncio.wait({previous}, timeout=STOP_ANSWER_TIMEOUT_SECONDS)
-        await answer()
-
-    task = asyncio.create_task(start())
-    running[message_id] = task
+    requests = getattr(bot, "answer_requests", None)
+    if requests is None:
+        requests = bot.answer_requests = {}
+    request = object()
+    requests[message_id] = request
     try:
-        await asyncio.wait({task})
-    except asyncio.CancelledError:  # the bot is shutting down
-        task.cancel()
-        raise
+        previous = running.get(message_id)
+        if previous is not None and not previous.done():
+            # Additional edits wait for the same task, including its cancellation cleanup.
+            if not previous.cancelling():
+                previous.cancel()
+            done, _ = await asyncio.wait({previous}, timeout=STOP_ANSWER_TIMEOUT_SECONDS)
+            if not done:
+                log.warning(f"Previous answer for message {message_id} did not stop in time")
+                return False
+        if requests.get(message_id) is not request:
+            return False
+
+        task = asyncio.create_task(answer())
+        running[message_id] = task
+
+        def finished(completed: asyncio.Task[None]) -> None:
+            if running.get(message_id) is completed:
+                del running[message_id]
+
+        task.add_done_callback(finished)
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            if not task.cancelling():
+                task.cancel()
+            raise
+        if task.cancelled():
+            return False
+        task.result()
+        return True
     finally:
-        if running.get(message_id) is task:
-            del running[message_id]
-    if task.cancelled():
-        return False
-    task.result()
-    return True
+        if requests.get(message_id) is request:
+            del requests[message_id]
 
 
 async def _remove_continuations(bot: Any, message_id: int) -> None:
-    """Deletes the extra messages of an earlier long answer to a message."""
-    for extra in getattr(bot, "_continuations", {}).pop(message_id, []):
+    """Delete extra reply messages, retaining any that still need cleanup."""
+    remembered = getattr(bot, "_continuations", {})
+    messages = remembered.get(message_id, [])
+    while messages:
+        extra = messages[-1]
         try:
-            await extra.delete()
-        except discord.HTTPException:
-            pass
+            await asyncio.wait_for(extra.delete(), timeout=STOP_ANSWER_TIMEOUT_SECONDS)
+        except discord.NotFound:
+            log.debug("Continuation message was already deleted")
+        except (discord.HTTPException, asyncio.TimeoutError) as error:
+            log.error("Could not remove a continuation from an edited reply", exception=error, exc_info=True)
+            raise
+        messages.pop()
+    remembered.pop(message_id, None)
 
 
 def handle_sigterm_like_ctrl_c() -> None:
@@ -194,7 +218,8 @@ class PigPig(commands.Bot):
 
         # Per-user limits on AI chat and image generation, set by the bot owner in base.yaml.
         self.edit_replies = EditReplyTracker()
-        self.running_answers = {}  # message id -> task writing its answer
+        self.running_answers: dict[int, asyncio.Task[None]] = {}
+        self.answer_requests: dict[int, object] = {}
         self._continuations: "OrderedDict[int, List[discord.Message]]" = OrderedDict()
         self.rate_limiter = RateLimiter.from_config(
             getattr(base_config, "rate_limits", None),

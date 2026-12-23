@@ -173,14 +173,14 @@ class SystemPromptManagerCog(commands.Cog):
             return False
     
     @commands.Cog.listener()
-    async def on_guild_join(self, guild: discord.Guild):
-        """當機器人加入新伺服器時的處理"""
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        """Initialize settings for a new guild while preserving settings on re-invite."""
         try:
-            # 重新邀請時保留既有設定（此檔案與 ChannelManager 共用：模式、白名單、自動回應等）
+            # ChannelManager shares this file, including channel modes and auto-response settings.
             if (self.manager.data_dir / f"{guild.id}.json").exists():
                 return
 
-            # 為新伺服器初始化預設配置
+            # Initialize settings only on the first join.
             config = self.manager._get_default_config()
             self.manager._save_guild_config(str(guild.id), config)
             

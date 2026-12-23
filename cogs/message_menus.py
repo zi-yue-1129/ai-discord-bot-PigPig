@@ -23,7 +23,7 @@ from function import func
 from llm.memory.privacy import hidden_in_guild_async
 from llm.model_manager import ModelManager
 from llm.utils.attachment_processor import process_attachment, process_sticker, shorten_middle, strip_turn_markers
-from llm.utils.embed_processor import process_embed
+from llm.utils.embed_processor import load_embeds
 from llm.utils.message_content import all_attachments, all_embeds, all_stickers, readable_text
 from llm.utils.model_init import create_model_instance
 
@@ -83,7 +83,12 @@ class RemindModal(discord.ui.Modal):
         await self.cog.set_reminder(interaction, self.message, self.when.value, self.note.value, self.guild_id)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        await func.report_error(error, "message_menus: remind modal")
+        """Report a failed reminder form and notify its submitter."""
+        try:
+            await func.report_error(error, "message_menus: remind modal")
+        except Exception as report_error:
+            # The notification must still reach the user if the error reporter fails.
+            log.error("Failed to report reminder modal error", exception=report_error, exc_info=True)
         text = "❌ " + (
             self.cog.lang_manager.translate(self.guild_id, "system", "errors", "unexpected")
             if self.cog.lang_manager else "An unexpected error occurred"
@@ -93,8 +98,8 @@ class RemindModal(discord.ui.Modal):
                 await interaction.edit_original_response(content=text)
             else:
                 await interaction.response.send_message(text, ephemeral=True)
-        except discord.HTTPException:
-            log.warning("Could not tell the member that the reminder failed", exc_info=True)
+        except discord.HTTPException as send_error:
+            log.error("Could not tell the member that the reminder failed", exception=send_error, exc_info=True)
 
 
 class MessageMenus(commands.Cog):
@@ -191,20 +196,18 @@ class MessageMenus(commands.Cog):
             return
 
         answered = False
-        model_called = asyncio.Event()
         try:
             await interaction.response.defer(ephemeral=True, thinking=True)
             async with MODEL_SLOTS:
                 answer = await asyncio.wait_for(
-                    self._explain(message, text, attachments, stickers, embeds, str(interaction.locale), guild_id,
-                                  model_called),
+                    self._explain(message, text, attachments, stickers, embeds, str(interaction.locale), guild_id),
                     timeout=EXPLAIN_TIMEOUT_SECONDS,
                 )
             if not answer:
                 raise ValueError("empty answer")
             for chunk in split_for_discord(answer):
                 await interaction.followup.send(chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-                answered = True
+            answered = True
         except asyncio.TimeoutError:
             await interaction.followup.send(
                 self.text(guild_id, "timeout", "⌛ That took too long. Please try again."), ephemeral=True
@@ -215,26 +218,22 @@ class MessageMenus(commands.Cog):
                 self.text(guild_id, "failed", "❌ I couldn't explain that message."), ephemeral=True
             )
         finally:
-            # Once the model was asked the use is spent, or timeouts could be repeated without limit.
-            if not answered and not model_called.is_set() and limiter is not None:
+            if not answered and limiter is not None:
                 limiter.refund(use)
 
     async def _explain(
         self, message: discord.Message, text: str, attachments: List[Any], stickers: List[Any],
-        embeds: List[Any], locale: str, guild_id: str, model_called: Optional[asyncio.Event] = None,
+        embeds: List[Any], locale: str, guild_id: str,
     ) -> str:
-        """Asks the model; pictures go to the chat model, plain text to the summary model.
-
-        ``model_called`` is set just before the model is asked.
-        """
+        """Ask the model to explain the message, including safely loaded pictures."""
         body = shorten_middle(strip_turn_markers(text), EXPLAIN_TEXT_CHARS)
         content: list = [{"type": "text", "text": f"The message:\n{body}"}]
         for attachment in attachments:
             content.extend(await process_attachment(attachment, hint=message.content))
         for sticker in stickers:
             content.extend(await process_sticker(sticker))
-        for embed in embeds:
-            content.extend(process_embed(embed))
+        for parts in await load_embeds(embeds):
+            content.extend(parts)
 
         has_pictures = any(part.get("type") == "image_url" for part in content)
         role = "message_model" if has_pictures else "summarize_model"
@@ -245,8 +244,6 @@ class MessageMenus(commands.Cog):
             system_prompt=_EXPLAIN_PROMPT.format(locale=locale),
             middleware=[fallback, ModelCallLimitMiddleware(run_limit=1, exit_behavior="end")],
         )
-        if model_called is not None:
-            model_called.set()
         response = await agent.ainvoke({"messages": [HumanMessage(content=content)]})
         reply = response["messages"][-1].content
         if isinstance(reply, list):

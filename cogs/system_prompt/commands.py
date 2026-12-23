@@ -7,7 +7,7 @@
 import discord
 from discord.ext import commands
 from discord import app_commands
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Awaitable, Callable
 import asyncio
 import functools
 from addons.logging import get_logger
@@ -23,10 +23,10 @@ from function import func
 import asyncio
 
 
-def handle_system_prompt_error(command):
-    """系統提示錯誤處理裝飾器"""
+def handle_system_prompt_error(command: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    """Wrap a system prompt command with localized error reporting."""
     @functools.wraps(command)
-    async def wrapper(*args: Any, **kwargs: Any):
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
         interaction = args[1] if len(args) > 1 else kwargs.get('interaction')
         # 取得語言管理器
         lang_manager = interaction.client.get_cog("LanguageManager")

@@ -160,7 +160,8 @@ async def _serve(server: uvicorn.Server) -> None:
         # uvicorn exits the process on a failed start, which would end the whole bot.
         log.error(f"Dashboard could not start (exit code {exc.code}); is its port already in use? The bot runs without it.")
     except Exception as exc:
-        log.error(f"Dashboard stopped: {type(exc).__name__}: {exc}")
+        # The dashboard is optional, so the bot continues if its server fails.
+        log.error(f"Dashboard stopped: {type(exc).__name__}: {exc}", exception=exc, exc_info=True)
 
 
 async def stop_dashboard(bot: "PigPig") -> None:

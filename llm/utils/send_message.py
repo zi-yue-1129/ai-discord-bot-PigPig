@@ -32,7 +32,7 @@ _ALLOWED_MENTIONS = discord.AllowedMentions(
 _UPDATE_INTERVAL = 0.5  # Update message rate limit
 _HARD_LIMIT = 2000  # Hard limit for Discord message length
 _MAX_RETRIES = 3  # Maximum number of retry attempts
-_SPLIT_LENGTH = 1900  # Where a longer text is cut; language conversion can add a few characters
+_SPLIT_LENGTH = 1900  # Preferred split point for rendered Discord messages.
 _DELETE_TIMEOUT = 5.0  # Seconds to wait for the deletion of a failed reply's extra message
 _CUT_NOTICE = '…'  # Appended to a reply that was cut short
 _STREAM_CLOSE_TIMEOUT = 5.0  # Seconds to wait for a cut model stream to close
@@ -288,20 +288,15 @@ async def _delete_messages(messages: List[discord.Message]) -> None:
     while messages:
         try:
             await asyncio.wait_for(messages.pop().delete(), timeout=_DELETE_TIMEOUT)
-        except (discord.errors.HTTPException, asyncio.TimeoutError):
-            _logger.warning('Could not delete an extra message of a failed reply', exc_info=True)
+        except discord.errors.NotFound:
+            _logger.debug('Failed reply message was already deleted')
+        except (discord.errors.HTTPException, asyncio.TimeoutError) as error:
+            _logger.error('Could not delete an extra message of a failed reply', exception=error, exc_info=True)
 
 
-def _split_block(block: str, shown_length: Callable[[str], int]) -> Tuple[str, str]:
-    """Cuts reply text that is too long for one message: (what fits, the rest).
-
-    Args:
-        block: The text; ``shown_length(block)`` is over the Discord limit.
-        shown_length: How long a piece is as Discord shows it (after language conversion).
-    """
-    cut = min(len(block) - 1, _SPLIT_LENGTH)
-    while cut > 1 and shown_length(block[:cut]) > _HARD_LIMIT:
-        cut -= max(1, cut // 10)
+def _split_block(block: str) -> Tuple[str, str]:
+    """Split rendered reply text into a Discord-sized head and remaining text."""
+    cut = _SPLIT_LENGTH
     # A line end near the cut reads better than the middle of a sentence.
     line_end = block.rfind('\n', cut // 2, cut)
     if line_end > 0:
@@ -365,6 +360,7 @@ async def _process_token_stream(
     # Calls of these tools written as text ("[add_reaction: 👍]") are never shown.
     tool_names = tuple(name for name in (getattr(tool, 'name', '') for tool in tools or ()) if name)
     last_shown = ''  # What the current Discord message shows now
+    committed_chars = 0  # Rendered characters in completed Discord messages.
 
     def render(block: str, final: bool) -> str:
         """Turns a block of reply text into what Discord shows."""
@@ -375,35 +371,32 @@ async def _process_token_stream(
         """Check if enough time has passed since last update."""
         return time.time() - last_update_time >= update_interval
     
-    async def continue_in_new_message() -> bool:
-        """Sends the message in which the rest of the reply goes; False when it can't be sent."""
+    async def continue_in_new_message() -> None:
+        """Send the next reply message and track it for cleanup on failure."""
         nonlocal current_message, last_shown
-        try:
-            current_message = await _safe_send_message(
-                channel, _get_processing_message(message, lang_manager, 'continuation')
-            )
-        except Exception as e:
-            _logger.error(f'Failed to send continuation message: {e}')
-            return False
+        current_message = await _safe_send_message(
+            channel, _get_processing_message(message, lang_manager, 'continuation')
+        )
         if continuations is not None:
             continuations.append(current_message)
         last_shown = ''
-        return True
 
-    async def update_message(final: bool = False):
+    async def update_message(final: bool = False) -> None:
         """Update Discord message with current content.
 
         Args:
             final: True for the last update: text held back while streaming (an open
                 bracket that could still become a tool call) is settled now.
         """
-        nonlocal last_update_time, pending_content, current_block, current_message, last_shown
+        nonlocal last_update_time, pending_content, current_block, last_shown, committed_chars
         
         if not pending_content and not final:
             return
         
         current_block += pending_content
-        converted = render(current_block, final)
+        pending_content = ''
+        # Render before splitting, so a tool call spanning a message boundary stays hidden.
+        converted = render(current_block, final)[committed_chars:]
         
         # Ensure converted content is not empty after sanitization
         if not converted or not converted.strip():
@@ -419,33 +412,14 @@ async def _process_token_stream(
             return
         
         # Check if message exceeds Discord limit
-        if len(converted) > _HARD_LIMIT:
-            def shown_length(text: str) -> int:
-                return len(render(text, True))
-
-            if last_shown:
-                # What the current message shows stays; the new text starts another one.
-                if not await continue_in_new_message():
-                    pending_content = ''
-                    return
-                current_block = pending_content
-            # One update can bring more text than a message holds (a slow edit, a big chunk).
-            while len(render(current_block, final)) > _HARD_LIMIT:
-                current_block, rest = _split_block(current_block, shown_length)
-                shown_head = render(current_block, True)
-                if shown_head.strip():
-                    await safe_edit_message(current_message, shown_head)
-                    last_shown = shown_head
-                if rest.strip() and last_shown and not await continue_in_new_message():
-                    pending_content = ''
-                    return
-                current_block = rest
-            converted = render(current_block, final)
-            # Re-check converted content after language conversion
-            if not converted or not converted.strip():
-                _logger.info('Continuation message skipped - converted content is empty')
-                pending_content = ''
-                return
+        while len(converted) > _HARD_LIMIT:
+            head, converted = _split_block(converted)
+            committed_chars += len(head)
+            if head.strip():
+                if not await safe_edit_message(current_message, head):
+                    raise RuntimeError('Could not edit reply message before sending a continuation')
+                if converted.strip():
+                    await continue_in_new_message()
         
         # Update the message only if we have valid content that changed
         if converted and converted.strip() and converted != last_shown:
@@ -453,7 +427,7 @@ async def _process_token_stream(
             if success:
                 last_shown = converted
             else:
-                _logger.warning('Failed to edit message with current content')
+                raise RuntimeError('Could not edit reply message')
         
         pending_content = ''
         last_update_time = time.time()
@@ -550,21 +524,26 @@ async def _process_token_stream(
     shown_marks: List[int] = []  # len(display_content) after the same token
     output_cut = False
 
+    def trim_display(keep: int) -> None:
+        """Discard visible characters past the retained prefix."""
+        nonlocal display_content, pending_content, current_block
+        excess = len(display_content) - keep
+        display_content = display_content[:keep]
+        from_pending = min(excess, len(pending_content))
+        pending_content = pending_content[:len(pending_content) - from_pending]
+        from_block = min(excess - from_pending, len(current_block))
+        current_block = current_block[:len(current_block) - from_block]
+
     def cut_output_after(raw_keep: int) -> None:
         """Drops everything the model produced after ``raw_keep`` raw characters.
 
         The cut falls on the end of the token that contains ``raw_keep``, so the text
         already shown in Discord is trimmed by whole tokens.
         """
-        nonlocal message_result, display_content, pending_content, current_block
+        nonlocal message_result
         mark = min(bisect.bisect_left(raw_marks, raw_keep), len(raw_marks) - 1)
-        excess = len(display_content) - shown_marks[mark]
         message_result = message_result[:raw_marks[mark]]
-        display_content = display_content[:shown_marks[mark]]
-        from_pending = min(excess, len(pending_content))
-        pending_content = pending_content[:len(pending_content) - from_pending]
-        from_block = min(excess - from_pending, len(current_block))
-        current_block = current_block[:len(current_block) - from_block]
+        trim_display(shown_marks[mark])
 
     try:
         # Wrap the async iterator with inactivity timeout
@@ -652,6 +631,9 @@ async def _process_token_stream(
                         f'Model reply exceeds {MAX_REPLY_CHARS} characters; cutting it'
                     )
                     cut_output_after(raw_marks[-2] if len(raw_marks) > 1 else 0)
+                    # A single oversized chunk has no preceding token boundary to cut at.
+                    if len(display_content) >= MAX_REPLY_CHARS:
+                        trim_display(MAX_REPLY_CHARS - 1)
                     output_cut = True
                     break
 
@@ -703,12 +685,8 @@ async def _process_token_stream(
                     f"Raw output (first {_RAW_LOG_CHARS} chars): {message_result[:_RAW_LOG_CHARS]!r}"
                 )
             else:
-                # Truncate to the hard limit in the fallback path.
-                # The fallback only fires when the model ignores the <som>/<eom> format.
-                # Creating continuation messages here would spam the channel — a single
-                # (possibly truncated) message is far better than multiple partial ones.
-                if len(fallback_text) > _HARD_LIMIT:
-                    fallback_text = fallback_text[: _HARD_LIMIT - 1] + "…"
+                if len(fallback_text) > MAX_REPLY_CHARS:
+                    fallback_text = fallback_text[:MAX_REPLY_CHARS - 1] + _CUT_NOTICE
                 pending_content = fallback_text
                 await update_message(final=True)
 
@@ -771,14 +749,8 @@ async def _process_token_stream(
     
     except EmptyReplyError:
         raise
-    except Exception as exc:
-        _logger.error(f'Error in token stream processing: {exc}')
-        # Try to send any accumulated content before raising
-        if pending_content:
-            try:
-                await update_message()
-            except Exception as update_exc:
-                _logger.error(f'Failed to send final update: {update_exc}')
+    except Exception:
+        _logger.error('Error in token stream processing', exc_info=True)
         raise
 
 
@@ -849,6 +821,7 @@ async def send_message(
         current_message = await _safe_send_message(channel, processing_message)
     
     continuations: List[discord.Message] = []
+    owned_messages = [current_message] if message_to_edit is None else []
     try:
         # Process token stream with time-based updates
         message_result, current_message = await _process_token_stream(
@@ -871,16 +844,13 @@ async def send_message(
 
         return message_result
 
-    except EmptyReplyError:
-        raise
-    except asyncio.CancelledError:
-        # A timed out or replaced answer: whoever writes the next one starts at the first message.
-        await _delete_messages(continuations)
+    except (EmptyReplyError, asyncio.CancelledError):
+        await _delete_messages(owned_messages + continuations)
         raise
     except Exception as exc:
-        await _delete_messages(continuations)
+        await _delete_messages(owned_messages + continuations)
         if raise_exception:
-            raise exc
+            raise
         if on_error is not None:
             on_error(exc)
             

@@ -140,18 +140,8 @@ def _can_read_history(interaction: Any) -> bool:
 
 
 def _viewers_can_read_history(channel: Any) -> bool:
-    """Whether everyone who can see ``channel`` can read its history, so a public summary tells nobody more."""
-    if audience_can_read(channel):
-        return True
-    base = getattr(channel, "parent", None) or channel
-    guild = getattr(base, "guild", None)
-    if guild is None:
-        return False
-    for member in guild.members:
-        permissions = base.permissions_for(member)
-        if not member.bot and permissions.view_channel and not permissions.read_message_history:
-            return False
-    return True
+    """Check channel permissions without relying on a potentially incomplete member cache."""
+    return audience_can_read(channel)
 
 
 async def run_summary(
@@ -200,13 +190,12 @@ async def run_summary(
         await interaction.response.send_message(text, ephemeral=True)
         return
 
-    # A public summary would retell the history to members who see the channel but not its history.
-    ephemeral = ephemeral or not await asyncio.to_thread(_viewers_can_read_history, interaction.channel)
-    await interaction.response.defer(ephemeral=ephemeral, thinking=True)
     summary_sent = False
-    model_called = False
 
     try:
+        # Only publish a summary when the entire channel audience can read its history.
+        ephemeral = ephemeral or not _viewers_can_read_history(interaction.channel)
+        await interaction.response.defer(ephemeral=ephemeral, thinking=True)
         log.info(f"Starting message fetch for channel {interaction.channel.name if hasattr(interaction.channel, 'name') else 'unknown'}, limit: {limit}.")
         history = await collect()
         if since is not None and not history:
@@ -297,12 +286,13 @@ async def run_summary(
 
         # Invoke agent
         async with MODEL_SLOTS:
-            model_called = True
             response = await asyncio.wait_for(
                 summarize_agent.ainvoke({"messages": messages}), timeout=SUMMARY_TIMEOUT_SECONDS
             )
 
         full_summary = response["messages"][-1].content
+        if not isinstance(full_summary, str) or not full_summary.strip():
+            raise ValueError("The model returned an empty or invalid summary")
         log.info("Summary generated, starting post-processing.")
 
         def replace_with_link(match):
@@ -340,7 +330,6 @@ async def run_summary(
             
         main_embed.set_footer(text=footer_text)
         await interaction.followup.send(embed=main_embed, ephemeral=ephemeral)
-        summary_sent = True
         
         if len(summary_chunks) > 1:
             log.info(f"Summary long, splitting into {len(summary_chunks)} messages.")
@@ -355,6 +344,7 @@ async def run_summary(
                     cont_footer = f"Summary continuation... ({i+1}/{len(summary_chunks)})"
                 continuation_embed.set_footer(text=cont_footer)
                 await interaction.followup.send(embed=continuation_embed, ephemeral=ephemeral)
+        summary_sent = True
 
     except discord.Forbidden:
         error_text = cog.lang_manager.translate(
@@ -373,8 +363,7 @@ async def run_summary(
         error_text = cog.lang_manager.translate(guild_id, "commands", "summarize", "responses", "error", error=error_kind) if cog.lang_manager else f"Error: {error_kind}"
         await interaction.followup.send(error_text, ephemeral=True)
     finally:
-        if not summary_sent and not model_called and limiter is not None:
-            # The model was not asked (empty channel, unreadable history), so it does not cost a use.
+        if not summary_sent and limiter is not None:
             limiter.refund(use)
 
 
