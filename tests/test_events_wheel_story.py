@@ -1614,7 +1614,10 @@ async def test_starting_a_story_forgets_the_rolls_made_before_it(monkeypatch: py
     async def edit_original_response(**kwargs: Any) -> None:
         edits.append(kwargs)
 
-    manager._get_db = lambda guild_id: SimpleNamespace(get_world=lambda name: None)  # stops right after the cleanup
+    manager._get_db = lambda guild_id: SimpleNamespace(
+        get_story_instance=lambda channel_id: None,
+        get_world=lambda name: None,
+    )  # Stops right after the cleanup when no story is running.
     interaction = SimpleNamespace(guild_id=GUILD_ID, channel_id=500, edit_original_response=edit_original_response)
     await manager.start_story(interaction, "w", [], True, None, None, "洞窟")
 

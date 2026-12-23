@@ -164,6 +164,32 @@ async def test_an_old_overlong_reminder_is_still_delivered(tmp_path: Path, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repeat, first, next_day", [
+    ("daily", datetime(2027, 3, 13, 9), datetime(2027, 3, 14, 9)),
+    ("weekly", datetime(2027, 10, 31, 9), datetime(2027, 11, 7, 9)),
+])
+async def test_delivery_reschedules_on_the_guild_wall_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repeat: str, first: datetime, next_day: datetime,
+) -> None:
+    """A delivered repeating reminder keeps the same local hour across DST."""
+    async def compose(*args: Any) -> str:
+        return "hello"
+
+    cog, sent = _deliverable(tmp_path, compose, monkeypatch)
+    cog.guild_zone = lambda guild_id: NEW_YORK
+    due = first.replace(tzinfo=NEW_YORK).timestamp()
+    cog._now = lambda: due
+    reminder_id = cog.store.add(
+        guild_id="42", channel_id=70, creator_id=1, target_id=1, message="water",
+        created_at=due - 1, due_at=due, repeat=repeat,
+    )
+    await cog._deliver_due(due)
+    (pending,) = cog.store.pending()
+    assert sent == ["hello"] and pending.id == reminder_id
+    assert pending.due_at == next_day.replace(tzinfo=NEW_YORK).timestamp()
+
+
+@pytest.mark.asyncio
 async def test_due_reminders_do_not_wait_for_each_other(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     both = asyncio.Barrier(2)
 

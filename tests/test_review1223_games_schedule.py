@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,8 +35,10 @@ def _bomb(levels: int) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_nested_aliases_never_grow(cog: Any) -> None:
-    await cog._core_upload_schedule(1, 5, _bomb(12))
+@pytest.mark.parametrize("levels", [4, 12])
+async def test_nested_aliases_never_grow(cog: Any, levels: int) -> None:
+    """The expanded alias cannot enter the stored schedule or its rendered text."""
+    await cog._core_upload_schedule(1, 5, _bomb(levels))
     data = cog._load_user_schedule(1)
     assert len(str(data)) < 2000 and data["schedule"]["monday"] == [{"time": "09:00-10:00"}]
     assert len(cog.format_full_schedule(data["schedule"])) < 2000
@@ -97,6 +100,81 @@ async def test_a_schedule_is_shown_only_to_who_can_read_its_channel(cog: Any, re
     answer = await cog._core_query_schedule(interaction, "full", 1)
     assert ("秘密" in answer) is allowed
     assert allowed or answer == "permission_denied"
+
+
+@pytest.mark.asyncio
+async def test_missing_source_channel_cannot_be_repaired_by_a_reader(cog: Any) -> None:
+    """A malformed private schedule cannot inherit the requester's channel."""
+    filepath = Path(cog.schedule_dir, "1.yaml")
+    original = "schedule:\n  monday:\n    - {time: 09:00-10:00, description: secret}\n"
+    filepath.write_text(original, encoding="utf-8")
+    reader = SimpleNamespace(id=2)
+    channel = SimpleNamespace(permissions_for=lambda member: SimpleNamespace(read_messages=True))
+
+    async def fetch_member(user_id: int) -> Any:
+        return SimpleNamespace(id=user_id)
+
+    guild = SimpleNamespace(id=GUILD_ID, fetch_member=fetch_member, get_channel=lambda cid: channel if cid == 5 else None)
+    interaction = SimpleNamespace(guild_id=GUILD_ID, guild=guild, user=reader, channel_id=5)
+    assert await cog._core_query_schedule(interaction, "full", 1) == "channel_not_found"
+    assert filepath.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.asyncio
+async def test_oversized_attachment_is_rejected_before_download(cog: Any) -> None:
+    """The slash command checks the attachment size before reading its bytes."""
+    from cogs.schedule import MAX_UPLOAD_BYTES
+
+    replies: List[str] = []
+
+    async def defer(**kwargs: Any) -> None:
+        return None
+
+    async def edit(content: str) -> None:
+        replies.append(content)
+
+    async def read() -> bytes:
+        pytest.fail("Oversized attachment must not be downloaded")
+
+    interaction = SimpleNamespace(
+        guild_id=GUILD_ID, channel_id=5, user=SimpleNamespace(id=1),
+        response=SimpleNamespace(defer=defer), edit_original_response=edit,
+    )
+    attachment = SimpleNamespace(size=MAX_UPLOAD_BYTES + 1, read=read)
+    await cog.upload_schedule_command.callback(cog, interaction, attachment)
+    assert replies == [f"too_large {MAX_UPLOAD_BYTES // 1024}"]
+    assert cog._load_user_schedule(1) is None
+
+
+@pytest.mark.asyncio
+async def test_slow_attachment_download_does_not_store_a_schedule(cog: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stalled attachment read times out before changing the schedule."""
+    import cogs.schedule as module
+
+    replies: List[str] = []
+
+    async def defer(**kwargs: Any) -> None:
+        return None
+
+    async def edit(content: str) -> None:
+        replies.append(content)
+
+    async def read() -> bytes:
+        await asyncio.sleep(0.05)
+        return b"monday: []"
+
+    async def report(error: Exception, context: str) -> None:
+        assert isinstance(error, TimeoutError)
+
+    monkeypatch.setattr(module, "ATTACHMENT_READ_TIMEOUT_SECONDS", 0.01, raising=False)
+    monkeypatch.setattr(module.func, "report_error", report)
+    interaction = SimpleNamespace(
+        guild_id=GUILD_ID, channel_id=5, user=SimpleNamespace(id=1),
+        response=SimpleNamespace(defer=defer), edit_original_response=edit,
+    )
+    await cog.upload_schedule_command.callback(cog, interaction, SimpleNamespace(size=10, read=read))
+    assert cog._load_user_schedule(1) is None
+    assert len(replies) == 1 and replies[0].startswith("error")
 
 
 @pytest.mark.asyncio

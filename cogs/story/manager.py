@@ -53,6 +53,7 @@ _ROLL_ORDER = itertools.count()
 EMBED_DESCRIPTION_CHARS = 4000
 EMBED_FIELD_CHARS = 1000
 EMBED_STATE_CHARS = 200
+WEBHOOK_REQUEST_TIMEOUT_SECONDS = 15
 _WEBHOOK_ID = re.compile(r"/webhooks/(\d+)/")
 
 
@@ -422,10 +423,8 @@ class StoryManager:
         character: Optional[StoryCharacter],
         story_instance: StoryInstance,
         content: str | CharacterAction,
-    ):
-        """
-        Constructs and sends the story response as an embed, using a webhook if available.
-        """
+    ) -> None:
+        """Send the story response as an embed through a verified channel webhook."""
         db = self._get_db(channel.guild.id)
         
         description = ""
@@ -501,19 +500,24 @@ class StoryManager:
                     webhook = discord.Webhook.from_url(character.webhook_url, session=session)
                     # The URL is whatever the character's creator typed: a webhook of another channel
                     # would carry this story there (and leave this channel empty).
-                    if (await webhook.fetch()).channel_id != channel.id:
+                    verified = await asyncio.wait_for(webhook.fetch(), timeout=WEBHOOK_REQUEST_TIMEOUT_SECONDS)
+                    if verified.channel_id != channel.id:
                         raise ValueError("the webhook belongs to another channel")
                     avatar_url = character.attributes.get("image_url")
-                    await webhook.send(
-                        embed=embed,
-                        username=character.name,
-                        avatar_url=avatar_url,
-                        allowed_mentions=_ALLOWED_MENTIONS,
+                    await asyncio.wait_for(
+                        webhook.send(
+                            embed=embed,
+                            username=character.name,
+                            avatar_url=avatar_url,
+                            allowed_mentions=_ALLOWED_MENTIONS,
+                        ),
+                        timeout=WEBHOOK_REQUEST_TIMEOUT_SECONDS,
                     )
-            except Exception as e:
+            except Exception:
+                # The story can continue through the bot's own channel if its optional webhook fails.
                 self.logger.error(
-                    f"Webhook send failed for character {character.name}: {e}. "
-                    f"Falling back to channel.send."
+                    f"Webhook send failed for character {character.name}. Falling back to channel.send.",
+                    exc_info=True,
                 )
                 await channel.send(embed=embed, allowed_mentions=_ALLOWED_MENTIONS)
         else:
@@ -1129,7 +1133,7 @@ class StoryManager:
         initial_date: Optional[str],
         initial_time: Optional[str],
         initial_location: str
-    ):
+    ) -> None:
         """
         Handles the logic of starting a new story, creating the instance,
         and generating the first scene.
@@ -1137,6 +1141,14 @@ class StoryManager:
         assert interaction.guild_id is not None, "interaction.guild_id must not be None"
         assert interaction.channel_id is not None, "interaction.channel_id must not be None"
         db = self._get_db(cast(int, interaction.guild_id))
+        # Even a stale selection of a deleted world must leave the running story alone.
+        existing = db.get_story_instance(cast(int, interaction.channel_id))
+        if existing and (existing.is_active or existing.is_paused):
+            key = "story_already_active" if existing.is_active else "story_paused_resume_first"
+            await interaction.followup.send(
+                self.language_manager.translate(str(interaction.guild_id), "story", "views", key), ephemeral=True
+            )
+            return
         world = db.get_world(world_name)
         if not world:
             self.clear_dice_results(cast(int, interaction.channel_id))
@@ -1149,14 +1161,6 @@ class StoryManager:
             )
             return
 
-        # The panel may be old, or its button pressed twice: a running story is never started over.
-        existing = db.get_story_instance(cast(int, interaction.channel_id))
-        if existing and (existing.is_active or existing.is_paused):
-            key = "story_already_active" if existing.is_active else "story_paused_resume_first"
-            await interaction.followup.send(
-                self.language_manager.translate(str(interaction.guild_id), "story", "views", key), ephemeral=True
-            )
-            return
         # The first scene is a model call, so it counts like a chat message.
         limiter = getattr(self.bot, "rate_limiter", None)
         wait = limiter.hit("chat", interaction.user.id, interaction.guild_id) if limiter is not None else 0
@@ -1202,16 +1206,12 @@ class StoryManager:
                 self.logger.error(
                     "Error: No character objects were fetched despite receiving IDs."
                 )
-                try:
-                    await interaction.edit_original_response(
-                        content=self.language_manager.translate(str(interaction.guild_id), "story", "errors", "characters_load_failed"),
-                        embed=None,
-                        view=None,
-                        allowed_mentions=_ALLOWED_MENTIONS
-                    )
-                except Exception:
-                    # Best-effort: ensure we report the error
-                    pass
+                await interaction.edit_original_response(
+                    content=self.language_manager.translate(str(interaction.guild_id), "story", "errors", "characters_load_failed"),
+                    embed=None,
+                    view=None,
+                    allowed_mentions=_ALLOWED_MENTIONS
+                )
                 return
 
             director_character = all_selected_chars[0]

@@ -59,6 +59,43 @@ async def test_quick_presses_never_leave_the_list() -> None:
 
 
 @pytest.mark.asyncio
+async def test_regenerate_updates_the_restaurant_it_requested() -> None:
+    """A navigation click during a detail fetch cannot overwrite another result."""
+    import asyncio
+
+    from cogs.eat.views import EatBrowseView
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    places = [
+        {"name": "first", "is_detailed": True},
+        {"name": "second", "maps_url": "https://maps/second", "is_detailed": True},
+        {"name": "third", "is_detailed": True},
+    ]
+
+    async def fetch(url: str) -> dict:
+        assert url == "https://maps/second"
+        started.set()
+        await asyncio.wait_for(release.wait(), timeout=5)
+        return {"name": "second detailed", "rating": 4.5}
+
+    async def edit(**kwargs: Any) -> None:
+        return None
+
+    view = EatBrowseView(places, "k", None, "42", SimpleNamespace(async_fetch_detail=fetch))
+    places[1]["is_detailed"] = False
+    interaction = SimpleNamespace(response=SimpleNamespace(edit_message=edit), edit_original_response=edit)
+    pending = asyncio.create_task(view.regenerate_button.callback(interaction))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    await view.next_button.callback(interaction)
+    release.set()
+    await asyncio.wait_for(pending, timeout=5)
+    assert view.current_index == 2
+    assert [place["name"] for place in places] == ["first", "second detailed", "third"]
+    assert places[1]["is_detailed"] is True
+
+
+@pytest.mark.asyncio
 async def test_a_long_review_is_cut_and_is_no_model_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     import cogs.eat.views as module
 

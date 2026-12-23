@@ -139,7 +139,8 @@ class _Story:
         ))
         return replies
 
-    async def start(self, user_id: int = 7) -> Dict[str, list]:
+    async def start(self, user_id: int = 7, world_name: str = "w") -> Dict[str, list]:
+        """Start a story through the manager and capture the interaction responses."""
         seen: Dict[str, list] = {"followups": [], "edits": []}
 
         async def followup(content: Any = None, **kwargs: Any) -> None:
@@ -152,7 +153,7 @@ class _Story:
             guild_id=GUILD_ID, channel_id=CHANNEL_ID, guild=SimpleNamespace(id=GUILD_ID), channel=self.channel,
             user=SimpleNamespace(id=user_id), followup=SimpleNamespace(send=followup), edit_original_response=edit,
         )
-        await self.manager.start_story(interaction, "w", [], True, None, None, "酒館")
+        await self.manager.start_story(interaction, world_name, [], True, None, None, "酒館")
         return seen
 
 
@@ -236,12 +237,16 @@ async def test_buttons_pressed_during_a_turn_are_kept(story: _Story, counter: in
 
 
 @pytest.mark.asyncio
-async def test_dialogue_without_characters_does_not_lose_the_turn(story: _Story) -> None:
+@pytest.mark.parametrize("with_state", [False, True])
+async def test_dialogue_without_characters_does_not_lose_the_turn(story: _Story, with_state: bool) -> None:
+    """An unavailable speaker uses the narrator and persists the GM's state."""
     story.begin()
-    story.answers = [_plan("DIALOGUE", dialogue_context=[_speaks("Nobody")], state_update=None)]
+    changes = {} if with_state else {"state_update": None}
+    story.answers = [_plan("DIALOGUE", dialogue_context=[_speaks("Nobody")], **changes)]
     assert await story.turn() == []
     assert [embed.description for embed in story.channel.embeds] == ["no_substitute"]
     assert story.now().message_counter == 1
+    assert story.now().current_location == ("塔頂" if with_state else "洞窟")
 
 
 @pytest.mark.asyncio
@@ -269,6 +274,21 @@ async def test_a_running_story_is_never_started_over(story: _Story) -> None:
     story.db.save_story_instance(instance)
     assert (await story.start())["followups"] == ["story_paused_resume_first"]
     assert story.now().summaries == ["前情"] and story.answers == []
+
+
+@pytest.mark.asyncio
+async def test_a_stale_world_selection_cannot_invalidate_a_running_story(story: _Story) -> None:
+    """A duplicate start from a stale panel cannot reset the active turn's generation."""
+    story.begin()
+    roll = story.manager.add_dice_result(CHANNEL_ID, "roll")
+    generation = story.manager.dice_generation.get(CHANNEL_ID, 0)
+
+    result = await story.start(world_name="deleted world")
+
+    assert result["followups"] == ["story_already_active"]
+    assert story.manager.dice_generation.get(CHANNEL_ID, 0) == generation
+    assert story.manager.dice_results[CHANNEL_ID] == [roll]
+    assert story.now().is_active
 
 
 @pytest.mark.asyncio
@@ -322,6 +342,31 @@ async def test_a_character_speaks_only_through_a_webhook_of_this_channel(
     story.answers = [_plan("DIALOGUE", dialogue_context=[_speaks("Mira")]), _line()]
     assert await story.turn() == []
     assert (len(posted), len(story.channel.embeds)) == (through_webhook, 1 - through_webhook)
+
+
+@pytest.mark.asyncio
+async def test_slow_webhook_verification_falls_back_to_the_story_channel(
+    story: _Story, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled webhook lookup cannot block a story turn."""
+    from cogs.story import manager as module
+
+    posted: List[Any] = []
+
+    async def fetch() -> Any:
+        await asyncio.sleep(0.05)
+        return SimpleNamespace(channel_id=CHANNEL_ID)
+
+    async def send(**kwargs: Any) -> None:
+        posted.append(kwargs["embed"])
+
+    monkeypatch.setattr(module, "WEBHOOK_REQUEST_TIMEOUT_SECONDS", 0.01, raising=False)
+    monkeypatch.setattr(discord.Webhook, "from_url", lambda url, session: SimpleNamespace(fetch=fetch, send=send))
+    character = story.character(webhook_url="https://discord.com/api/webhooks/77/token")
+    story.begin(active_character_ids=[character.character_id])
+    story.answers = [_plan("DIALOGUE", dialogue_context=[_speaks("Mira")]), _line()]
+    assert await story.turn() == []
+    assert posted == [] and len(story.channel.embeds) == 1
 
 
 @pytest.mark.asyncio

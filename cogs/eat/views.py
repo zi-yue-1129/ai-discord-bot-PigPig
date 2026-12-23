@@ -526,7 +526,7 @@ class EatBrowseView(_ExpiringView):
         self.hand_over(detail_view)
 
     @discord.ui.button(label="Next Recommendation", emoji="🔄", style=discord.ButtonStyle.primary, row=2)
-    async def regenerate_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def regenerate_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         """Cycle to the next recommended restaurant, performing real-time fetch if needed."""
         if not self.results:
             return
@@ -546,11 +546,13 @@ class EatBrowseView(_ExpiringView):
                 url = target_res.get("maps_url", "")
                 detail = await self.provider.async_fetch_detail(url)
                 if detail:
-                    self.results[self.current_index].update(detail)
-                    self.results[self.current_index]["is_detailed"] = True
-            except Exception as e:
-                logger.error(f"Real-time detail fetch failed: {e}")
-            self._is_fetching = False
+                    target_res.update(detail)
+                    target_res["is_detailed"] = True
+            except Exception:
+                # Keep the original search result usable if enrichment fails.
+                logger.error("Real-time detail fetch failed", exc_info=True)
+            finally:
+                self._is_fetching = False
             self._rebuild_select()
             self._update_nav_buttons()
             embed = browseEmbed(self.results, self.current_index, lang_manager=self.lang_manager, guild_id=self.guild_id)

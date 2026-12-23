@@ -30,6 +30,7 @@ _TIME_RANGE = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*-\s*([01]?\d|2[0-3])
 
 # Largest schedule file read, uploaded or stored: parsing 1 MB of YAML takes seconds.
 MAX_UPLOAD_BYTES = 64 * 1024
+ATTACHMENT_READ_TIMEOUT_SECONDS = 30
 MAX_STORED_BYTES = 256 * 1024
 MAX_DAYS = 14
 MAX_EVENTS = 200
@@ -43,7 +44,8 @@ class ScheduleTooLargeError(ValueError):
 class _ScheduleLoader(yaml.SafeLoader):
     """Safe YAML without merge keys ("<<"), which can grow a tiny file without end."""
 
-    def flatten_mapping(self, node):
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        """Reject merge keys before the YAML constructor can expand aliases."""
         for key_node, _ in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
                 raise yaml.constructor.ConstructorError(None, None, "merge keys are not supported", key_node.start_mark)
@@ -333,14 +335,15 @@ class ScheduleManager(commands.Cog):
         return data, repaired
 
     @app_commands.command(name="upload_schedule", description="Upload your schedule as a YAML file")
-    async def upload_schedule_command(self, interaction: discord.Interaction, file: discord.Attachment):
+    async def upload_schedule_command(self, interaction: discord.Interaction, file: discord.Attachment) -> None:
+        """Read and store a bounded YAML attachment for the requesting user."""
         await interaction.response.defer(thinking=True)
         guild_id = str(interaction.guild_id) if interaction.guild_id else "0"
         
         try:
             if getattr(file, "size", 0) > MAX_UPLOAD_BYTES:
                 raise ScheduleTooLargeError(f"{file.size} bytes")
-            yaml_data = await file.read()
+            yaml_data = await asyncio.wait_for(file.read(), timeout=ATTACHMENT_READ_TIMEOUT_SECONDS)
             async with self._write_lock:
                 await self._core_upload_schedule(interaction.user.id, interaction.channel_id, yaml_data)
             success_msg = self.lang_manager.translate(
@@ -352,6 +355,8 @@ class ScheduleManager(commands.Cog):
                 guild_id, "commands", "upload_schedule", "responses", "too_large", limit=MAX_UPLOAD_BYTES // 1024
             ) if self.lang_manager else f"行程表檔案太大（上限 {MAX_UPLOAD_BYTES // 1024} KB）。")
         except Exception as e:
+            # Report a failed upload to the user so they can retry it.
+            logger.error("Schedule upload failed", exc_info=True)
             await func.report_error(e, "uploading schedule")
             error_msg = self.lang_manager.translate(
                 guild_id, "commands", "upload_schedule", "responses", "error", error=str(e)
@@ -412,11 +417,19 @@ class ScheduleManager(commands.Cog):
             ) if self.lang_manager else f"查詢行程表時發生錯誤：{str(e)}"
             await interaction.edit_original_response(content=error_msg)
 
-    async def _core_query_schedule(self, interaction_or_ctx, query_type: str, target_user_id:int, time: str = None, day: str = None):
+    async def _core_query_schedule(
+        self,
+        interaction_or_ctx: discord.Interaction | commands.Context,
+        query_type: str,
+        target_user_id: int,
+        time: Optional[str] = None,
+        day: Optional[str] = None,
+    ) -> str:
+        """Format a schedule after verifying access to its recorded source channel."""
         guild_id = str(interaction_or_ctx.guild_id) if hasattr(interaction_or_ctx, 'guild_id') and interaction_or_ctx.guild_id else str(interaction_or_ctx.guild.id) if hasattr(interaction_or_ctx, 'guild') else "0"
         
         try:
-            user_id = interaction_or_ctx.user.id if hasattr(interaction_or_ctx, 'user') else interaction_or_ctx.author.id
+            requester = interaction_or_ctx.user if hasattr(interaction_or_ctx, 'user') else interaction_or_ctx.author
             channel_id = interaction_or_ctx.channel_id if hasattr(interaction_or_ctx, 'channel_id') else interaction_or_ctx.channel.id
         except AttributeError:
             return "Invalid interaction or context object."
@@ -428,10 +441,12 @@ class ScheduleManager(commands.Cog):
             ) if self.lang_manager else "找不到您的行程表。請使用 `/upload_schedule` 命令上傳行程表。"
         
         schedule_data = await asyncio.to_thread(read_schedule_file, filepath)
-        schedule_data, repaired = self._sanitize_schedule_data(schedule_data, channel_id)
-        if repaired:
-            with open(filepath, "w", encoding='utf-8') as fw:
-                yaml.dump(schedule_data, fw, allow_unicode=True)
+        source_channel_id = schedule_data.get("channel_id")
+        # Access must be checked against the saved channel, never a reader's fallback channel.
+        if type(source_channel_id) is not int or source_channel_id <= 0:
+            return self.lang_manager.translate(
+                guild_id, "commands", "query_schedule", "responses", "channel_not_found"
+            ) if self.lang_manager else "找不到頻道。"
 
         guild = interaction_or_ctx.guild
         try:
@@ -444,23 +459,25 @@ class ScheduleManager(commands.Cog):
             ) if self.lang_manager else "找不到該使用者。"
 
         query_channel = guild.get_channel(channel_id)
-        schedule_channel = guild.get_channel(schedule_data.get("channel_id", 0))
+        schedule_channel = guild.get_channel(source_channel_id)
 
         if query_channel is None or schedule_channel is None:
             return self.lang_manager.translate(
                 guild_id, "commands", "query_schedule", "responses", "channel_not_found"
             ) if self.lang_manager else "找不到頻道。"
 
-        query_perms = query_channel.permissions_for(interaction_or_ctx.user)
+        query_perms = query_channel.permissions_for(requester)
         # The one asking must be able to see where the schedule was uploaded, whoever owns it.
-        schedule_perms = schedule_channel.permissions_for(interaction_or_ctx.user)
+        schedule_perms = schedule_channel.permissions_for(requester)
 
         if not query_perms.read_messages or not schedule_perms.read_messages:
             return self.lang_manager.translate(
                 guild_id, "commands", "query_schedule", "responses", "permission_denied"
             ) if self.lang_manager else "您或被查詢者無權限查看此頻道。"
 
-        schedule = schedule_data.get("schedule", {})
+        schedule = schedule_data.get("schedule")
+        if not isinstance(schedule, dict):
+            schedule = {}
         tz = pytz.timezone('Asia/Taipei')
         now = datetime.now(tz)
 
