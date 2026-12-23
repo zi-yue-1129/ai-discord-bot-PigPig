@@ -1,6 +1,6 @@
 from __future__ import annotations
 import asyncio
-from typing import Any, List, MutableMapping, Optional
+from typing import Any, Dict, List, MutableMapping, Optional
 import re
 
 from addons.logging import get_logger
@@ -18,7 +18,8 @@ import discord
 from discord import Message
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelCallLimitMiddleware
+from langchain.agents.middleware import AgentMiddleware, ModelCallLimitMiddleware
+from langgraph.errors import GraphBubbleUp
 
 from llm.model_manager import ModelManager
 from llm.tools_factory import get_tools
@@ -54,6 +55,72 @@ _LLM_CALL_TIMEOUT_SECONDS: float = llm_config.llm_call_timeout
 _IMAGE_FETCH_TIMEOUT_SECONDS: float = 15.0
 _FIRST_TOKEN_TIMEOUT_SECONDS: float = llm_config.llm_first_token_timeout
 _INFO_CALL_TIMEOUT_SECONDS: float = llm_config.info_model_call_timeout
+
+
+class ToolRoundsMiddleware(AgentMiddleware):
+    """Answers a tool that raises with an error result, and remembers the finished tool calls.
+
+    A tool's exception says nothing about the model: re-raised, it would put every model in cooldown.
+    When a model fails after some of its tools ran, ``carried()`` gives those calls and their results
+    to the next model, so an action (playing a song, setting a reminder) does not run twice.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._earlier: List[BaseMessage] = []
+        self._sent = 0
+        self._produced: List[BaseMessage] = []
+        self._results: Dict[str, ToolMessage] = {}
+
+    def start_attempt(self, sent: int) -> None:
+        """Called before each model is tried; ``sent`` is how many messages it is given."""
+        self._earlier = self.carried()
+        self._sent = sent
+        self._produced = []
+        self._results = {}
+
+    def carried(self) -> List[BaseMessage]:
+        """The tool calls made so far with their results, in a form every provider accepts."""
+        carried = list(self._earlier)
+        for index, message in enumerate(self._produced):
+            if not isinstance(message, AIMessage) or not message.tool_calls:
+                continue
+            # The state holds the results of finished rounds; only the last round may be cut short.
+            # Looked up per round, since some model servers use the same call ids in every round.
+            results = dict(self._results) if index == len(self._produced) - 1 else {}
+            for later in self._produced[index + 1:]:
+                if not isinstance(later, ToolMessage):
+                    break
+                results[later.tool_call_id] = later
+            carried.append(AIMessage(content=message.text, tool_calls=message.tool_calls))
+            for call in message.tool_calls:
+                result = results.get(call["id"])
+                carried.append(result if result is not None else ToolMessage(
+                    content="Error: interrupted before it answered; it may have taken effect already.",
+                    name=call["name"], tool_call_id=call["id"], status="error",
+                ))
+        return carried
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        call = request.tool_call
+        state = request.state
+        messages = state.get("messages", []) if isinstance(state, dict) else getattr(state, "messages", [])
+        if len(messages) != self._sent + len(self._produced):
+            self._results = {}  # a new round
+        self._produced = list(messages[self._sent:])
+        try:
+            result = await handler(request)
+        except GraphBubbleUp:
+            raise
+        except Exception as e:
+            asyncio.create_task(func.report_error(e, f"tool {call['name']} failed"))
+            result = ToolMessage(
+                content=f"Error: the tool {call['name']} failed ({type(e).__name__}). Do not call it again; go on without it.",
+                name=call["name"], tool_call_id=call["id"], status="error",
+            )
+        if isinstance(result, ToolMessage):
+            self._results[call["id"]] = result
+        return result
 
 
 class Orchestrator:
@@ -600,6 +667,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 info_result = None
                 last_info_exception = None
                 models_tried = 0
+                info_tool_rounds = ToolRoundsMiddleware()
                 
                 # Models in cooldown (recently failed) are left out, unless that leaves none.
                 info_candidates = [m for m in info_model_list if circuit_breaker.is_available(m)]
@@ -630,10 +698,16 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                                     llm_config.info_agent_max_tool_calls, llm_config.info_agent_max_identical_calls
                                 ),
                                 ModelCallTimeoutMiddleware(_INFO_CALL_TIMEOUT_SECONDS),
+                                info_tool_rounds,
                             ],
                         )
 
-                        sanitized_messages = await self._sanitize_messages_for_model(info_agent_input, current_info_model, image_cache)
+                        # What a model that failed already did is not done again by the next one.
+                        carried = info_tool_rounds.carried()
+                        sanitized_messages = await self._sanitize_messages_for_model(
+                            info_agent_input + carried, current_info_model, image_cache
+                        )
+                        info_tool_rounds.start_attempt(len(sanitized_messages))
 
                         # Execute info_agent to process user message and tools
                         info_result = await asyncio.wait_for(
@@ -676,6 +750,10 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 info_message: List[BaseMessage] = []
                 if isinstance(info_result, dict) and "messages" in info_result:
                     info_message = info_result["messages"]
+                    if carried:
+                        # Sanitizing may have turned the carried tool results into plain text.
+                        start = len(info_agent_input)
+                        info_message = info_message[:start] + carried + info_message[start + len(carried):]
                 else:
                     # Fallback: create a human message from the result
                     result_str = str(info_result) if info_result else ""
@@ -804,7 +882,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                             model=message_model_instance,
                             tools=message_agent_tools,
                             system_prompt=model_specific_message_prompt,
-                            middleware=[ModelCallLimitMiddleware(run_limit=1, exit_behavior="end")],
+                            middleware=[ModelCallLimitMiddleware(run_limit=1, exit_behavior="end"), ToolRoundsMiddleware()],
                         )
                         
                         sanitized_messages = await self._sanitize_messages_for_model(messages_for_message_agent, current_model, image_cache)

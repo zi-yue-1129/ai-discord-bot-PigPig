@@ -51,6 +51,21 @@
             "ask_expired": "No answer in time; nothing was remembered.",
             "ask_replaced": "Replaced by a newer request; this one was not remembered."
         },
+        "ai_confirm": {
+            "clear_memory": "{member}, this will permanently erase everything I remember about you. Continue?",
+            "update_guild": "{member}, add this to the knowledge of the whole server?",
+            "update_channel": "{member}, add this to the knowledge of this channel?",
+            "clear_guild": "{member}, erase all the knowledge of the whole server? This cannot be undone.",
+            "clear_channel": "{member}, erase all the knowledge of this channel? This cannot be undone.",
+            "no_permission": "You are no longer allowed to do this; nothing changed.",
+            "ask_confirm": "Confirm",
+            "ask_cancel": "Cancel",
+            "ask_not_yours": "Only the member being asked can answer.",
+            "ask_done": "This question was already answered.",
+            "ask_cancelled": "Cancelled; nothing changed.",
+            "ask_expired": "No answer in time; nothing changed.",
+            "ask_replaced": "Replaced by a newer request; nothing changed."
+        },
         "knowledge": {
             "guild_only": "Server knowledge is only available within a server.",
             "not_initialized": "Knowledge storage is not initialized.",

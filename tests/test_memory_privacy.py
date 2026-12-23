@@ -133,7 +133,7 @@ def _read_tool(hidden: Set[int], asker_id: int, broken: bool = False) -> Any:
 
     cog = SimpleNamespace(user_manager=Users(), _read_user_data=read)
     bot = _bot(hidden, broken=broken, cogs={"UserDataCog": cog})
-    message = SimpleNamespace(author=SimpleNamespace(id=asker_id), guild=SimpleNamespace(id=GUILD), channel=SimpleNamespace(id=7))
+    message = SimpleNamespace(author=SimpleNamespace(id=asker_id), guild=SimpleNamespace(id=GUILD, get_member=lambda user_id: user_id), channel=SimpleNamespace(id=7))
     quiet = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None)
     runtime = SimpleNamespace(bot=bot, message=message, logger=quiet)
     (tool,) = [t for t in UserMemoryTools(runtime).get_tools() if t.name == "read_user_memory"]

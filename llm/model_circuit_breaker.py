@@ -19,6 +19,7 @@ Typical usage:
 """
 from __future__ import annotations
 
+import re
 import time
 import threading
 from dataclasses import dataclass, field
@@ -111,7 +112,7 @@ class ModelCircuitBreaker:
         # Check for quota/rate limit errors
         if any(kw in error_str for kw in ["quota", "resourceexhausted", "429"]):
             # Distinguish between daily quota and transient rate limits
-            if "daily" in error_str or "per day" in error_str.replace(" ", ""):
+            if "daily" in error_str or "perday" in re.sub(r"[\s_-]+", "", error_str):
                 return ErrorCategory.QUOTA_EXHAUSTED
             return ErrorCategory.RATE_LIMITED
         
@@ -225,20 +226,22 @@ class ModelCircuitBreaker:
         """The models worth trying when every model of a list is in cooldown.
 
         Skipping them all would fail the reply without asking anyone, so models that only failed
-        to connect or answer in time are tried again. Quota, authentication and missing-model
+        to connect or answer in time, or for an unknown reason, are tried again. Quota, authentication and missing-model
         failures are still skipped.
 
         Args:
             model_list: List of model identifiers, all in cooldown.
 
         Returns:
-            The models of the list whose last failure was transient, in the same order.
+            The models of the list whose last failure was transient or unknown, in the same order.
         """
         with self._lock:
             return [
                 m for m in model_list
-                if m in self._failures and self._failures[m].category is ErrorCategory.TRANSIENT
+                if m in self._failures
+                and self._failures[m].category in (ErrorCategory.TRANSIENT, ErrorCategory.UNKNOWN)
             ]
+
     def get_available_models(self, model_list: list[str]) -> list[str]:
         """Filter a model list to only include available models.
         

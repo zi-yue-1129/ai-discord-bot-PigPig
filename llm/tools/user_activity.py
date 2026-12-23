@@ -65,8 +65,12 @@ class UserActivityTools:
                 hidden = hidden_member_ids(runtime, guild.id) if guild is not None else set()
                 if hidden is None:
                     return "Who is online here cannot be shown right now."
+                members = channel.members
+                if isinstance(channel, discord.Thread):
+                    # A thread lists ThreadMembers: ids only, no name, status or bot flag.
+                    members = [m for m in map(guild.get_member, [t.id for t in members]) if m is not None]
                 active_members = [
-                    m for m in channel.members 
+                    m for m in members
                     if not m.bot and m.status != discord.Status.offline and m.id not in hidden
                 ]
                 # Sort by status (Online > Idle > DND)

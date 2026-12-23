@@ -51,6 +51,21 @@
             "ask_expired": "太久没有回答，什么都没有记住。",
             "ask_replaced": "已被新的请求取代，这则没有记住。"
         },
+        "ai_confirm": {
+            "clear_memory": "{member}，这会永久删除我记得的关于你的一切，确定要继续吗？",
+            "update_guild": "{member}，要把这件事加进整个服务器的知识吗？",
+            "update_channel": "{member}，要把这件事加进这个频道的知识吗？",
+            "clear_guild": "{member}，要删除整个服务器的所有知识吗？此操作无法撤销。",
+            "clear_channel": "{member}，要删除这个频道的所有知识吗？此操作无法撤销。",
+            "no_permission": "你已经没有权限这么做，没有任何变动。",
+            "ask_confirm": "确认",
+            "ask_cancel": "取消",
+            "ask_not_yours": "只有被询问的人可以回答。",
+            "ask_done": "这个问题已经回答过了。",
+            "ask_cancelled": "已取消，没有任何变动。",
+            "ask_expired": "太久没有回答，没有任何变动。",
+            "ask_replaced": "已被新的请求取代，没有任何变动。"
+        },
         "knowledge": {
             "guild_only": "服务器知识只能在服务器里使用。",
             "not_initialized": "知识库尚未初始化。",

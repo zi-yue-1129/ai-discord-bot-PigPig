@@ -218,9 +218,12 @@ class SystemPromptTools:
             key = (guild_id, "server" if scope == "server" else channel_id, author.id)
             view = ConfirmView(author.id, text, on_confirm, pending, key)
             scope_name = text("scope_server" if scope == "server" else "scope_channel")
-            content = text("prompt", member=f"<@{author.id}>", scope=scope_name) + "\n" + _preview(merged_prompt)
+            content = text("prompt", member=f"<@{author.id}>", scope=scope_name)
+            shown = _preview(merged_prompt)
+            content += "\n" + shown
             try:
-                await ask(channel, content, view)
+                # A cut preview comes with the whole text as a file.
+                await ask(channel, content, view, **({"full_text": merged_prompt} if shown.endswith("…") else {}))
             except Exception as exc:
                 self.logger.error(f"update_personality could not post its confirmation: {exc}")
                 return "Error: Could not post the confirmation button, so the personality was not changed."

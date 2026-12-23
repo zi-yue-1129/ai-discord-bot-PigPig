@@ -33,7 +33,7 @@ import discord
 from langchain_core.tools import tool
 
 from function import func
-from addons.confirm import ConfirmView, ask
+from addons.confirm import ConfirmView, ask, ask_member
 from addons.rate_limiter import format_wait
 from cogs.userdata import UserDataCog
 from llm.memory.privacy import hidden_in_guild_async
@@ -207,7 +207,7 @@ class UserMemoryTools:
 
             posted = await ask(channel, content, view, allowed_mentions=discord.AllowedMentions(
                 everyone=False, roles=False, users=[discord.Object(id=target_id)]
-            ), still_allowed=target_still_askable)
+            ), still_allowed=target_still_askable, **({"full_text": memory} if preview != memory else {}))
             if posted is None:
                 return f"Refused: {_ask_text(guild_id, 'unavailable')}"
             return (
@@ -252,7 +252,10 @@ class UserMemoryTools:
                 message = getattr(runtime, "message", None)
                 guild = getattr(message, "guild", None)
                 asker_id = getattr(getattr(message, "author", None), "id", None)
-                if guild is not None and asker_id != effective_id:
+                if asker_id != effective_id:
+                    # Memories are global: other people's are only read out for members of this server.
+                    if guild is None or guild.get_member(effective_id) is None:
+                        return "Refused: this person is not a member of this server, so their memory is not shown."
                     hidden = await hidden_in_guild_async(get_bot(), guild.id)
                     if hidden is None:
                         return "This memory cannot be shown right now."
@@ -279,7 +282,7 @@ class UserMemoryTools:
 
         @tool
         async def clear_user_memory(user_id: int) -> str:
-            """Clears all personal memory and preferences stored for a specific user.
+            """Asks the user to confirm that all personal memory and preferences about them are cleared.
 
             Use this tool when the user **explicitly asks** you to forget everything
             about them or clear their memory/preferences.
@@ -288,8 +291,8 @@ class UserMemoryTools:
                 user_id: The Discord user's ID.
 
             Returns:
-                A string confirming that the memory was successfully cleared,
-                or an error message if the operation failed.
+                A string saying that the user was asked (nothing is cleared until they press
+                Confirm), or an error message if the operation failed.
             """
             cog = get_cog()
             if not cog:
@@ -298,46 +301,24 @@ class UserMemoryTools:
             try:
                 logger.info("Clearing personal memory", extra={"requested_user_id": user_id})
 
-                # Always clear for the requesting user when context is available.
-                context = cast(
-                    Optional[Union[discord.Interaction, discord.Message]],
-                    getattr(runtime, "message", None) or getattr(runtime, "interaction", None)
+                # Only ever the memory of the member who asks, whatever id the model passed.
+                message = getattr(runtime, "message", None)
+                effective_id = getattr(getattr(message, "author", None), "id", None)
+                if effective_id is None:
+                    return "Error: Unable to identify the requesting user to clear memory."
+
+                async def on_confirm() -> str:
+                    result_msg = await cog._clear_user_data(str(effective_id), message)
+                    # Invalidate ProceduralMemoryProvider cache so the next request
+                    # reflects the updated data without waiting for TTL expiry.
+                    await _invalidate_procedural_cache(effective_id)
+                    return result_msg
+
+                await ask_member(get_bot(), message, "clear_memory", on_confirm)
+                return (
+                    "Asked the user to confirm with a button. Nothing is cleared until they press Confirm; "
+                    "tell them so."
                 )
-                requester_id = None
-
-                if isinstance(context, discord.Message) and getattr(context, "author", None):
-                    requester_id = getattr(context.author, "id", None)
-                elif isinstance(context, discord.Interaction) and getattr(context, "user", None):
-                    requester_id = getattr(context.user, "id", None)
-
-                if requester_id:
-                    if str(requester_id) != str(user_id):
-                        logger.warning(
-                            "clear_user_memory: overriding provided user_id with requesting user",
-                            extra={"provided_user_id": user_id, "requester_id": requester_id}
-                        )
-                    effective_id = requester_id
-                else:
-                    try:
-                        effective_id = int(user_id)
-                    except Exception:
-                        logger.error(
-                            "clear_user_memory: unable to determine requesting user",
-                            extra={"provided_user_id": user_id}
-                        )
-                        return "Error: Unable to identify the requesting user to clear memory."
-
-                if not context:
-                    logger.error("clear_user_memory: no interaction or message context available")
-                    return "Error: Cannot clear memory without a message or interaction context."
-
-                result_msg = await cog._clear_user_data(str(effective_id), context)
-
-                # Invalidate ProceduralMemoryProvider cache so the next request
-                # reflects the updated data without waiting for TTL expiry.
-                await _invalidate_procedural_cache(effective_id)
-
-                return result_msg
 
             except Exception as e:
                 await func.report_error(
