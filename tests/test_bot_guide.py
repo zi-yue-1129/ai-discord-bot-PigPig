@@ -301,3 +301,50 @@ async def test_the_guide_tool_answers_from_the_live_bot_and_tools(monkeypatch: p
     assert asked == [(author, guild, "all")]
     assert "/play <query> [insert] — Play a song" in text
     assert "play_music (music)" in text
+
+
+class _QueueCog(commands.Cog):
+    """Mentions the group's name without belonging to it."""
+
+    @app_commands.command(name="clear", description="Empty the queue")
+    async def clear(self, interaction: discord.Interaction) -> None: ...
+
+
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+class _ToolsGroupCog(commands.GroupCog, group_name="queue", group_description="Queue tools"):
+    GUIDE_NOTES = "Only managers see these."
+    nested = app_commands.Group(name="file", description="Files")
+
+    @app_commands.command(name="move", description="Move a song")
+    async def move(self, interaction: discord.Interaction, position: int) -> None: ...
+
+    @nested.command(name="export", description="Export as text")
+    async def export(self, interaction: discord.Interaction) -> None: ...
+
+
+def _group_bot(*cogs: commands.Cog) -> SimpleNamespace:
+    return SimpleNamespace(cogs={cog.qualified_name: cog for cog in cogs})
+
+
+def test_the_subcommands_of_a_group_cog_are_collected_once_with_full_names() -> None:
+    found = collect_commands(_group_bot(_ToolsGroupCog()))
+
+    assert sorted(command.name for command in found) == ["queue file export", "queue move"]
+    for command in found:
+        assert command.restriction == "server only; needs permission manage_guild"
+        assert command.notes == "Only managers see these."
+        assert command.cog == "_ToolsGroupCog"
+    assert [p.name for p in next(c for c in found if c.name == "queue move").params] == ["position"]
+
+
+def test_a_group_name_lists_its_own_commands_before_mentions_and_names_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(self_knowledge, "MAX_MATCHES", 2)
+
+    text = build_guide("queue", collect_commands(_group_bot(_QueueCog(), _ToolsGroupCog())), [], history_limit=30)
+
+    assert "/queue move <position> — Move a song" in text
+    assert "/queue file export — Export as text" in text
+    assert "…and 1 more commands: /clear" in text

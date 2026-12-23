@@ -136,7 +136,9 @@ def collect_commands(bot: Any) -> List[CommandInfo]:
     found: List[CommandInfo] = []
     for cog in bot.cogs.values():
         notes = _clean(getattr(cog, "GUIDE_NOTES", ""))
-        for command in cog.get_app_commands():
+        # A GroupCog's commands hang off its group, which get_app_commands() leaves out.
+        group = getattr(cog, "app_command", None)
+        for command in [group] if group is not None else cog.get_app_commands():
             for name, leaf in _leaves(command):
                 found.append(_describe_command(cog.qualified_name, name, leaf, notes))
     return found
@@ -315,6 +317,11 @@ def _tool_matches(tool: Any, query: str) -> bool:
     return any(_mentions(text, query) for text in (tool.name, _ability_group(tool), tool.description or ""))
 
 
+def _named_first(commands: Sequence[CommandInfo], query: str) -> List[CommandInfo]:
+    """Put the command or command group called ``query`` ahead of mere mentions of the word."""
+    return sorted(commands, key=lambda command: not f"{command.name.lower()} ".startswith(f"{query} "))
+
+
 def _limited(items: List[str], noun: str) -> List[str]:
     """Keep the first ``MAX_MATCHES`` items and say how many were left out."""
     if len(items) <= MAX_MATCHES:
@@ -339,7 +346,7 @@ def build_guide(topic: str, commands: Sequence[CommandInfo], tools: Sequence[Any
     query = topic.strip().lstrip("/").lower()
     if not query:
         return _overview(commands, tools, history_limit)
-    matched = [command for command in commands if _command_matches(command, query)]
+    matched = _named_first([command for command in commands if _command_matches(command, query)], query)
     matched_commands = [render_command(command) for command in matched]
     matched_tools = [
         f"{tool.name} ({_ability_group(tool)}): {_first_paragraph(tool.description)}"
@@ -352,7 +359,11 @@ def build_guide(topic: str, commands: Sequence[CommandInfo], tools: Sequence[Any
         )
     sections = []
     if matched_commands:
-        body = "\n\n".join(_limited(matched_commands, "commands"))
+        body = "\n\n".join(matched_commands[:MAX_MATCHES])
+        if len(matched) > MAX_MATCHES:
+            # Named in full, so no subcommand of a large group goes unmentioned.
+            rest = ", ".join(f"/{command.name}" for command in matched[MAX_MATCHES:])
+            body += f"\n\n…and {len(matched) - MAX_MATCHES} more commands: {rest}"
         notes: Dict[str, str] = {}
         for command in matched[:MAX_MATCHES]:
             if command.notes:
