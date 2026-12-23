@@ -18,7 +18,7 @@ log = get_logger(server_id="Bot", source=__name__)
 
 from .checker import VersionChecker
 from .downloader import UpdateDownloader
-from .security import UpdatePermissionChecker, BackupManager, ConfigProtector
+from .security import UpdatePermissionChecker, BackupManager, ConfigProtector, USER_DATA_ITEMS
 from .notifier import DiscordNotifier
 from .restart import GracefulRestartManager
 from addons.settings import update_config
@@ -248,7 +248,9 @@ class UpdateManager:
                 self.status_tracker.update_status("updating", 60, "安裝更新...")
                 await self.notifier.notify_update_progress("安裝更新", 60)
                 
-                success = await self._install_update(download_path, update_info["latest_version"])
+                success = await self._install_update(
+                    download_path, update_info["latest_version"], backup_id
+                )
                 
                 if success:
                     # 5. 清理舊備份
@@ -330,13 +332,14 @@ class UpdateManager:
                     "backup_id": backup_id
                 }
     
-    async def _install_update(self, download_path: str, version: str) -> bool:
+    async def _install_update(self, download_path: str, version: str, backup_id: Optional[str] = None) -> bool:
         """
         安裝更新
         
         Args:
             download_path: 下載檔案路徑
             version: 版本號
+            backup_id: 要存放現有程式碼的備份 ID（未啟用備份時為 None）
             
         Returns:
             安裝是否成功
@@ -382,7 +385,7 @@ class UpdateManager:
             # 獲取保護檔案列表
             protected_files = set(self.config["security"]["protected_files"])
             protected_files.add("temp")  # 保護臨時目錄
-            protected_files.add("data/backups")  # 保護備份目錄
+            protected_files.update(USER_DATA_ITEMS)  # 即使設定檔漏列也不能動使用者資料
             
             # 增強 Git 保護邏輯
             self.logger.info("🛡️ === Git 保護檢查開始 ===")
@@ -397,22 +400,28 @@ class UpdateManager:
             
             self.logger.info(f"🛡️ 最終保護列表: {sorted(protected_files)}")
             
-            # 刪除舊檔案（除了保護檔案）
-            current_items = set(os.listdir("."))
-            self.logger.info("🗑️ === 開始清理舊檔案 ===")
-            
-            for item in current_items:
-                should_protect = (
+            def is_protected(item: str) -> bool:
+                return (
                     item in protected_files or
                     item.startswith('.git') or
                     item.startswith('.env') or
                     any(item.startswith(pf.rstrip('/')) for pf in protected_files if pf.endswith('/'))
                 )
-                
-                if should_protect:
-                    self.logger.info(f"🛡️ 保護項目: {item}")
-                    continue
-                    
+            
+            # 只取代新版本也有的項目；其他項目（venv、qdrant_storage、lavalink 等）不屬於發行內容，保留不動
+            replaced_items = sorted(
+                item for item in os.listdir(source_dir)
+                if not is_protected(item) and os.path.lexists(item)
+            )
+            
+            # 動到任何檔案之前，先備份即將被取代的程式碼
+            if backup_id:
+                await asyncio.to_thread(self.backup_manager.add_items_to_backup, backup_id, replaced_items)
+            
+            # 刪除舊檔案
+            self.logger.info("🗑️ === 開始清理舊檔案 ===")
+            
+            for item in replaced_items:
                 item_path = os.path.join(".", item)
                 try:
                     if os.path.isdir(item_path):
@@ -430,15 +439,9 @@ class UpdateManager:
             # 複製新檔案 - 增強保護
             self.logger.info("📦 === 開始複製新檔案 ===")
             
+            failed_items = []
             for item in os.listdir(source_dir):
-                should_skip = (
-                    item in protected_files or
-                    item.startswith('.git') or
-                    item.startswith('.env') or
-                    any(item.startswith(pf.rstrip('/')) for pf in protected_files if pf.endswith('/'))
-                )
-                
-                if should_skip:
+                if is_protected(item):
                     self.logger.info(f"⏭️ 跳過保護項目: {item}")
                     continue
                     
@@ -458,9 +461,12 @@ class UpdateManager:
                         shutil.copy2(source_item, dest_item)
                         self.logger.info(f"📄 已複製新檔案: {item}")
                 except Exception as e:
+                    failed_items.append(item)
                     self.logger.warning(f"❌ 複製項目失敗 {item}: {e}")
                     await func.report_error(e, f"addons/update/manager.py/_install_update/copy/{item}")
             
+            if failed_items:
+                raise Exception(f"複製新檔案失敗: {failed_items}")
             self.logger.info("✅ 新檔案複製完成")
             
             # 清理臨時目錄

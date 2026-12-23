@@ -3,6 +3,7 @@
 import asyncio
 import discord
 import logging
+import time
 from typing import TYPE_CHECKING, Union
 
 from function import func
@@ -65,6 +66,16 @@ class MessageTracker:
         # How often each channel's running pass was interrupted since it last finished.
         self._interrupts = {}
         self._state_locks = {}
+        # How often each channel's waiting pass was restarted by a new message there.
+        self._debounces = {}
+        # Per channel: failures in a row, when the first one was, and when to try again.
+        self._failures = {}
+        self._first_failure = {}
+        self._retry_at = {}
+        # Smaller batch sizes of channels whose full batch cannot be summarized.
+        self._batch_limits = {}
+        # When any channel was last summarized, which tells a bad batch from a model outage.
+        self._last_success = None
 
     def _state_lock(self, channel_id: int) -> asyncio.Lock:
         """Lock ordering reads and writes of one channel's memory state."""
@@ -139,9 +150,15 @@ class MessageTracker:
         if channel_id in self._running_channels:
             logger.debug(f"Memory processing already running for channel {channel_id}, not rescheduling")
             return
+        if time.monotonic() < self._retry_at.get(channel_id, 0.0):
+            logger.debug(f"Memory processing of channel {channel_id} failed recently, waiting before the next try")
+            return
 
         # Cancel any existing pending (still debouncing) task for this channel
         if channel_id in self._processing_tasks and not self._processing_tasks[channel_id].done():
+            if self._debounces.get(channel_id, 0) >= self.MAX_DEBOUNCES:
+                return
+            self._debounces[channel_id] = self._debounces.get(channel_id, 0) + 1
             self._processing_tasks[channel_id].cancel()
 
         self._start_delayed_processing(channel)
@@ -160,6 +177,7 @@ class MessageTracker:
                 # Limit global concurrent memory processing tasks across all channels
                 async with self._processing_semaphore:
                     self._running_channels.add(channel_id)
+                    self._debounces.pop(channel_id, None)
                     try:
                         await self._process_channel_memory(channel)
                     finally:
@@ -176,24 +194,35 @@ class MessageTracker:
     # After this many interrupted runs a channel's pass is left to finish, so constant
     # chatting elsewhere cannot postpone it forever.
     MAX_INTERRUPTS = 3
+    # After this many new messages a waiting pass is no longer restarted, so a channel that is
+    # never quiet for the whole delay is still summarized.
+    MAX_DEBOUNCES = 10
+    # Wait after a failed pass; doubles with every further failure up to the maximum.
+    RETRY_DELAY = 60.0
+    MAX_RETRY_DELAY = 3600.0
+    # Messages that fail for this long even on their own are given up on.
+    GIVE_UP_AFTER = 86400.0
 
     def interrupt_all(self):
         """
-        Interrupts pending and running memory processing and queues it again.
+        Interrupts running memory processing and queues it again.
         This is called when a high-priority conversation task (handle_message) starts.
 
-        A pass that is already writing its memories is left alone.
+        A pass that is still waiting uses no model yet and is left alone: restarting its delay
+        on every chat would postpone it for as long as the bot is busy. So is a pass that is
+        already writing its memories.
         """
         for channel_id, task in list(self._processing_tasks.items()):
             if task.done() or channel_id in self._committing:
                 continue
-            if channel_id in self._running_channels:
-                count = self._interrupts.get(channel_id, 0)
-                if count >= self.MAX_INTERRUPTS:
-                    continue
-                self._interrupts[channel_id] = count + 1
-                logger.info(f"High-priority message detected: Interrupting memory processing for channel {channel_id}.")
-                self._running_channels.discard(channel_id)
+            if channel_id not in self._running_channels:
+                continue
+            count = self._interrupts.get(channel_id, 0)
+            if count >= self.MAX_INTERRUPTS:
+                continue
+            self._interrupts[channel_id] = count + 1
+            logger.info(f"High-priority message detected: Interrupting memory processing for channel {channel_id}.")
+            self._running_channels.discard(channel_id)
             task.cancel()
             self._start_delayed_processing(self._channels[channel_id])
 
@@ -242,7 +271,8 @@ class MessageTracker:
             messages = []
             # Use a bounded limit based on message threshold to prevent memory exhaustion
             # Multiple of 2 provides a safety margin while preventing unbounded fetches
-            fetch_limit = getattr(self.settings, "message_threshold", 100) * 2
+            full_limit = getattr(self.settings, "message_threshold", 100) * 2
+            fetch_limit = min(full_limit, self._batch_limits.get(channel.id, full_limit))
             async for message in channel.history(after=start_timestamp, limit=fetch_limit):
                 messages.append(message)
             
@@ -266,7 +296,7 @@ class MessageTracker:
             )
             
             if event_summaries is None:
-                logger.warning(f"Summarizing channel {channel.id} failed; keeping the position to retry later")
+                await self._handle_failed_batch(channel, messages, fetch_limit)
                 return
             if not messages_to_process:
                 return
@@ -277,6 +307,7 @@ class MessageTracker:
                 # Nothing worth remembering is still a finished batch.
                 logger.info(f"No events summarized from {len(messages_to_process)} messages in channel {channel.id}")
                 await self._advance_state(channel.id, messages_to_process[-1].id, None)
+                self._record_success(channel.id, full_limit)
                 if len(messages) == fetch_limit:
                     self._start_delayed_processing(channel)
                 return
@@ -305,6 +336,7 @@ class MessageTracker:
             combined_summary = "\n".join([s.query_value for s in event_summaries])
             
             await self._advance_state(channel.id, messages_to_process[-1].id, combined_summary)
+            self._record_success(channel.id, full_limit)
             
             # Log successful update of channel memory state
             logger.info(f"Successfully updated memory state for channel {channel.id}, new start_message_id: {messages_to_process[-1].id}")
@@ -325,12 +357,72 @@ class MessageTracker:
             # Next time threshold is reached, it will try again from original state.
             return
         except Exception as e:
+            self._record_failure(channel.id)
             await func.report_error(e, f"Failed to process memory for channel {channel.id}")
         finally:
             self._committing.discard(channel.id)
             # Clear active task reference if we are the one registered
             if self._active_summarization_task == asyncio.current_task():
                 self._active_summarization_task = None
+
+    def _record_failure(self, channel_id: int) -> int:
+        """Notes a failed pass and sets when the channel may be tried again.
+
+        Returns:
+            How many passes of the channel have failed in a row.
+        """
+        failures = self._failures.get(channel_id, 0) + 1
+        self._failures[channel_id] = failures
+        self._first_failure.setdefault(channel_id, time.monotonic())
+        delay = min(self.RETRY_DELAY * 2 ** min(failures - 1, 10), self.MAX_RETRY_DELAY)
+        self._retry_at[channel_id] = time.monotonic() + delay
+        return failures
+
+    def _record_success(self, channel_id: int, full_limit: int) -> None:
+        """Notes a finished pass and lets a reduced batch size grow again."""
+        self._last_success = time.monotonic()
+        for record in (self._failures, self._first_failure, self._retry_at):
+            record.pop(channel_id, None)
+        if channel_id in self._batch_limits:
+            self._batch_limits[channel_id] *= 2
+            if self._batch_limits[channel_id] >= full_limit:
+                del self._batch_limits[channel_id]
+
+    async def _handle_failed_batch(self, channel, messages: list, fetch_limit: int) -> None:
+        """Backs off after a batch could not be summarized, so it cannot block the channel forever.
+
+        One message the model refuses, or a prompt that is too long, fails every time. From the
+        second failure on the batch is halved; when a single message still fails it is skipped,
+        unless nothing shows that the model works at all.
+
+        Args:
+            channel: The channel whose batch failed.
+            messages: The new messages of the batch.
+            fetch_limit: How many messages the batch could hold.
+        """
+        channel_id = channel.id
+        failures = self._record_failure(channel_id)
+        first_failure = self._first_failure[channel_id]
+        logger.warning(
+            f"Summarizing channel {channel_id} failed ({failures} in a row); keeping the position to retry later"
+        )
+        if failures < 2:
+            return
+        size = min(fetch_limit, len(messages))
+        if size > 1:
+            self._batch_limits[channel_id] = size // 2
+            return
+
+        model_works = self._last_success is not None and self._last_success > first_failure
+        if messages and (model_works or time.monotonic() - first_failure > self.GIVE_UP_AFTER):
+            logger.warning(f"Skipping message {messages[-1].id} in channel {channel_id}: it cannot be summarized")
+            # One past the message, so that the next batch does not start with it again.
+            await self._advance_state(channel_id, messages[-1].id + 1, None)
+            self._retry_at.pop(channel_id, None)
+            # The next message is only given up on after new proof that the model works.
+            self._first_failure.pop(channel_id, None)
+            if len(messages) == fetch_limit:
+                self._start_delayed_processing(channel)
 
     async def _advance_state(self, channel_id: int, last_message_id: int, summary_text) -> None:
         """Marks everything up to ``last_message_id`` as processed.

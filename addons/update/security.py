@@ -19,6 +19,58 @@ import asyncio
 log = get_logger(server_id="Bot", source=__name__)
 logger = log
 
+# 使用者資料：更新與回滾都不得刪除或覆蓋的頂層項目
+USER_DATA_ITEMS = ("data", "logs", "configs", ".git", ".env")
+
+
+def _remove_path(path: str) -> None:
+    """刪除檔案、連結或目錄（不存在時不動作）"""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def _replace_path(source: str, target: str) -> None:
+    """
+    以 source 的副本取代 target
+    
+    副本完整寫好之後才會動到現有項目；換上失敗時會把原項目放回去。
+    
+    Args:
+        source: 來源檔案或目錄
+        target: 要取代的檔案或目錄
+    """
+    target = os.path.normpath(target)
+    staged, previous = f"{target}.restore_new", f"{target}.restore_old"
+    if os.path.dirname(target):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+    _remove_path(staged)
+    try:
+        if os.path.isdir(source):
+            shutil.copytree(source, staged, symlinks=True)
+        else:
+            shutil.copy2(source, staged)
+        
+        if os.path.lexists(target):
+            _remove_path(previous)
+            os.rename(target, previous)
+            try:
+                os.rename(staged, target)
+            except OSError:
+                os.rename(previous, target)
+                raise
+        else:
+            os.rename(staged, target)
+    except Exception:
+        _remove_path(staged)
+        raise
+    # 新內容已就位，舊項目刪不掉不算失敗
+    try:
+        _remove_path(previous)
+    except OSError as e:
+        log.warning(f"無法刪除舊項目 {previous}: {e}")
+
 
 class UpdatePermissionChecker:
     """更新權限檢查器"""
@@ -242,9 +294,57 @@ class BackupManager:
             asyncio.create_task(func.report_error(e, f"addons/update/security.py/_backup_directory_safely/{source_dir}"))
             raise
     
+    def add_items_to_backup(self, backup_id: str, items: List[str]) -> None:
+        """
+        把即將被更新取代的程式碼加入既有備份，讓回滾有東西可以恢復
+        
+        任何一項複製失敗都會拋出例外：不完整的程式碼備份不能用來回滾。
+        
+        Args:
+            backup_id: 備份 ID
+            items: 頂層檔案或目錄名稱
+        """
+        backup_path = os.path.join(self.backup_dir, backup_id)
+        info_path = os.path.join(backup_path, "backup_info.json")
+        with open(info_path, 'r', encoding='utf-8') as f:
+            backup_info = json.load(f)
+        
+        added = []
+        for item in items:
+            dest_path = os.path.join(backup_path, item)
+            if os.path.isdir(item):
+                shutil.copytree(item, dest_path, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
+                added.append(f"dir:{item}")
+            else:
+                shutil.copy2(item, dest_path)
+                added.append(f"file:{item}")
+        
+        backup_info["backed_up_items"] = backup_info.get("backed_up_items", []) + added
+        with open(info_path, 'w', encoding='utf-8') as f:
+            json.dump(backup_info, f, indent=2, ensure_ascii=False)
+    
+    def _is_user_data(self, item_path: str) -> bool:
+        """
+        判斷回滾時是否不得更動該項目
+        
+        Args:
+            item_path: 正規化後的相對路徑
+            
+        Returns:
+            屬於使用者資料，或與備份目錄互相包含時為 True
+        """
+        if os.path.normcase(item_path).split(os.sep)[0] in USER_DATA_ITEMS:
+            return True
+        item_real = os.path.realpath(item_path)
+        backup_real = os.path.realpath(self.backup_dir)
+        try:
+            return os.path.commonpath([item_real, backup_real]) in (item_real, backup_real)
+        except ValueError:  # 不同磁碟機
+            return False
+    
     def rollback_to_backup(self, backup_id: str) -> bool:
         """
-        回滾到指定備份
+        回滾到指定備份（只恢復程式碼，不動 data/、logs/、configs/、.git/、.env）
         
         Args:
             backup_id: 備份 ID
@@ -269,6 +369,7 @@ class BackupManager:
                 backup_info = json.load(f)
             
             backed_up_items = backup_info.get("backed_up_items", [])
+            failed_items = []
             
             # 執行回滾
             for item in backed_up_items:
@@ -302,35 +403,24 @@ class BackupManager:
                     self.logger.warning(f"不安全的路徑，跳過: {item_path}")
                     continue
                 
-                # 刪除現有項目
-                if os.path.exists(item_path):
-                    try:
-                        if os.path.isdir(item_path):
-                            shutil.rmtree(item_path)
-                        else:
-                            os.remove(item_path)
-                        self.logger.debug(f"已刪除現有項目: {item_path}")
-                    except Exception as e:
-                        self.logger.error(f"刪除現有項目失敗 {item_path}: {e}")
-                        asyncio.create_task(func.report_error(e, f"addons/update/security.py/rollback_to_backup/delete/{item_path}"))
-                        continue
+                # 更新流程不會更動使用者資料，回滾也絕不能碰（備份本身就在 data/ 裡）
+                if self._is_user_data(normalized_item_path):
+                    self.logger.debug(f"回滾不處理使用者資料: {item_path}")
+                    continue
                 
-                # 恢復備份項目
+                # 恢復備份項目：先複製完成，再換掉現有項目
                 try:
-                    if item_type == "dir":
-                        shutil.copytree(source_path, item_path)
-                        self.logger.debug(f"已恢復目錄: {item_path}")
-                    else:
-                        # 確保父目錄存在
-                        parent_dir = os.path.dirname(item_path)
-                        if parent_dir:
-                            os.makedirs(parent_dir, exist_ok=True)
-                        shutil.copy2(source_path, item_path)
-                        self.logger.debug(f"已恢復檔案: {item_path}")
+                    _replace_path(source_path, normalized_item_path)
+                    self.logger.debug(f"已恢復項目: {item_path}")
                 except Exception as e:
+                    failed_items.append(item_path)
                     self.logger.error(f"恢復備份項目失敗 {item_path}: {e}")
                     asyncio.create_task(func.report_error(e, f"addons/update/security.py/rollback_to_backup/restore/{item_path}"))
                     continue
+            
+            if failed_items:
+                self.logger.error(f"回滾不完整 {backup_id}，未能恢復: {failed_items}")
+                return False
             
             self.logger.info(f"回滾到備份成功: {backup_id}")
             return True
@@ -487,13 +577,7 @@ class ConfigProtector:
                 source_path = os.path.join(backup_path, config_file)
                 
                 if os.path.exists(source_path):
-                    if os.path.isdir(source_path):
-                        if os.path.exists(config_file):
-                            shutil.rmtree(config_file)
-                        shutil.copytree(source_path, config_file)
-                    else:
-                        os.makedirs(os.path.dirname(config_file), exist_ok=True)
-                        shutil.copy2(source_path, config_file)
+                    _replace_path(source_path, config_file)
             
             return True
             
@@ -510,15 +594,8 @@ class ConfigProtector:
             驗證是否通過
         """
         try:
-            # 檢查關鍵配置檔案是否存在
-            critical_files = ["settings.json", ".env"]
-            
-            for file_path in critical_files:
-                if not os.path.exists(file_path):
-                    self.logger.error(f"關鍵配置檔案不存在: {file_path}")
-                    return False
-            
-            # 驗證 JSON 檔案格式
+            # settings.json 已不再使用，Docker 也沒有 .env（改用環境變數），
+            # 因此不檢查檔案是否存在，只驗證存在的 JSON 檔案格式
             json_files = ["settings.json", "data/update_config.json"]
             
             for file_path in json_files:

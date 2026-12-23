@@ -8,7 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 import httpx
 
@@ -97,13 +97,21 @@ def _backup_name(path: Path) -> str:
 
 
 def _copy_database(source: Path, destination: Path) -> None:
-    """Takes a consistent copy of a database that may be in use."""
+    """Takes a consistent copy of a database that may be in use and checks that it is readable.
+
+    Raises:
+        sqlite3.Error: The copy failed, or the database is damaged.
+    """
     destination.parent.mkdir(parents=True, exist_ok=True)
     src = sqlite3.connect(f"{source.resolve().as_uri()}?mode=rw", uri=True, timeout=30.0)
     try:
         dst = sqlite3.connect(str(destination))
         try:
             src.backup(dst)
+            # Damaged pages are copied without an error.
+            problem = dst.execute("PRAGMA quick_check(1)").fetchone()[0]
+            if problem != "ok":
+                raise sqlite3.DatabaseError(f"the database is damaged: {problem}")
         finally:
             dst.close()
     finally:
@@ -149,29 +157,34 @@ def _finished_backups(root: Path) -> List[Path]:
     return sorted(p for p in root.iterdir() if p.is_dir() and _STAMP.match(p.name) and (p / _MANIFEST).is_file())
 
 
-def _has_snapshot(backup: Path) -> bool:
+def _contents(backup: Path) -> Set[str]:
+    """What a backup holds: its database names, plus "qdrant" when it has a snapshot."""
     try:
-        return bool(json.loads((backup / _MANIFEST).read_text(encoding="utf-8")).get("qdrant"))
-    except (OSError, ValueError):
-        return False
+        manifest = json.loads((backup / _MANIFEST).read_text(encoding="utf-8"))
+        return set(manifest.get("databases") or []) | ({"qdrant"} if manifest.get("qdrant") else set())
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
 
 
 def rotate(root: Path, keep: int) -> List[str]:
     """Deletes backups beyond the newest ``keep``.
 
-    The newest backup holding a Qdrant snapshot is kept even when older than that, so a
-    Qdrant that stays down cannot rotate away the last good copy of the memories.
+    The newest backup holding a given database or the Qdrant snapshot is kept even when older
+    than that, so a database that stays damaged or missing, or a Qdrant that stays down,
+    cannot rotate away the last good copy.
 
     Returns:
         The names of the deleted backups.
     """
     backups = _finished_backups(root)
-    last_snapshot = next((b for b in reversed(backups) if _has_snapshot(b)), None)
     removed = []
-    for backup in backups[:-keep]:
-        if backup != last_snapshot:
+    seen: Set[str] = set()
+    for age, backup in enumerate(reversed(backups)):
+        contents = _contents(backup)
+        if age >= keep and contents <= seen:
             shutil.rmtree(backup)
             removed.append(backup.name)
+        seen |= contents
     return removed
 
 
@@ -224,6 +237,9 @@ def create_backup(
     work = root / f"{name}.partial"
     work.mkdir()
     manifest: Dict[str, Any] = {"name": name, "databases": [], "qdrant": None, "errors": []}
+    if previous:
+        missing = _contents(previous[-1]) - {"qdrant"} - {_backup_name(p) for p in databases}
+        manifest["errors"] += [f"{name}: in the previous backup but now missing or empty" for name in sorted(missing)]
     try:
         for database in databases:
             inside = _backup_name(database)

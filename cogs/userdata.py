@@ -27,10 +27,12 @@ including preferences, display names, and interaction rules stored in a database
 """
 
 import asyncio
+import functools
 import json
 from addons.logging import get_logger
 import re
-from typing import Any, Dict, List, Optional, Union, cast
+from weakref import WeakValueDictionary
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Union, cast
 
 import discord
 from discord import app_commands
@@ -98,6 +100,27 @@ Intelligently merge existing user data with new data to return complete and accu
 If the new data conflicts with the old data (e.g., a changed preference), the new data should take precedence and overwrite the conflicting part.
 Maintain data integrity and consistency.
 Keep each piece of information in the language it was given in; do not translate it."""
+
+
+# One lock per member; an entry disappears once no save or clear holds or awaits it.
+_user_memory_locks: "WeakValueDictionary[str, asyncio.Lock]" = WeakValueDictionary()
+
+
+def _one_at_a_time_per_user(method: Callable[..., Awaitable[str]]) -> Callable[..., Awaitable[str]]:
+    """Runs a member's memory writes one after another.
+
+    A save reads the memory, waits seconds for the merge model and writes the result, so a
+    save or clear of the same member meanwhile would be overwritten.
+    """
+    @functools.wraps(method)
+    async def wrapper(self: Any, user_id: str, *args: Any, **kwargs: Any) -> str:
+        lock = _user_memory_locks.get(str(user_id))
+        if lock is None:
+            lock = _user_memory_locks[str(user_id)] = asyncio.Lock()
+        async with lock:
+            return await method(self, user_id, *args, **kwargs)
+
+    return wrapper
 
 
 class UserDataResponse(BaseModel):
@@ -555,7 +578,11 @@ class UserDataCog(commands.Cog):
             {"role": "user", "content": user_prompt}
         ])
 
-        merged_content = str(response.content)
+        # Some models (Gemini 3) answer with a list of blocks; only the text ones are knowledge.
+        content = response.content
+        if isinstance(content, list):
+            content = "".join(b if isinstance(b, str) else str(b.get("text") or "") for b in content)
+        merged_content = str(content or "")
         self.logger.info(f"Merge successful. New content length: {len(merged_content)}")
         return merged_content
 
@@ -598,6 +625,11 @@ class UserDataCog(commands.Cog):
                         target_type,
                         category,
                         guild_id=guild_id or "0",
+                    )
+                if not merged.strip():
+                    self.logger.warning(f"Refusing to save empty {target_type} knowledge for {target_id}")
+                    return (
+                        f"Not saved: the model returned an empty answer. The {target_type} knowledge is unchanged."
                     )
                 if len(merged) > MAX_KNOWLEDGE_CHARS:
                     self.logger.warning(
@@ -674,6 +706,7 @@ class UserDataCog(commands.Cog):
                 await func.report_error(e, f"clear_knowledge_data failed ({target_type}:{target_id})")
                 return f"Error: {str(e)}"
 
+    @_one_at_a_time_per_user
     async def _save_user_data(
         self,
         user_id: str,
@@ -1134,6 +1167,7 @@ class UserDataCog(commands.Cog):
                 fallback_key="invalid_action"
             )
 
+    @_one_at_a_time_per_user
     async def _clear_user_data(self, user_id: str, context: Union[discord.Interaction, discord.Message]) -> str:
         """Core logic for clearing user data.
 
