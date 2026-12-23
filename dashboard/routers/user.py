@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from addons.logging import get_logger
+from addons.memory_locks import user_memory_lock
 from addons.visibility import can_read
 from dashboard.middleware.permission import get_current_user
 from dashboard.middleware.rate_limit import enforce_api_limit, read_json_limited
@@ -190,51 +191,52 @@ async def update_procedural_memory(
     if not _PROCEDURAL_DB.exists():
         raise HTTPException(status_code=404, detail="Memory database not found")
 
-    try:
-        async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
-            cursor = await db.execute(
-                "SELECT discord_id FROM users WHERE discord_id = ?", (user_id,)
-            )
-            row = await cursor.fetchone()
-            if row is None:
-                raise HTTPException(status_code=404, detail="User memory record not found")
+    async with user_memory_lock(user_id):
+        try:
+            async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
+                cursor = await db.execute(
+                    "SELECT discord_id FROM users WHERE discord_id = ?", (user_id,)
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    raise HTTPException(status_code=404, detail="User memory record not found")
 
-            stored = await (await db.execute(
-                "SELECT procedural_memory, user_background FROM users WHERE discord_id = ?", (user_id,)
-            )).fetchone()
+                stored = await (await db.execute(
+                    "SELECT procedural_memory, user_background FROM users WHERE discord_id = ?", (user_id,)
+                )).fetchone()
 
-            for name, text, old in (
-                ("procedural_memory", procedural_memory, stored[0]),
-                ("user_background", user_background, stored[1]),
-            ):
-                # A text the bot itself wrote may be longer; it can still be edited, not extended.
-                limit = max(MAX_MEMORY_CHARS, len(old or ""))
-                if text is not None and len(str(text)) > limit:
-                    raise HTTPException(status_code=400, detail=f"'{name}' may be at most {limit} characters long")
+                for name, text, old in (
+                    ("procedural_memory", procedural_memory, stored[0]),
+                    ("user_background", user_background, stored[1]),
+                ):
+                    # A text the bot itself wrote may be longer; it can still be edited, not extended.
+                    limit = max(MAX_MEMORY_CHARS, len(old or ""))
+                    if text is not None and len(str(text)) > limit:
+                        raise HTTPException(status_code=400, detail=f"'{name}' may be at most {limit} characters long")
 
-            # [source: ...] tags say where a fact was told; a member cannot add one by hand.
-            updates = []
-            params = []
-            if procedural_memory is not None:
-                updates.append("procedural_memory = ?")
-                params.append(drop_unknown_tags(str(procedural_memory), stored[0]))
-            if user_background is not None:
-                updates.append("user_background = ?")
-                params.append(drop_unknown_tags(str(user_background), stored[1]))
+                # [source: ...] tags say where a fact was told; a member cannot add one by hand.
+                updates = []
+                params = []
+                if procedural_memory is not None:
+                    updates.append("procedural_memory = ?")
+                    params.append(drop_unknown_tags(str(procedural_memory), stored[0]))
+                if user_background is not None:
+                    updates.append("user_background = ?")
+                    params.append(drop_unknown_tags(str(user_background), stored[1]))
 
-            params.append(user_id)
-            await db.execute(
-                f"UPDATE users SET {', '.join(updates)} WHERE discord_id = ?",
-                params,
-            )
-            await db.commit()
-    except HTTPException:
-        raise
-    except Exception as exc:
-        log.error(f"update_procedural_memory failed for {user_id}: {exc}")
-        raise HTTPException(status_code=503, detail="Memory database temporarily unavailable")
+                params.append(user_id)
+                await db.execute(
+                    f"UPDATE users SET {', '.join(updates)} WHERE discord_id = ?",
+                    params,
+                )
+                await db.commit()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            log.error(f"update_procedural_memory failed for {user_id}: {exc}")
+            raise HTTPException(status_code=503, detail="Memory database temporarily unavailable")
 
-    await forget_member(request.app.state.bot, user_id, erased=False)
+        await forget_member(request.app.state.bot, user_id, erased=False)
     log.info(f"User {user_id} updated procedural memory")
     return JSONResponse({"detail": "Memory updated", "user_id": user_id})
 
@@ -481,20 +483,21 @@ async def delete_user_memory(
     user_id: str = user["sub"]
     deleted: dict[str, int] = {}
 
-    # Delete from procedural memory DB
-    if _PROCEDURAL_DB.exists():
-        try:
-            async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
-                c = await db.execute("DELETE FROM users WHERE discord_id = ?", (user_id,))
-                deleted["procedural_users"] = c.rowcount
-                deleted.update(await delete_member_stats(db, user_id))
-                await db.commit()
-        except Exception as exc:
-            log.error(f"Failed to delete procedural memory for {user_id}: {exc}")
-            raise HTTPException(
-                status_code=503, detail="Failed to delete memory data"
-            )
-        await forget_member(request.app.state.bot, user_id, erased=True)
+    async with user_memory_lock(user_id):
+        # Delete from procedural memory DB
+        if _PROCEDURAL_DB.exists():
+            try:
+                async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
+                    c = await db.execute("DELETE FROM users WHERE discord_id = ?", (user_id,))
+                    deleted["procedural_users"] = c.rowcount
+                    deleted.update(await delete_member_stats(db, user_id))
+                    await db.commit()
+            except Exception as exc:
+                log.error(f"Failed to delete procedural memory for {user_id}: {exc}")
+                raise HTTPException(
+                    status_code=503, detail="Failed to delete memory data"
+                )
+            await forget_member(request.app.state.bot, user_id, erased=True)
 
     # Delete from stats DB
     stats_db = Path(ROOT_DIR) / "data" / "stats" / "stats.db"

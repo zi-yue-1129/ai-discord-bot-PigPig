@@ -146,3 +146,74 @@ async def test_rollback_ignores_user_data_listed_in_a_backup(install, item):
     backups.rollback_to_backup(backup_id)
 
     assert _tree(".") == before and os.path.isdir(root)
+
+
+@pytest.mark.asyncio
+async def test_rollback_staging_cannot_delete_a_backup_directory(install: Path) -> None:
+    """A pre-existing staging name may itself contain the only backup."""
+    backups = security.BackupManager("cogs.restore_new/backups")
+    backup_id = backups.create_backup([])
+    backups.add_items_to_backup(backup_id, ["cogs"])
+    _write("cogs/a.py", "updated")
+
+    assert backups.rollback_to_backup(backup_id)
+    assert Path("cogs/a.py").read_text() == "old"
+    assert Path(backups.backup_dir, backup_id, "cogs/a.py").read_text() == "old"
+
+
+@pytest.mark.asyncio
+async def test_rollback_does_not_follow_an_alias_into_data(install: Path) -> None:
+    """An old manifest can name a path through a symlink to live data."""
+    backups = security.BackupManager()
+    backup_id = backups.create_backup([])
+    root = Path(backups.backup_dir, backup_id)
+    Path("alias").symlink_to("data", target_is_directory=True)
+    _write(str(root / "alias/memory/procedural.db"), "stale")
+    info_path = root / "backup_info.json"
+    info = json.loads(info_path.read_text())
+    info["backed_up_items"] = ["dir:alias/memory"]
+    info_path.write_text(json.dumps(info))
+
+    assert backups.rollback_to_backup(backup_id)
+    assert Path("data/memory/procedural.db").read_text() == "live db"
+
+
+@pytest.mark.asyncio
+async def test_install_keeps_a_custom_backup_directory(install: Path) -> None:
+    """An archive must never replace a top-level ancestor of its backup."""
+    _release()
+    manager = _manager(protected=[])
+    manager.backup_manager = security.BackupManager("cogs/backups")
+    result = await manager.execute_update()
+
+    assert result["success"], result
+    assert Path("cogs/a.py").read_text() == "old"
+    assert Path("cogs/backups", result["backup_id"], "backup_info.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_failed_update_removes_new_release_items(install: Path) -> None:
+    """Rollback restores the previous release including the absence of new files."""
+    _release()
+    with zipfile.ZipFile("release.zip", "a") as archive:
+        archive.writestr("ai-discord-bot-PigPig-2/new_module.py", "new")
+    manager = _manager()
+    manager._verify_installation = lambda: False
+
+    result = await manager.execute_update()
+
+    assert not result["success"]
+    assert not Path("new_module.py").exists()
+    assert Path("cogs/a.py").read_text() == "old"
+
+
+@pytest.mark.asyncio
+async def test_missing_code_in_backup_is_a_failed_rollback(install: Path) -> None:
+    """A missing manifest entry cannot be reported as a successful recovery."""
+    backups = security.BackupManager()
+    backup_id = backups.create_backup([])
+    backups.add_items_to_backup(backup_id, ["bot.py"])
+    Path(backups.backup_dir, backup_id, "bot.py").unlink()
+
+    assert backups.rollback_to_backup(backup_id) is False
+    assert Path("bot.py").read_text() == "old"

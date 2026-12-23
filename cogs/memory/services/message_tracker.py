@@ -1,10 +1,10 @@
-# cogs/memory/services/message_tracker.py
+"""Tracks channel messages and schedules incremental memory summarization."""
 
 import asyncio
 import discord
 import logging
 import time
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 from function import func
 from addons.settings import MemoryConfig
@@ -37,7 +37,7 @@ class MessageTracker:
     Tracks new messages in channels for the memory system.
     """
 
-    def __init__(self, bot: 'Bot', storage: 'StorageInterface', settings: MemoryConfig):
+    def __init__(self, bot: 'Bot', storage: 'StorageInterface', settings: MemoryConfig) -> None:
         """
         Initializes the MessageTracker.
 
@@ -81,7 +81,7 @@ class MessageTracker:
         """Lock ordering reads and writes of one channel's memory state."""
         return self._state_locks.setdefault(channel_id, asyncio.Lock())
 
-    async def track_message(self, message: discord.Message):
+    async def track_message(self, message: discord.Message) -> None:
         """
         Tracks a message, adding it to the pending list if it's not from a bot
         and not in an excluded channel. Also updates channel memory state.
@@ -134,7 +134,9 @@ class MessageTracker:
         except Exception as e:
             await func.report_error(e, f"Failed to track message {message.id}")
 
-    def _schedule_processing(self, channel: Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]):
+    def _schedule_processing(
+        self, channel: Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]
+    ) -> None:
         """
         Schedules channel memory processing with a debounce delay.
         This prevents the background LLM task from competing with 
@@ -163,12 +165,15 @@ class MessageTracker:
 
         self._start_delayed_processing(channel)
 
-    def _start_delayed_processing(self, channel: Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]):
+    def _start_delayed_processing(
+        self, channel: Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]
+    ) -> None:
         """Creates the debounced background task for a channel without cancelling anything."""
         channel_id = channel.id
         self._channels[channel_id] = channel
 
-        async def delayed_process():
+        async def delayed_process() -> None:
+            """Wait for the debounce delay before running a memory pass."""
             try:
                 # Wait for inactivity before starting background LLM
                 delay = getattr(self.settings, "processing_delay", 30.0)
@@ -183,10 +188,11 @@ class MessageTracker:
                     finally:
                         self._running_channels.discard(channel_id)
             except asyncio.CancelledError:
-                # Task was cancelled because a new message arrived, expected behavior
-                pass
-            except Exception as e:
-                logger.error(f"Error in delayed memory processing for channel {channel_id}: {e}")
+                logger.debug("Memory pass cancelled for channel %s", channel_id)
+                return
+            except Exception:
+                # A later message can schedule another pass for this channel.
+                logger.error("Error in delayed memory processing for channel %s", channel_id, exc_info=True)
                 
         # Schedule the new task
         self._processing_tasks[channel_id] = asyncio.create_task(delayed_process())
@@ -203,7 +209,7 @@ class MessageTracker:
     # Messages that fail for this long even on their own are given up on.
     GIVE_UP_AFTER = 86400.0
 
-    def interrupt_all(self):
+    def interrupt_all(self) -> None:
         """
         Interrupts running memory processing and queues it again.
         This is called when a high-priority conversation task (handle_message) starts.
@@ -226,7 +232,9 @@ class MessageTracker:
             task.cancel()
             self._start_delayed_processing(self._channels[channel_id])
 
-    async def _process_channel_memory(self, channel: Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]):
+    async def _process_channel_memory(
+        self, channel: Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]
+    ) -> None:
         """
         Processes memory for a channel when threshold is reached.
         
@@ -245,46 +253,40 @@ class MessageTracker:
                 logger.error(f"No memory state found for channel {channel.id}")
                 return
             
-            # Get start message
+            # The state is an inclusive snowflake cursor. After a skipped message
+            # it may point at a snowflake that does not correspond to a message.
+            start_message_id = state["start_message_id"]
             start_message = None
             try:
-                start_message = await channel.fetch_message(state['start_message_id'])
+                start_message = await channel.fetch_message(start_message_id)
             except discord.NotFound:
-                logger.warning(f"Start message {state['start_message_id']} not found in channel {channel.id}, calculating timestamp from ID")
+                logger.debug("Start message %s not found in channel %s", start_message_id, channel.id)
             except discord.Forbidden:
                 logger.error(f"Permission denied to fetch start message {state['start_message_id']} in channel {channel.id}")
                 return
-                
-            # Get message history
-            all_messages = []
-            
-            if start_message:
-                # Use the actual message object
-                all_messages.append(start_message)
-                start_timestamp = start_message.created_at
-            else:
-                # Calculate timestamp from message ID when message is not found
-                start_timestamp = discord.utils.snowflake_time(state['start_message_id'])
-                logger.info(f"Calculated timestamp from message ID: {start_timestamp}")
-            
-            # Get messages after the calculated/found timestamp
-            messages = []
-            # Use a bounded limit based on message threshold to prevent memory exhaustion
-            # Multiple of 2 provides a safety margin while preventing unbounded fetches
-            full_limit = getattr(self.settings, "message_threshold", 100) * 2
+
+            all_messages = [start_message] if start_message else []
+            # Snowflakes within the same millisecond differ in their lower bits.
+            # A datetime cursor would lose those distinctions.
+            cursor = discord.Object(id=start_message_id if start_message else max(0, start_message_id - 1))
+            full_limit = max(1, getattr(self.settings, "message_threshold", 100) * 2)
             fetch_limit = min(full_limit, self._batch_limits.get(channel.id, full_limit))
-            async for message in channel.history(after=start_timestamp, limit=fetch_limit):
-                messages.append(message)
-            
-            all_messages.extend(messages)
-            
-            logger.info(f"Retrieved {len(all_messages)} messages for processing in channel {channel.id}")
+            # Fetch one extra message to tell whether the queue still needs draining.
+            async for message in channel.history(
+                after=cursor, limit=fetch_limit + 1 - len(all_messages), oldest_first=True
+            ):
+                all_messages.append(message)
+            has_more = len(all_messages) > fetch_limit
+            messages_to_process = all_messages[:fetch_limit]
+            if not messages_to_process:
+                return
+
+            logger.info(f"Retrieved {len(messages_to_process)} messages for processing in channel {channel.id}")
             
             # Initialize EventSummarizationService
             summarization_service = EventSummarizationService(self.bot, self.settings)
             
             # Call event summarization
-            messages_to_process = all_messages
             # Get previous summary for context
             channel_state = await self.storage.get_channel_memory_state(channel.id)
             previous_summary = channel_state.get("last_summary_text", "") if channel_state else ""
@@ -296,19 +298,23 @@ class MessageTracker:
             )
             
             if event_summaries is None:
-                await self._handle_failed_batch(channel, messages, fetch_limit)
+                await self._handle_failed_batch(channel, messages_to_process, has_more)
                 return
-            if not messages_to_process:
-                return
+
+            # A one-message batch must advance beyond its only message when more
+            # are available. Larger batches retain the last message as context.
+            next_start_id = messages_to_process[-1].id
+            if has_more and len(messages_to_process) == 1:
+                next_start_id += 1
 
             # From here the writes and the position move together; interrupt_all waits them out.
             self._committing.add(channel.id)
             if not event_summaries:
                 # Nothing worth remembering is still a finished batch.
                 logger.info(f"No events summarized from {len(messages_to_process)} messages in channel {channel.id}")
-                await self._advance_state(channel.id, messages_to_process[-1].id, None)
+                await self._advance_state(channel.id, next_start_id, None)
                 self._record_success(channel.id, full_limit)
-                if len(messages) == fetch_limit:
+                if has_more:
                     self._start_delayed_processing(channel)
                 return
             
@@ -335,7 +341,7 @@ class MessageTracker:
             # Combine all summaries into one text for the next context
             combined_summary = "\n".join([s.query_value for s in event_summaries])
             
-            await self._advance_state(channel.id, messages_to_process[-1].id, combined_summary)
+            await self._advance_state(channel.id, next_start_id, combined_summary)
             self._record_success(channel.id, full_limit)
             
             # Log successful update of channel memory state
@@ -344,7 +350,7 @@ class MessageTracker:
             # If the number of retrieved messages equals the fetch limit, it indicates
             # that there are likely more historical messages remaining in this channel.
             # We schedule another processing cycle to automatically drain the queue.
-            if len(messages) == fetch_limit:
+            if has_more:
                 logger.info(
                     f"Retrieved maximum batch size ({fetch_limit}) for channel {channel.id}. "
                     "More historical messages may remain. Scheduling next draining batch."
@@ -357,6 +363,8 @@ class MessageTracker:
             # Next time threshold is reached, it will try again from original state.
             return
         except Exception as e:
+            # Keep the cursor so the failed batch can be retried after backoff.
+            logger.error("Failed to process memory for channel %s", channel.id, exc_info=True)
             self._record_failure(channel.id)
             await func.report_error(e, f"Failed to process memory for channel {channel.id}")
         finally:
@@ -388,7 +396,12 @@ class MessageTracker:
             if self._batch_limits[channel_id] >= full_limit:
                 del self._batch_limits[channel_id]
 
-    async def _handle_failed_batch(self, channel, messages: list, fetch_limit: int) -> None:
+    async def _handle_failed_batch(
+        self,
+        channel: Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread],
+        messages: list[discord.Message],
+        has_more: bool,
+    ) -> None:
         """Backs off after a batch could not be summarized, so it cannot block the channel forever.
 
         One message the model refuses, or a prompt that is too long, fails every time. From the
@@ -397,8 +410,8 @@ class MessageTracker:
 
         Args:
             channel: The channel whose batch failed.
-            messages: The new messages of the batch.
-            fetch_limit: How many messages the batch could hold.
+            messages: All messages passed to the summarizer, including the start message.
+            has_more: Whether more messages remain beyond this batch.
         """
         channel_id = channel.id
         failures = self._record_failure(channel_id)
@@ -408,7 +421,7 @@ class MessageTracker:
         )
         if failures < 2:
             return
-        size = min(fetch_limit, len(messages))
+        size = len(messages)
         if size > 1:
             self._batch_limits[channel_id] = size // 2
             return
@@ -421,10 +434,11 @@ class MessageTracker:
             self._retry_at.pop(channel_id, None)
             # The next message is only given up on after new proof that the model works.
             self._first_failure.pop(channel_id, None)
-            if len(messages) == fetch_limit:
+            self._failures.pop(channel_id, None)
+            if has_more:
                 self._start_delayed_processing(channel)
 
-    async def _advance_state(self, channel_id: int, last_message_id: int, summary_text) -> None:
+    async def _advance_state(self, channel_id: int, last_message_id: int, summary_text: Optional[str]) -> None:
         """Marks everything up to ``last_message_id`` as processed.
 
         Args:
@@ -451,7 +465,7 @@ class MessageTracker:
         """
         return self._pending_message_count
 
-    def reset_pending_count(self):
+    def reset_pending_count(self) -> None:
         """
         Resets the pending message count to zero.
         """

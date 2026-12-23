@@ -31,7 +31,6 @@ import functools
 import json
 from addons.logging import get_logger
 import re
-from weakref import WeakValueDictionary
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Union, cast
 
 import discord
@@ -43,6 +42,7 @@ from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
 
 from addons.settings import prompt_config
+from addons.memory_locks import user_memory_lock
 from cogs.memory.users.manager import SQLiteUserManager
 from cogs.memory.users.models import UserInfo
 from llm.memory.source_label import SOURCE_TAG_INSTRUCTION, reattach_source_tags, render_sources, tag_with_source
@@ -102,10 +102,6 @@ Maintain data integrity and consistency.
 Keep each piece of information in the language it was given in; do not translate it."""
 
 
-# One lock per member; an entry disappears once no save or clear holds or awaits it.
-_user_memory_locks: "WeakValueDictionary[str, asyncio.Lock]" = WeakValueDictionary()
-
-
 def _one_at_a_time_per_user(method: Callable[..., Awaitable[str]]) -> Callable[..., Awaitable[str]]:
     """Runs a member's memory writes one after another.
 
@@ -114,10 +110,7 @@ def _one_at_a_time_per_user(method: Callable[..., Awaitable[str]]) -> Callable[.
     """
     @functools.wraps(method)
     async def wrapper(self: Any, user_id: str, *args: Any, **kwargs: Any) -> str:
-        lock = _user_memory_locks.get(str(user_id))
-        if lock is None:
-            lock = _user_memory_locks[str(user_id)] = asyncio.Lock()
-        async with lock:
+        async with user_memory_lock(user_id):
             return await method(self, user_id, *args, **kwargs)
 
     return wrapper
@@ -581,8 +574,18 @@ class UserDataCog(commands.Cog):
         # Some models (Gemini 3) answer with a list of blocks; only the text ones are knowledge.
         content = response.content
         if isinstance(content, list):
-            content = "".join(b if isinstance(b, str) else str(b.get("text") or "") for b in content)
-        merged_content = str(content or "")
+            text_blocks = []
+            for block in content:
+                if isinstance(block, str):
+                    text_blocks.append(block)
+                elif isinstance(block, dict) and block.get("type") == "text":
+                    text = block.get("text")
+                    if isinstance(text, str):
+                        text_blocks.append(text)
+            content = "".join(text_blocks)
+        if not isinstance(content, str):
+            raise ValueError("Knowledge merge returned an invalid content type")
+        merged_content = content
         self.logger.info(f"Merge successful. New content length: {len(merged_content)}")
         return merged_content
 

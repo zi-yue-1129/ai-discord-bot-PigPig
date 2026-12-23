@@ -158,12 +158,14 @@ def _finished_backups(root: Path) -> List[Path]:
 
 
 def _contents(backup: Path) -> Set[str]:
-    """What a backup holds: its database names, plus "qdrant" when it has a snapshot."""
-    try:
-        manifest = json.loads((backup / _MANIFEST).read_text(encoding="utf-8"))
-        return set(manifest.get("databases") or []) | ({"qdrant"} if manifest.get("qdrant") else set())
-    except (OSError, ValueError, AttributeError, TypeError):
-        return set()
+    """Read a backup's inventory, raising if it cannot be trusted."""
+    manifest = json.loads((backup / _MANIFEST).read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("databases"), list):
+        raise ValueError(f"Invalid backup manifest: {backup}")
+    databases = manifest["databases"]
+    if any(not isinstance(database, str) for database in databases):
+        raise ValueError(f"Invalid database inventory: {backup}")
+    return set(databases) | ({"qdrant"} if manifest.get("qdrant") else set())
 
 
 def rotate(root: Path, keep: int) -> List[str]:
@@ -177,10 +179,12 @@ def rotate(root: Path, keep: int) -> List[str]:
         The names of the deleted backups.
     """
     backups = _finished_backups(root)
+    # Validate every inventory before deleting any backup.
+    inventory = {backup: _contents(backup) for backup in backups}
     removed = []
     seen: Set[str] = set()
     for age, backup in enumerate(reversed(backups)):
-        contents = _contents(backup)
+        contents = inventory[backup]
         if age >= keep and contents <= seen:
             shutil.rmtree(backup)
             removed.append(backup.name)
@@ -234,12 +238,21 @@ def create_backup(
         raise OSError(f"Not enough space for a backup: {needed} bytes needed, {free} free")
 
     name = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    expected = {_backup_name(Path(path)) for path in extra_databases if path}
+    inventory_errors = []
+    for backup in previous:
+        try:
+            expected.update(_contents(backup) - {"qdrant"})
+        except (OSError, ValueError) as error:
+            # New copies can still be made, but rotation must wait until the inventory is repaired.
+            inventory_errors.append(f"{backup.name}: could not read backup manifest: {error}")
+    missing = expected - {_backup_name(database) for database in databases}
     work = root / f"{name}.partial"
     work.mkdir()
-    manifest: Dict[str, Any] = {"name": name, "databases": [], "qdrant": None, "errors": []}
-    if previous:
-        missing = _contents(previous[-1]) - {"qdrant"} - {_backup_name(p) for p in databases}
-        manifest["errors"] += [f"{name}: in the previous backup but now missing or empty" for name in sorted(missing)]
+    manifest: Dict[str, Any] = {"name": name, "databases": [], "qdrant": None, "errors": list(inventory_errors)}
+    manifest["errors"].extend(
+        f"{database}: expected database is missing, empty or invalid" for database in sorted(missing)
+    )
     try:
         for database in databases:
             inside = _backup_name(database)
@@ -263,5 +276,6 @@ def create_backup(
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    rotate(root, config.keep)
+    if not inventory_errors:
+        rotate(root, config.keep)
     return manifest

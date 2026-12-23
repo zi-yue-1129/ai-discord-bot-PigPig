@@ -6,7 +6,6 @@ inside jokes, relationships, and special events.
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from datetime import datetime
 from typing import Optional
 
@@ -38,12 +37,15 @@ class KnowledgeStorage:
 
         Returns:
             The stored knowledge content as a string, or None if not found.
+
+        Raises:
+            DatabaseError: Reading the knowledge failed.
         """
         try:
             return await asyncio.to_thread(self._get_knowledge_sync, target_type, target_id)
         except Exception as e:
             await func.report_error(e, f"get_knowledge failed (type: {target_type}, id: {target_id})")
-            return None
+            raise
 
     def _get_knowledge_sync(self, target_type: str, target_id: str) -> Optional[str]:
         with self.db.get_connection() as conn:
@@ -68,10 +70,17 @@ class KnowledgeStorage:
 
         Returns:
             True if successful, False otherwise.
+
+        Raises:
+            ValueError: The supplied knowledge is not nonempty text.
         """
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Knowledge must be nonempty text")
         try:
             return await asyncio.to_thread(self._update_knowledge_sync, target_type, target_id, content)
         except Exception as e:
+            # The caller checks the returned status before reporting a successful write.
+            self.logger.error("Could not update knowledge", exception=e, exc_info=True)
             await func.report_error(e, f"update_knowledge failed (type: {target_type}, id: {target_id})")
             return False
 
@@ -104,6 +113,8 @@ class KnowledgeStorage:
         try:
             return await asyncio.to_thread(self._delete_knowledge_sync, target_type, target_id)
         except Exception as e:
+            # The caller checks the returned status before reporting a successful deletion.
+            self.logger.error("Could not delete knowledge", exception=e, exc_info=True)
             await func.report_error(e, f"delete_knowledge failed (type: {target_type}, id: {target_id})")
             return False
 

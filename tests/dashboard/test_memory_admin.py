@@ -1,6 +1,7 @@
 """Tests for new ProceduralStorage methods added for dashboard memory management."""
 import json
 import asyncio
+import importlib
 import sys
 import tempfile
 import types
@@ -41,8 +42,8 @@ _settings_mod = _stub_module(
     attachment_config=_real_attachment_config if _real_attachment_config is not None else MagicMock(),
     AttachmentConfig=_real_AttachmentConfig if _real_AttachmentConfig is not None else MagicMock(),
 )
-# Ensure parent package is also registered
-sys.modules.setdefault("addons", _stub_module("addons"))
+# Keep the real package so lightweight modules such as the shared memory lock remain importable.
+importlib.import_module("addons")
 
 # -- addons.logging ---------------------------------------------------------
 _logging_mod = _stub_module(

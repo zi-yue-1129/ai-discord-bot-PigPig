@@ -1,3 +1,5 @@
+"""TTL-cached access to members' procedural memory."""
+
 import asyncio
 import time
 from typing import Dict, List, Optional, Tuple
@@ -76,11 +78,13 @@ class ProceduralMemoryProvider:
             if not missing_ids and not pending_events:
                 break
 
-            for uid in missing_ids:
-                self._pending_queries[uid] = asyncio.Event()
+            query_events = {uid: asyncio.Event() for uid in missing_ids}
+            for uid, event in query_events.items():
+                self._pending_queries[uid] = event
                 attempted_ids.add(uid)
 
-            async def fetch_missing():
+            async def fetch_missing() -> None:
+                """Fetch uncached users without publishing invalidated reads."""
                 if not missing_ids:
                     return
 
@@ -98,7 +102,11 @@ class ProceduralMemoryProvider:
                     now_insert = time.monotonic()
                     expire_at = now_insert + memory_config.procedural_cache_ttl
 
-                    for uid in missing_ids:
+                    for uid, event in query_events.items():
+                        if self._pending_queries.get(uid) is not event:
+                            # The member changed while the read was in flight. Read again.
+                            attempted_ids.discard(uid)
+                            continue
                         if error_occurred and uid not in fetched:
                             continue # Do not cache None on error
                         info = fetched.get(uid)
@@ -113,10 +121,10 @@ class ProceduralMemoryProvider:
                             oldest_key = next(iter(self._cache))
                             self._cache.pop(oldest_key, None)
                 finally:
-                    for uid in missing_ids:
-                        event = self._pending_queries.pop(uid, None)
-                        if event:
-                            event.set()
+                    for uid, event in query_events.items():
+                        if self._pending_queries.get(uid) is event:
+                            del self._pending_queries[uid]
+                        event.set()
 
             await asyncio.gather(
                 *[event.wait() for event in pending_events],

@@ -19,6 +19,7 @@ from fastapi import Query
 
 
 from addons.logging import get_logger
+from addons.memory_locks import user_memory_lock
 from addons.tokens import tokens
 from dashboard.middleware.permission import require_owner
 from dashboard.middleware.rate_limit import enforce_api_limit
@@ -615,43 +616,44 @@ async def admin_delete_user_memory(
     deleted: dict[str, int] = {}
     stats_db = Path(ROOT_DIR) / "data" / "stats" / "stats.db"
 
-    if _PROCEDURAL_DB.exists():
-        try:
-            async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
-                c = await db.execute("DELETE FROM users WHERE discord_id = ?", (user_id,))
-                deleted["procedural_users"] = c.rowcount
-                deleted.update(await delete_member_stats(db, user_id))
-                await db.commit()
-        except Exception as exc:
-            log.error(f"admin_delete_user_memory failed for {user_id}: {exc}")
-            raise HTTPException(status_code=503, detail="Failed to delete user memory")
+    async with user_memory_lock(user_id):
+        if _PROCEDURAL_DB.exists():
+            try:
+                async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
+                    c = await db.execute("DELETE FROM users WHERE discord_id = ?", (user_id,))
+                    deleted["procedural_users"] = c.rowcount
+                    deleted.update(await delete_member_stats(db, user_id))
+                    await db.commit()
+            except Exception as exc:
+                log.error(f"admin_delete_user_memory failed for {user_id}: {exc}")
+                raise HTTPException(status_code=503, detail="Failed to delete user memory")
 
-    if stats_db.exists():
-        try:
-            async with aiosqlite.connect(str(stats_db)) as db:
-                c = await db.execute("DELETE FROM message_events WHERE user_id = ?", (user_id,))
-                deleted["message_events"] = c.rowcount
-                c = await db.execute("DELETE FROM command_events WHERE user_id = ?", (user_id,))
-                deleted["command_events"] = c.rowcount
-                await db.commit()
-        except Exception as exc:
-            log.warning(f"admin stats deletion failed for {user_id}: {exc}")
+        if stats_db.exists():
+            try:
+                async with aiosqlite.connect(str(stats_db)) as db:
+                    c = await db.execute("DELETE FROM message_events WHERE user_id = ?", (user_id,))
+                    deleted["message_events"] = c.rowcount
+                    c = await db.execute("DELETE FROM command_events WHERE user_id = ?", (user_id,))
+                    deleted["command_events"] = c.rowcount
+                    await db.commit()
+            except Exception as exc:
+                log.warning(f"admin stats deletion failed for {user_id}: {exc}")
 
-    # Delete vectors from Qdrant (admin-only; affects channel memory continuity)
-    bot = request.app.state.bot
-    vectors_failed = False
-    vector_manager = getattr(bot, "vector_manager", None)
-    if vector_manager and getattr(vector_manager, "store", None):
-        try:
-            await vector_manager.store.delete_vectors_by_user(user_id)
-            deleted["qdrant_vectors"] = -1  # count not available from Qdrant API
-            log.info(f"Qdrant vectors deleted for user {user_id}")
-        except Exception as exc:
-            log.warning(f"Qdrant vector deletion failed for {user_id}: {exc}")
-            vectors_failed = True
+        # Delete vectors from Qdrant (admin-only; affects channel memory continuity)
+        bot = request.app.state.bot
+        vectors_failed = False
+        vector_manager = getattr(bot, "vector_manager", None)
+        if vector_manager and getattr(vector_manager, "store", None):
+            try:
+                await vector_manager.store.delete_vectors_by_user(user_id)
+                deleted["qdrant_vectors"] = -1  # count not available from Qdrant API
+                log.info(f"Qdrant vectors deleted for user {user_id}")
+            except Exception as exc:
+                log.warning(f"Qdrant vector deletion failed for {user_id}: {exc}")
+                vectors_failed = True
 
-    # What the running bot recalled or cached of this member must go too, not just the stored vectors
-    await forget_member(bot, user_id, erased=True)
+        # What the running bot recalled or cached of this member must go too, not just the stored vectors
+        await forget_member(bot, user_id, erased=True)
     if vectors_failed:
         raise HTTPException(
             status_code=503,

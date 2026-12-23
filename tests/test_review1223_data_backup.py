@@ -1,8 +1,11 @@
 """Nightly backups are verified, and rotation keeps the last good copy of every database."""
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 
-from addons.backup import BackupConfig, create_backup
+import pytest
+
+from addons.backup import BackupConfig, create_backup, rotate
 
 
 def _database(path):
@@ -58,3 +61,50 @@ def test_healthy_backups_still_rotate(tmp_path, monkeypatch):
     for day in range(1, 6):
         assert create_backup(config, now=datetime(2026, 1, day))["errors"] == []
     assert _names(tmp_path) == ["20260104", "20260105"]
+
+
+def test_a_missing_configured_database_is_reported_on_the_first_night(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A configured path is expected even before a first successful backup."""
+    config = _setup(tmp_path, monkeypatch)
+    missing = tmp_path / "data" / "configured.db"
+    manifest = create_backup(config, extra_databases=[str(missing)], now=datetime(2026, 1, 1))
+
+    assert any("configured.db" in error for error in manifest["errors"])
+
+
+def test_a_missing_database_is_reported_every_night(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An incomplete backup cannot erase knowledge of a previously backed-up database."""
+    config = _setup(tmp_path, monkeypatch)
+    create_backup(config, now=datetime(2026, 1, 1))
+    (tmp_path / "data" / "victim.db").unlink()
+
+    for day in range(2, 7):
+        manifest = create_backup(config, now=datetime(2026, 1, day))
+        assert any("victim.db" in error for error in manifest["errors"])
+
+    assert _names(tmp_path) == ["20260101", "20260105", "20260106"]
+
+
+def test_rotation_preserves_backups_if_a_manifest_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rotation cannot determine which recovery copies are safe to remove."""
+    config = _setup(tmp_path, monkeypatch)
+    for day in range(1, 4):
+        create_backup(config, now=datetime(2026, 1, day))
+    oldest = tmp_path / "out" / "20260102_000000"
+    (oldest / "manifest.json").write_text("{broken", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        rotate(tmp_path / "out", keep=1)
+    assert oldest.is_dir()
+    assert _names(tmp_path) == ["20260102", "20260103"]
+
+    manifest = create_backup(config, now=datetime(2026, 1, 4))
+    assert manifest["databases"] == ["data/good.db", "data/victim.db"]
+    assert any("manifest" in error for error in manifest["errors"])
+    assert _names(tmp_path) == ["20260102", "20260103", "20260104"]
