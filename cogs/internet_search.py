@@ -52,6 +52,7 @@ from .language_manager import LanguageManager
 from llm.utils.send_message import safe_edit_message
 from function import func
 from addons.logging import get_logger
+from addons.rate_limiter import format_wait
 
 # Network calls that have no timeout of their own are bounded here.
 YOUTUBE_SEARCH_TIMEOUT_SECONDS = 15
@@ -70,6 +71,39 @@ def install_driver():
         return system_driver
     return ChromeDriverManager().install()
 
+class LazyRestaurantProvider:
+    """Creates the restaurant provider on the first food search, in a thread.
+
+    Without a Foursquare key the provider starts a Chrome. Doing that at boot blocked the startup,
+    and when Chrome could not start, web search was gone as well.
+    """
+
+    def __init__(self) -> None:
+        self._provider = None
+        self._lock = asyncio.Lock()
+
+    async def _get(self):
+        async with self._lock:
+            if self._provider is None:
+                self._provider = await asyncio.to_thread(get_restaurant_provider)
+            return self._provider
+
+    async def async_search_list(self, keyword: str, lang: str = "zh_TW") -> list:
+        provider = await self._get()
+        # The Foursquare provider only has search(), whose results are complete.
+        search = getattr(provider, "async_search_list", None) or provider.search
+        return await search(keyword, lang=lang)
+
+    async def async_fetch_detail(self, url: str, lang: str = "zh_TW") -> dict:
+        fetch = getattr(await self._get(), "async_fetch_detail", None)
+        return await fetch(url, lang=lang) if fetch else {}
+
+    async def close(self) -> None:
+        """Closes the provider if one was ever needed."""
+        if self._provider is not None:
+            await self._provider.close()
+
+
 class InternetSearchCog(commands.Cog):
     """Cog for internet search functionality including general web search, YouTube, and food recommendations."""
     
@@ -77,7 +111,7 @@ class InternetSearchCog(commands.Cog):
         self.bot = bot
         self.db = DB()
         self.recommender = WeightedRecommender(db=self.db)
-        self.provider = get_restaurant_provider()
+        self.provider = LazyRestaurantProvider()
         self.lang_manager: Optional[LanguageManager] = None
         self.logger = get_logger(server_id="Bot", source="internet_search")
 
@@ -111,6 +145,18 @@ class InternetSearchCog(commands.Cog):
         Ensures Discord message length limits are respected by splitting long
         markdown outputs into multiple followups.
         """
+        # Each search costs a model or browser request, so it counts like a chat message.
+        limiter = getattr(self.bot, "rate_limiter", None)
+        retry_after = limiter.hit("chat", interaction.user.id, interaction.guild_id) if limiter else 0
+        if retry_after:
+            wait = format_wait(retry_after)
+            await interaction.response.send_message(
+                self.lang_manager.translate(str(interaction.guild_id), "errors", "rate_limited", retry_after=wait)
+                if self.lang_manager else f"⏳ You're going a bit fast. Try again in {wait}s.",
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.defer(thinking=True)
         selected_type = type.value if isinstance(type, app_commands.Choice) else (type or "general")
         guild_id = str(interaction.guild_id) if interaction.guild_id is not None else "0"
@@ -546,13 +592,16 @@ class InternetSearchCog(commands.Cog):
             guild_id = str(ctx.guild.id)
 
         # Step 1: Determine search keyword
-        if keyword == "_":
-            keywords_list = self.db.getKeywords()
-            if not keywords_list:
+        keyword = (keyword or "").strip()
+        if keyword in ("", "_"):
+            keywords_list = self.db.getKeywords() or []
+            # Blank keywords were stored by earlier versions; they find nothing.
+            keywords = [k[0] for k in keywords_list if k[0] and k[0].strip()]
+            if not keywords:
                 return self.lang_manager.translate(
                     guild_id, "commands", "internet_search", "errors", "eat_no_food"
                 ) if self.lang_manager else "No food available"
-            keyword = self.recommender.suggest_keyword(guild_id, [k[0] for k in keywords_list])
+            keyword = self.recommender.suggest_keyword(guild_id, keywords)
         else:
             if not self.db.checkKeyword(keyword=keyword):
                 self.db.storeKeyword(keyword)

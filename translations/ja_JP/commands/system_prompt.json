@@ -143,6 +143,7 @@
         "validation": {
             "prompt_empty": "❌ システムプロンプト内容を空にできません",
             "prompt_too_long": "❌ システムプロンプトが長すぎます（最大4000文字）、現在{length}文字",
+            "select_channels": "コピー元とコピー先のチャンネルを選択してください",
             "same_channel": "❌ ソースチャンネルとターゲットチャンネルは同じにできません",
             "module_empty": "❌ {module}モジュール内容を空にできません"
         }

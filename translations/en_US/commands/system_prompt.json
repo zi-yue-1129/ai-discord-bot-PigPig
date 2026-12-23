@@ -143,6 +143,7 @@
         "validation": {
             "prompt_empty": "❌ System prompt content cannot be empty",
             "prompt_too_long": "❌ System prompt too long (max 4000 characters), current {length} characters",
+            "select_channels": "Please select a source and a target channel first",
             "same_channel": "❌ Source and target channels cannot be the same",
             "module_empty": "❌ {module} module content cannot be empty"
         }

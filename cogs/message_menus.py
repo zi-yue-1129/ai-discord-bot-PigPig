@@ -84,6 +84,17 @@ class RemindModal(discord.ui.Modal):
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await func.report_error(error, "message_menus: remind modal")
+        text = "❌ " + (
+            self.cog.lang_manager.translate(self.guild_id, "system", "errors", "unexpected")
+            if self.cog.lang_manager else "An unexpected error occurred"
+        )
+        try:
+            if interaction.response.is_done():
+                await interaction.edit_original_response(content=text)
+            else:
+                await interaction.response.send_message(text, ephemeral=True)
+        except discord.HTTPException:
+            log.warning("Could not tell the member that the reminder failed", exc_info=True)
 
 
 class MessageMenus(commands.Cog):
@@ -180,11 +191,13 @@ class MessageMenus(commands.Cog):
             return
 
         answered = False
+        model_called = asyncio.Event()
         try:
             await interaction.response.defer(ephemeral=True, thinking=True)
             async with MODEL_SLOTS:
                 answer = await asyncio.wait_for(
-                    self._explain(message, text, attachments, stickers, embeds, str(interaction.locale), guild_id),
+                    self._explain(message, text, attachments, stickers, embeds, str(interaction.locale), guild_id,
+                                  model_called),
                     timeout=EXPLAIN_TIMEOUT_SECONDS,
                 )
             if not answer:
@@ -202,14 +215,18 @@ class MessageMenus(commands.Cog):
                 self.text(guild_id, "failed", "❌ I couldn't explain that message."), ephemeral=True
             )
         finally:
-            if not answered and limiter is not None:
+            # Once the model was asked the use is spent, or timeouts could be repeated without limit.
+            if not answered and not model_called.is_set() and limiter is not None:
                 limiter.refund(use)
 
     async def _explain(
         self, message: discord.Message, text: str, attachments: List[Any], stickers: List[Any],
-        embeds: List[Any], locale: str, guild_id: str,
+        embeds: List[Any], locale: str, guild_id: str, model_called: Optional[asyncio.Event] = None,
     ) -> str:
-        """Asks the model; pictures go to the chat model, plain text to the summary model."""
+        """Asks the model; pictures go to the chat model, plain text to the summary model.
+
+        ``model_called`` is set just before the model is asked.
+        """
         body = shorten_middle(strip_turn_markers(text), EXPLAIN_TEXT_CHARS)
         content: list = [{"type": "text", "text": f"The message:\n{body}"}]
         for attachment in attachments:
@@ -228,6 +245,8 @@ class MessageMenus(commands.Cog):
             system_prompt=_EXPLAIN_PROMPT.format(locale=locale),
             middleware=[fallback, ModelCallLimitMiddleware(run_limit=1, exit_behavior="end")],
         )
+        if model_called is not None:
+            model_called.set()
         response = await agent.ainvoke({"messages": [HumanMessage(content=content)]})
         reply = response["messages"][-1].content
         if isinstance(reply, list):

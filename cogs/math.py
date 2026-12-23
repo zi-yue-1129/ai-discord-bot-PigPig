@@ -22,14 +22,10 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
-import sympy
-from sympy.parsing.sympy_parser import (
-    parse_expr,
-    standard_transformations,
-    implicit_multiplication_application,
-)
-from typing import Optional, Any
+from typing import Optional
+import json
 import re
+import sys
 import unicodedata
 from .language_manager import LanguageManager
 from llm.utils.send_message import safe_edit_message
@@ -40,12 +36,125 @@ from addons.logging import get_logger
 # Module-level logger
 log = get_logger(server_id="Bot", source=__name__)
 
+# Names an expression may use; the worker looks them up in SymPy.
+FUNCTION_NAMES = (
+    'sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'asin', 'acos', 'atan', 'acot',
+    'sinh', 'cosh', 'tanh', 'coth', 'asinh', 'acosh', 'atanh', 'ln', 'log', 'exp', 'sqrt', 'Abs',
+    'floor', 'ceiling', 'factorial', 'gamma', 'zeta', 'erf',
+)
+CONSTANT_NAMES = ('pi', 'E', 'e', 'I')
+NUMBER_TYPE_NAMES = ('Integer', 'Float', 'Rational')
+
+CALC_TIMEOUT_SECONDS = 2.0
+WORKER_START_TIMEOUT_SECONDS = 20.0  # importing SymPy on a busy host
+MAX_WORKERS = 2
+
+# Runs in its own process. One big-integer power holds the GIL until it is done, so inside the bot
+# neither a timeout nor the watchdog thread could stop it; a process can always be killed.
+_WORKER_SOURCE = """
+import json, sys
+import sympy
+from sympy.core.function import AppliedUndef
+from sympy.parsing.sympy_parser import (
+    parse_expr, standard_transformations, implicit_multiplication_application,
+)
+
+request = json.loads(sys.stdin.readline())
+try:
+    import resource
+    used = resource.getrusage(resource.RUSAGE_SELF)
+    cpu = int(used.ru_utime + used.ru_stime) + int(request['cpu_seconds']) + 1
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+    resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+except Exception:
+    pass  # not available on this system: the bot still kills the process after the timeout
+print('ready', flush=True)
+
+names = {name: getattr(sympy, name) for name in request['names']}
+names['e'] = sympy.E
+
+def supported(value):
+    if isinstance(value, (list, tuple, set)):
+        return all(supported(item) for item in value)
+    return isinstance(value, sympy.Basic) and not value.free_symbols and not value.has(AppliedUndef)
+
+def numeric(value):
+    if isinstance(value, (list, tuple, set)):
+        return type(value)(numeric(item) for item in value)
+    return sympy.N(value, 15)
+
+try:
+    parsed = parse_expr(
+        request['expression'],
+        transformations=standard_transformations + (implicit_multiplication_application,),
+        evaluate=True,
+        local_dict=names,
+        global_dict={'__builtins__': {}},  # nothing but the names above
+    )
+    answer = {'result': str(numeric(parsed))} if supported(parsed) else {'unsupported': True}
+except Exception as error:
+    answer = {'error': type(error).__name__ + ': ' + str(error)[:300]}
+print(json.dumps(answer), flush=True)
+"""
+
+
+class UnsupportedExpressionError(ValueError):
+    """The expression holds something that has no numeric value."""
+
+
+def format_number(text: str) -> str:
+    """Drops the zeros at the end of every decimal part: ``1.500e+20`` becomes ``1.5e+20``."""
+    return re.sub(r'\.(\d*?)0*(?!\d)', lambda match: f'.{match.group(1)}' if match.group(1) else '', text)
+
+
+async def evaluate_in_worker(expression: str, timeout: float = CALC_TIMEOUT_SECONDS) -> str:
+    """Evaluates a checked expression in a separate process and returns the number as text.
+
+    Raises:
+        asyncio.TimeoutError: The calculation took too long; the process was killed.
+        UnsupportedExpressionError: The expression has no numeric value.
+        RuntimeError: The expression could not be parsed or evaluated.
+    """
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, '-c', _WORKER_SOURCE,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        request = {
+            'expression': expression,
+            'names': FUNCTION_NAMES + NUMBER_TYPE_NAMES + tuple(n for n in CONSTANT_NAMES if n != 'e'),
+            'cpu_seconds': timeout,
+        }
+        process.stdin.write(json.dumps(request).encode() + b'\n')
+        ready = await asyncio.wait_for(process.stdout.readline(), timeout=WORKER_START_TIMEOUT_SECONDS)
+        if not ready:
+            raise RuntimeError('The calculation process did not start')
+        line = await asyncio.wait_for(process.stdout.readline(), timeout=timeout)
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.wait()
+    if not line:
+        raise RuntimeError('The calculation process ended without an answer (too much memory or time)')
+    answer = json.loads(line)
+    if answer.get('unsupported'):
+        raise UnsupportedExpressionError(expression)
+    if 'error' in answer:
+        raise RuntimeError(answer['error'])
+    return answer['result']
+
 class MathCalculatorCog(commands.Cog):
     """Cog for advanced mathematical calculations using SymPy."""
 
     def __init__(self, bot):
         self.bot = bot
         self.lang_manager: Optional[LanguageManager] = None
+        self._worker_slots = asyncio.Semaphore(MAX_WORKERS)
 
     async def cog_load(self):
         """Initialize LanguageManager when the cog is loaded."""
@@ -62,60 +171,6 @@ class MathCalculatorCog(commands.Cog):
             ) if self.lang_manager else "Calculating..."
             await safe_edit_message(message_to_edit, processing_message)
         try:
-            # Define allowed mathematical functions and constants
-            allowed_functions = {
-                # Basic and advanced math functions
-                'sin': sympy.sin,
-                'cos': sympy.cos,
-                'tan': sympy.tan,
-                'cot': sympy.cot,
-                'sec': sympy.sec,
-                'csc': sympy.csc,
-                'asin': sympy.asin,
-                'acos': sympy.acos,
-                'atan': sympy.atan,
-                'acot': sympy.acot,
-                'sinh': sympy.sinh,
-                'cosh': sympy.cosh,
-                'tanh': sympy.tanh,
-                'coth': sympy.coth,
-                'asinh': sympy.asinh,
-                'acosh': sympy.acosh,
-                'atanh': sympy.atanh,
-                'ln': sympy.ln,
-                'log': sympy.log,
-                'exp': sympy.exp,
-                'sqrt': sympy.sqrt,
-                'Abs': sympy.Abs,
-                'floor': sympy.floor,
-                'ceiling': sympy.ceiling,
-                'factorial': sympy.factorial,
-                'gamma': sympy.gamma,
-                'zeta': sympy.zeta,
-                'erf': sympy.erf,
-                # Constants
-                'pi': sympy.pi,
-                'E': sympy.E,
-                'e': sympy.E,
-                'I': sympy.I,  # Imaginary unit
-            }
-
-            # Add necessary basic types to local_dict
-            basic_types = {
-                'Integer': sympy.Integer,
-                'Float': sympy.Float,
-                'Rational': sympy.Rational,
-            }
-
-            # Merge allowed functions and basic types
-            local_dict = {**allowed_functions, **basic_types}
-
-            # Define parsing transformations, supporting implicit multiplication etc.
-            transformations = (
-                standard_transformations +
-                (implicit_multiplication_application,)
-            )
-
             # Normalize expression
             expr_norm = unicodedata.normalize('NFKC', expression)
 
@@ -133,10 +188,7 @@ class MathCalculatorCog(commands.Cog):
                 expr_norm = expr_norm.replace(_src, _dst)
 
             # Build allowed names list
-            allowed_names = list(allowed_functions.keys()) + list(basic_types.keys())
-            for _name in ['pi', 'E', 'e', 'I']:
-                if _name not in allowed_names:
-                    allowed_names.append(_name)
+            allowed_names = FUNCTION_NAMES + CONSTANT_NAMES + NUMBER_TYPE_NAMES
             allowed_names_sorted = sorted(set(allowed_names), key=len, reverse=True)
             tokens_pattern = r'(?:' + '|'.join(re.escape(n) for n in allowed_names_sorted) + r')'
 
@@ -183,9 +235,9 @@ class MathCalculatorCog(commands.Cog):
                 ) if self.lang_manager else "Error: Expression contains unsupported elements."
                 return error_message
 
-            # Pre-parsing heuristic: prevent DoS via explosive exponentiation. A timeout
-            # cannot interrupt a single huge big-int pow (it holds the GIL), so the input
-            # must be rejected before evaluation: no stacked powers, no huge exponents.
+            # Pre-parsing heuristic: tell the obviously explosive exponentiations apart right
+            # away: no stacked powers, no huge exponents. What passes this and is still too
+            # heavy is stopped by killing the process that evaluates it.
             if expression.count('**') > 1 or re.search(r'\*\*\s*\(?\s*\d{5,}', expression):
                 if self.lang_manager:
                     return self.lang_manager.translate(
@@ -209,51 +261,10 @@ class MathCalculatorCog(commands.Cog):
                 else:
                     return "Error: factorial/gamma accept only a small literal argument."
 
-            def evaluate_expression_sync():
-                # Safely parse expression
-                sympy_expr = parse_expr(
-                    expression,
-                    transformations=transformations,
-                    evaluate=True,
-                    local_dict=local_dict,
-                    global_dict={'__builtins__': {}},  # Disable global_dict for safety
-                )
-
-                # Define helper functions to process Python tuples/lists recursively
-                def check_has(expr: Any, *args: Any) -> bool:
-                    """Recursively check if a SymPy expression or container of expressions contains targets."""
-                    if isinstance(expr, (list, tuple, set)):
-                        return any(check_has(item, *args) for item in expr)
-                    if hasattr(expr, 'has'):
-                        return bool(expr.has(*args))
-                    return False
-
-                def eval_numerical(expr: Any, prec: int) -> Any:
-                    """Recursively evaluate a SymPy expression or container of expressions numerically."""
-                    if isinstance(expr, (list, tuple, set)):
-                        return type(expr)(eval_numerical(item, prec) for item in expr)
-                    return sympy.N(expr, prec)
-
-                # Check for undefined functions
-                from sympy.core.function import UndefinedFunction
-                if check_has(sympy_expr, UndefinedFunction):
-                    return None, "error_undefined_function"
-
-                # Check for unsupported elements
-                unsafe_types = (sympy.Symbol, sympy.Function)
-                if check_has(sympy_expr, *unsafe_types):
-                    return None, "error_unsupported_elements"
-
-                # Calculate result with 15 digits of precision
-                return eval_numerical(sympy_expr, 15), None
-
-            # Run evaluation in thread pool to prevent blocking event loop, with timeout
-            loop = asyncio.get_running_loop()
+            # Evaluate in a process that can be killed (see _WORKER_SOURCE)
             try:
-                result, error_code = await asyncio.wait_for(
-                    loop.run_in_executor(None, evaluate_expression_sync),
-                    timeout=2.0
-                )
+                async with self._worker_slots:
+                    result = await evaluate_in_worker(expression)
             except asyncio.TimeoutError:
                 if self.lang_manager:
                     return self.lang_manager.translate(
@@ -261,22 +272,12 @@ class MathCalculatorCog(commands.Cog):
                     )
                 else:
                     return "Error: Calculation timed out."
-
-            if error_code == "error_undefined_function":
-                error_message = self.lang_manager.translate(
-                    guild_id, "commands", "math", "responses", "error_undefined_function"
-                ) if self.lang_manager else "Error: Expression contains undefined functions."
-                return error_message
-            elif error_code == "error_unsupported_elements":
-                error_message = self.lang_manager.translate(
+            except UnsupportedExpressionError:
+                return self.lang_manager.translate(
                     guild_id, "commands", "math", "responses", "error_unsupported_elements"
                 ) if self.lang_manager else "Error: Expression contains unsupported elements."
-                return error_message
 
-            # Format result string
-            result_str = str(result)
-            if '.' in result_str:
-                result_str = result_str.rstrip('0').rstrip('.')
+            result_str = format_number(result)
 
             log.info(f'Calculation completed: {expression} = {result_str}')
             

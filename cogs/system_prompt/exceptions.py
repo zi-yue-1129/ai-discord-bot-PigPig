@@ -77,9 +77,7 @@ class ValidationError(SystemPromptError):
         if lang_manager and guild_id:
             try:
                 base_message = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", key)
-                if field:
-                    return base_message.format(field=field)
-                return base_message
+                return base_message.format(error=field or "?")
             except Exception:
                 pass
         return "驗證失敗"

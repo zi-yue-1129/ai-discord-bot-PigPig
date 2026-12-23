@@ -32,6 +32,8 @@ _ALLOWED_MENTIONS = discord.AllowedMentions(
 _UPDATE_INTERVAL = 0.5  # Update message rate limit
 _HARD_LIMIT = 2000  # Hard limit for Discord message length
 _MAX_RETRIES = 3  # Maximum number of retry attempts
+_SPLIT_LENGTH = 1900  # Where a longer text is cut; language conversion can add a few characters
+_DELETE_TIMEOUT = 5.0  # Seconds to wait for the deletion of a failed reply's extra message
 _CUT_NOTICE = '…'  # Appended to a reply that was cut short
 _STREAM_CLOSE_TIMEOUT = 5.0  # Seconds to wait for a cut model stream to close
 _RAW_LOG_CHARS = 500  # How much of an unpostable model output is logged
@@ -281,6 +283,32 @@ async def _close_model_stream(streamer: AsyncIterator) -> None:
         _logger.error('Failed to close the model stream after cutting a runaway reply', exc_info=True)
 
 
+async def _delete_messages(messages: List[discord.Message]) -> None:
+    """Deletes the extra messages of a reply that failed; the next try writes the reply again."""
+    while messages:
+        try:
+            await asyncio.wait_for(messages.pop().delete(), timeout=_DELETE_TIMEOUT)
+        except (discord.errors.HTTPException, asyncio.TimeoutError):
+            _logger.warning('Could not delete an extra message of a failed reply', exc_info=True)
+
+
+def _split_block(block: str, shown_length: Callable[[str], int]) -> Tuple[str, str]:
+    """Cuts reply text that is too long for one message: (what fits, the rest).
+
+    Args:
+        block: The text; ``shown_length(block)`` is over the Discord limit.
+        shown_length: How long a piece is as Discord shows it (after language conversion).
+    """
+    cut = min(len(block) - 1, _SPLIT_LENGTH)
+    while cut > 1 and shown_length(block[:cut]) > _HARD_LIMIT:
+        cut -= max(1, cut // 10)
+    # A line end near the cut reads better than the middle of a sentence.
+    line_end = block.rfind('\n', cut // 2, cut)
+    if line_end > 0:
+        cut = line_end + 1
+    return block[:cut], block[cut:]
+
+
 async def _process_token_stream(
     streamer: AsyncIterator,
     converter: Optional[opencc.OpenCC],
@@ -293,6 +321,7 @@ async def _process_token_stream(
     inactivity_timeout: float = 15.0,  # Default inactivity timeout
     empty_fallback: bool = True,
     first_token_timeout: float = 0.0,
+    continuations: Optional[List[discord.Message]] = None,
 ) -> Tuple[str, discord.Message]:
     """Processes token stream and updates Discord messages based on time interval.
     
@@ -311,6 +340,7 @@ async def _process_token_stream(
             fallback text (True) or raise ``EmptyReplyError`` without posting (False).
         first_token_timeout: Max seconds to wait for the first token, when shorter than
             ``inactivity_timeout``; 0 means no separate limit.
+        continuations: Collects the extra messages sent for a reply over Discord's limit.
         
     Returns:
         Tuple of (full message result with markers, final Discord message).
@@ -345,6 +375,21 @@ async def _process_token_stream(
         """Check if enough time has passed since last update."""
         return time.time() - last_update_time >= update_interval
     
+    async def continue_in_new_message() -> bool:
+        """Sends the message in which the rest of the reply goes; False when it can't be sent."""
+        nonlocal current_message, last_shown
+        try:
+            current_message = await _safe_send_message(
+                channel, _get_processing_message(message, lang_manager, 'continuation')
+            )
+        except Exception as e:
+            _logger.error(f'Failed to send continuation message: {e}')
+            return False
+        if continuations is not None:
+            continuations.append(current_message)
+        last_shown = ''
+        return True
+
     async def update_message(final: bool = False):
         """Update Discord message with current content.
 
@@ -375,24 +420,30 @@ async def _process_token_stream(
         
         # Check if message exceeds Discord limit
         if len(converted) > _HARD_LIMIT:
-            # Send continuation message
-            processing_msg = _get_processing_message(
-                message, lang_manager, 'continuation'
-            )
-            try:
-                current_message = await _safe_send_message(
-                    channel, processing_msg
-                )
-                current_block = pending_content  # Start new block with pending content
-                last_shown = ''
-                converted = render(current_block, final)
-                # Re-check converted content after language conversion
-                if not converted or not converted.strip():
-                    _logger.info('Continuation message skipped - converted content is empty')
+            def shown_length(text: str) -> int:
+                return len(render(text, True))
+
+            if last_shown:
+                # What the current message shows stays; the new text starts another one.
+                if not await continue_in_new_message():
                     pending_content = ''
                     return
-            except Exception as e:
-                _logger.error(f'Failed to send continuation message: {e}')
+                current_block = pending_content
+            # One update can bring more text than a message holds (a slow edit, a big chunk).
+            while len(render(current_block, final)) > _HARD_LIMIT:
+                current_block, rest = _split_block(current_block, shown_length)
+                shown_head = render(current_block, True)
+                if shown_head.strip():
+                    await safe_edit_message(current_message, shown_head)
+                    last_shown = shown_head
+                if rest.strip() and last_shown and not await continue_in_new_message():
+                    pending_content = ''
+                    return
+                current_block = rest
+            converted = render(current_block, final)
+            # Re-check converted content after language conversion
+            if not converted or not converted.strip():
+                _logger.info('Continuation message skipped - converted content is empty')
                 pending_content = ''
                 return
         
@@ -797,6 +848,7 @@ async def send_message(
         )
         current_message = await _safe_send_message(channel, processing_message)
     
+    continuations: List[discord.Message] = []
     try:
         # Process token stream with time-based updates
         message_result, current_message = await _process_token_stream(
@@ -811,13 +863,22 @@ async def send_message(
             inactivity_timeout,
             empty_fallback,
             first_token_timeout,
+            continuations,
         )
+        remember = getattr(bot, 'remember_continuations', None)
+        if continuations and remember is not None:
+            remember(message.id, continuations)
 
         return message_result
 
     except EmptyReplyError:
         raise
+    except asyncio.CancelledError:
+        # A timed out or replaced answer: whoever writes the next one starts at the first message.
+        await _delete_messages(continuations)
+        raise
     except Exception as exc:
+        await _delete_messages(continuations)
         if raise_exception:
             raise exc
         if on_error is not None:
