@@ -392,6 +392,11 @@ def test_the_answer_is_shown_without_tags_and_the_clip_starts_mid_song() -> None
     assert song_guess.points_for(0) == 1000 and song_guess.points_for(30) == 500
 
 
+def _song_guild() -> Any:
+    """A guild where the text channel 1 and voice channel 2 of ``FakeMusic``'s play log are public."""
+    return SimpleNamespace(id=GUILD_ID, get_channel={1: FakeTextChannel(True), 2: FakeTextChannel(True)}.get)
+
+
 class FakeVoiceClient:
     def __init__(self) -> None:
         self.played: list = []
@@ -435,6 +440,10 @@ class FakeMusic:
         self.queue_manager = SimpleNamespace(is_queue_empty=lambda guild_id: not self.queue)
         self.sources: list = []
         self.played_next: list = []
+        ids = dict.fromkeys(["a", "b", "c", *songs])
+        self._taste_store = SimpleNamespace(
+            plays_with_places=lambda *args: [(video_id, video_id, None, 0, 1, 2) for video_id in ids]
+        )
 
     async def play_next(self, ctx: Any) -> None:
         self.played_next.append(ctx)
@@ -494,7 +503,7 @@ async def test_guess_the_song_plays_clips_and_the_first_right_guess_wins(cog: Ga
     voice = FakeVoiceClient()
     pool = [("a", TITLE_EN), ("b", "gone"), ("c", TITLE_JP)]
 
-    board = await cog.run_song_game(channel, SimpleNamespace(id=GUILD_ID), voice, music, pool, 2, SimpleNamespace(id=1))
+    board = await cog.run_song_game(channel, _song_guild(), voice, music, pool, 2, SimpleNamespace(id=1))
 
     assert [video for video, _, _ in music.sources] == ["a", "c"]  # "b" can't be played any more
     assert music.sources[1] == ("c", 0.4, 0.0) and 40 <= music.sources[0][2] <= 120
@@ -686,7 +695,7 @@ async def test_queued_music_ends_the_song_game(cog: GamesCog) -> None:
     music.queue.append("song")
     channel = ChainChannel()
 
-    await cog.run_song_game(channel, SimpleNamespace(id=GUILD_ID), FakeVoiceClient(), music, [("a", TITLE_EN)], 1, SimpleNamespace(id=1))
+    await cog.run_song_game(channel, _song_guild(), FakeVoiceClient(), music, [("a", TITLE_EN)], 1, SimpleNamespace(id=1))
 
     assert channel.sent[0] == "song_interrupted|" and music.sources == []
 
@@ -1378,7 +1387,7 @@ async def test_guess_the_song_stops_without_scoring_the_round_in_progress(cog: G
 
     channel = StopChannel(cog, on_send)
     channel.pressed = False
-    voice, guild = FakeVoiceClient(), SimpleNamespace(id=GUILD_ID)
+    voice, guild = FakeVoiceClient(), _song_guild()
     replay = QuizAgainView(cog, guild, channel, 2, None, False, game="guess_song")
 
     board = await asyncio.wait_for(
@@ -1634,7 +1643,7 @@ async def test_guess_the_song_downloads_a_clip_when_streaming_fails(cog: GamesCo
     cog.clip_seconds, cog.guess_seconds = 0.05, 0.1
     channel = GuessChannel(cog, [])
 
-    await cog.run_song_game(channel, SimpleNamespace(id=GUILD_ID), FakeVoiceClient(), music, [("a", TITLE_EN)], 1, SimpleNamespace(id=1))
+    await cog.run_song_game(channel, _song_guild(), FakeVoiceClient(), music, [("a", TITLE_EN)], 1, SimpleNamespace(id=1))
 
     assert [video for video, _, _ in music.sources] == ["a"]
     assert music.deleted == ["downloads/a.mp3"]
@@ -1645,7 +1654,7 @@ async def test_guess_the_song_says_so_when_no_song_can_be_loaded(cog: GamesCog) 
     music = FakeMusic({})
     channel = GuessChannel(cog, [])
 
-    await cog.run_song_game(channel, SimpleNamespace(id=GUILD_ID), FakeVoiceClient(), music, [("a", "A"), ("b", "B")], 1, SimpleNamespace(id=1))
+    await cog.run_song_game(channel, _song_guild(), FakeVoiceClient(), music, [("a", "A"), ("b", "B")], 1, SimpleNamespace(id=1))
 
     assert music.downloads == ["a", "b"] and not music.sources
     assert "song_no_clips|" in channel.sent
@@ -1665,3 +1674,218 @@ async def test_the_song_round_shows_a_countdown_and_details_without_naming_the_s
     assert TITLE_EN not in question.description + "".join(f.value for f in question.fields)
     info = {f.name: f.value for f in answer.fields}["song_info|"]
     assert info == "Ed · 1:02:05 · song_views|views=1,234,567"
+
+
+# ------------------------------------------------------------------ guess the song only uses songs everyone could hear
+
+
+class PlaceChannel:
+    """A channel by what ``@everyone`` may do in it."""
+
+    def __init__(
+        self, channel_id: int, *, read: bool = True, connect: Optional[bool] = None, nsfw: bool = False,
+        parent: Any = None, kind: Any = None, denied: Optional[str] = None,
+    ) -> None:
+        self.id, self.read, self.connect, self.nsfw, self.parent = channel_id, read, connect, nsfw, parent
+        self.type = kind or (discord.ChannelType.voice if connect is not None else discord.ChannelType.text)
+        self.guild = SimpleNamespace(default_role="everyone")
+        self.overwrites = {7: discord.PermissionOverwrite(**{denied: False})} if denied else {}
+
+    def permissions_for(self, role: Any) -> Any:
+        return SimpleNamespace(view_channel=self.read, read_message_history=self.read, connect=bool(self.connect))
+
+    def is_nsfw(self) -> bool:
+        return self.nsfw
+
+
+TEXT, VOICE, PRIVATE_TEXT = 1, 2, 3
+BAD_PLACES = {
+    "private_text": (PRIVATE_TEXT, VOICE),
+    "nsfw_text": (4, VOICE),
+    "thread_of_nsfw": (5, VOICE),
+    "private_thread": (6, VOICE),
+    "role_denied_text": (7, VOICE),
+    "deleted_text": (99, VOICE),
+    "no_connect_voice": (TEXT, 8),
+    "role_denied_voice": (TEXT, 9),
+    "nsfw_voice": (TEXT, 10),
+    "private_voice": (TEXT, 11),
+    "deleted_voice": (TEXT, 98),
+    "no_text": (None, VOICE),
+    "no_voice": (TEXT, None),
+}
+
+
+def _places() -> dict:
+    channels = [
+        PlaceChannel(TEXT), PlaceChannel(VOICE, connect=True), PlaceChannel(PRIVATE_TEXT, read=False),
+        PlaceChannel(4, nsfw=True),
+        PlaceChannel(5, parent=PlaceChannel(4, nsfw=True), kind=discord.ChannelType.public_thread),
+        PlaceChannel(6, parent=PlaceChannel(TEXT), kind=discord.ChannelType.private_thread),
+        PlaceChannel(7, denied="read_message_history"), PlaceChannel(8, connect=False),
+        PlaceChannel(9, connect=True, denied="connect"), PlaceChannel(10, connect=True, nsfw=True),
+        PlaceChannel(11, connect=True, read=False),
+    ]
+    return {channel.id: channel for channel in channels}
+
+
+def _play_log(tmp_path: Path, *plays: tuple) -> Any:
+    """``(video_id, requester, text_channel_id, voice_channel_id)`` plays in a real play log."""
+    from cogs.music_lib.taste_store import TasteStore
+
+    taste = TasteStore(tmp_path / "taste.db")
+    for video_id, requester, text_id, voice_id in plays:
+        taste.add_play_event(
+            GUILD_ID, video_id, video_id.upper(), requester_id=requester, autoplay=False,
+            text_channel_id=text_id, voice_channel_id=voice_id,
+        )
+    return SimpleNamespace(_taste_store=taste)
+
+
+@pytest.mark.asyncio
+async def test_the_song_pool_leaves_out_what_not_everyone_could_hear(cog: GamesCog, tmp_path: Path) -> None:
+    guild = SimpleNamespace(id=GUILD_ID, get_channel=_places().get)
+    music = _play_log(
+        tmp_path,
+        ("ok", 11, TEXT, VOICE),
+        ("hidden", 13, TEXT, VOICE),  # 13 opted out (see the ``cog`` fixture)
+        ("here", 11, PRIVATE_TEXT, VOICE),
+        *((name, 11, text, voice) for name, (text, voice) in BAD_PLACES.items() if name != "private_text"),
+    )
+
+    assert await cog.song_pool(guild, music, TEXT) == [("ok", "OK")]
+    # A game in a private channel may also use what was asked for there.
+    assert sorted(await cog.song_pool(guild, music, PRIVATE_TEXT)) == [("here", "HERE"), ("ok", "OK")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["log", "optouts"])
+async def test_no_song_game_when_the_log_or_optouts_cannot_be_read(
+    cog: GamesCog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    def fail(*args: Any) -> Any:
+        raise OSError("locked")
+
+    music = _play_log(tmp_path, *((name, 11, TEXT, VOICE) for name in "abc"))
+    music.youtube, music.queue_manager = object(), SimpleNamespace(is_queue_empty=lambda guild_id: True)
+    if broken == "log":
+        monkeypatch.setattr(music._taste_store, "plays_with_places", fail)
+    else:
+        monkeypatch.setattr(cog.store, "read_optouts", fail)
+    cog.bot.get_cog = lambda name: music if name == "YTMusic" else None
+    guild = SimpleNamespace(id=GUILD_ID, get_channel=_places().get, voice_client=None)
+    host = SimpleNamespace(id=1, voice=SimpleNamespace(channel=object()))
+
+    assert await cog._song_problem(guild, SimpleNamespace(id=TEXT), host) == ("song_unchecked|", [])
+
+
+@pytest.mark.asyncio
+async def test_too_few_public_songs_is_explained(cog: GamesCog, tmp_path: Path) -> None:
+    music = _play_log(tmp_path, ("a", 11, TEXT, VOICE), ("b", 11, TEXT, VOICE), ("c", 11, None, None))
+    music.youtube, music.queue_manager = object(), SimpleNamespace(is_queue_empty=lambda guild_id: True)
+    cog.bot.get_cog = lambda name: music if name == "YTMusic" else None
+    guild = SimpleNamespace(id=GUILD_ID, get_channel=_places().get, voice_client=None)
+    host = SimpleNamespace(id=1, voice=SimpleNamespace(channel=object()))
+
+    assert await cog._song_problem(guild, SimpleNamespace(id=TEXT), host) == ("song_not_enough|count=3", [])
+
+
+class NamedSongChannel(GuessChannel):
+    """Runs ``on_question`` when a round's question is posted."""
+
+    def __init__(self, cog: GamesCog, on_question: Any = None) -> None:
+        super().__init__(cog, [])
+        self.on_question = on_question
+
+    async def send(self, content: Any = None, embed: Any = None, allowed_mentions: Any = None) -> None:
+        await super().send(content, embed, allowed_mentions)
+        if self.on_question and embed is not None and embed.description.startswith("song_round|"):
+            self.on_question()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["private", "optout"])
+async def test_a_song_no_longer_allowed_is_not_named_or_played(
+    cog: GamesCog, store: CommunityStore, tmp_path: Path, change: str
+) -> None:
+    places = _places()
+    guild = SimpleNamespace(id=GUILD_ID, get_channel=places.get)
+    log = _play_log(tmp_path, ("a", 11, TEXT, VOICE))
+    music = FakeMusic({"a": {"title": TITLE_EN, "duration": 200, "url": "https://youtu.be/a"}})
+    music._taste_store = log._taste_store
+    cog.clip_seconds, cog.guess_seconds = 0.01, 0.02
+
+    def restrict() -> None:
+        if change == "private":
+            places[TEXT].read = False
+        else:
+            store.set_optout(GUILD_ID, 11, True)
+
+    # Restricted while the clip plays: the answer does not name the song.
+    channel = NamedSongChannel(cog, restrict)
+    await cog.run_song_game(channel, guild, FakeVoiceClient(), music, [("a", "A")], 1, SimpleNamespace(id=1))
+    answers = [e for e in channel.sent if getattr(e, "title", None) and e.description == "song_withheld|"]
+    assert len(answers) == 1 and "song_info|" not in {f.name for f in answers[0].fields}
+    assert not any("Shape of You" in str(getattr(e, "description", e)) for e in channel.sent)
+
+    # Restricted after the pool was read: no clip at all, and the reason is given.
+    music.sources.clear()
+    channel = NamedSongChannel(cog)
+    await cog.run_song_game(channel, guild, FakeVoiceClient(), music, [("a", "A")], 1, SimpleNamespace(id=1))
+    assert music.sources == [] and "song_not_enough|count=3" in channel.sent
+
+
+@pytest.mark.asyncio
+async def test_a_song_game_stops_when_songs_cannot_be_rechecked(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    music = FakeMusic({"a": {"title": TITLE_EN, "duration": 200, "url": "u", "file_path": "downloads/a.mp3"}})
+    channel = GuessChannel(cog, [])
+    monkeypatch.setattr(cog, "_hidden_ids", lambda guild: None)
+
+    await cog.run_song_game(channel, _song_guild(), FakeVoiceClient(), music, [("a", "A"), ("c", "C")], 2, SimpleNamespace(id=1))
+
+    assert music.sources == [] and channel.sent[0] == "song_unchecked|"
+    assert music.deleted == ["downloads/a.mp3"]
+
+
+@pytest.mark.asyncio
+async def test_a_game_in_a_thread_keeps_the_songs_of_the_channel_it_was_started_in(cog: GamesCog, tmp_path: Path) -> None:
+    guild = SimpleNamespace(id=GUILD_ID, get_channel=_places().get)
+    music = FakeMusic({"a": {"title": TITLE_EN, "duration": 200, "url": "u"}})
+    music._taste_store = _play_log(tmp_path, ("a", 11, PRIVATE_TEXT, VOICE))._taste_store
+    cog.clip_seconds, cog.guess_seconds = 0.01, 0.02
+
+    await cog.run_song_game(
+        NamedSongChannel(cog), guild, FakeVoiceClient(), music, [("a", "A")], 1, SimpleNamespace(id=1), here_id=PRIVATE_TEXT,
+    )
+
+    assert [video for video, _, _ in music.sources] == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_the_song_game_checks_songs_for_the_origin_not_its_thread(cog: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cogs.games_lib.quiz import QuizSession
+
+    seen: dict = {}
+
+    async def enter(*args: Any) -> Any:
+        return ChainChannel()  # the game's thread, with its own id
+
+    async def run(*args: Any, **kwargs: Any) -> None:
+        seen.update(kwargs)
+
+    async def announce(text: str) -> None:
+        return None
+
+    monkeypatch.setattr(cog, "_enter_game_channel", enter)
+    monkeypatch.setattr(cog, "run_song_game", run)
+    cog.bot.get_cog = lambda name: FakeMusic({})
+    origin = SimpleNamespace(id=12345)
+    voice_channel = SimpleNamespace(mention="#voice")
+    voice = FakeVoiceClient()
+    voice.channel = voice_channel
+    host = SimpleNamespace(id=1, mention="<@1>", voice=SimpleNamespace(channel=voice_channel))
+    cog._quizzes[origin.id] = QuizSession(host.id, game="guess_song")
+
+    await cog._play_song_game(SimpleNamespace(id=GUILD_ID, voice_client=voice), origin, host, [("a", "A")], 1, announce)
+
+    assert seen["here_id"] == origin.id
