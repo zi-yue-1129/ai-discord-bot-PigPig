@@ -348,3 +348,18 @@ def test_a_group_name_lists_its_own_commands_before_mentions_and_names_the_rest(
     assert "/queue move <position> — Move a song" in text
     assert "/queue file export — Export as text" in text
     assert "…and 1 more commands: /clear" in text
+
+
+def test_declared_restriction_is_shown_in_every_listing():
+    from discord import app_commands
+    from llm import self_knowledge
+
+    async def callback(interaction):
+        pass
+
+    command = app_commands.Command(
+        name="wipe", description="Wipe", callback=callback, extras={"restriction": "bot owner only"}
+    )
+    info = self_knowledge._describe_command("Cog", "wipe", command, "")
+    assert info.restriction == "bot owner only"
+    assert "/wipe — Wipe (bot owner only)" in self_knowledge._overview([info], [], 10)

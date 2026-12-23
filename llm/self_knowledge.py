@@ -93,6 +93,10 @@ def _restriction(command: Any) -> str:
     parts = []
     if any(getattr(node, "guild_only", False) for node in chain):
         parts.append("server only")
+    # Command checks can't be introspected, so those commands declare it in ``extras``.
+    declared = (getattr(command, "extras", None) or {}).get("restriction")
+    if declared:
+        return "; ".join([*parts, declared])
     required = next((node.default_permissions for node in chain if getattr(node, "default_permissions", None)), None)
     if required is not None:
         names = sorted(name for name, enabled in required if enabled)
@@ -263,6 +267,11 @@ def build_self_description(tools: Sequence[Any], history_limit: int) -> str:
     return "\n".join(lines)
 
 
+def _restriction_tag(command: CommandInfo) -> str:
+    """A short suffix for one-line listings, so a limited command isn't offered to everyone."""
+    return f" ({command.restriction})" if command.restriction else ""
+
+
 def _overview(commands: Sequence[CommandInfo], tools: Sequence[Any], history_limit: int) -> str:
     """Build the full overview of content, commands and abilities."""
     lines = ["## What I can see", _describe_visible_content(history_limit), "", "## Slash commands"]
@@ -271,7 +280,7 @@ def _overview(commands: Sequence[CommandInfo], tools: Sequence[Any], history_lim
         if command.cog != current_cog:
             current_cog = command.cog
             lines.append(f"### {current_cog}")
-        lines.append(render_command(command).split("\n")[0])
+        lines.append(render_command(command).split("\n")[0] + _restriction_tag(command))
     abilities = _ability_lines(tools)
     if abilities:
         lines += ["", "## Abilities I use while chatting (no command needed)", *(f"- {line}" for line in abilities)]
@@ -362,7 +371,7 @@ def build_guide(topic: str, commands: Sequence[CommandInfo], tools: Sequence[Any
         body = "\n\n".join(matched_commands[:MAX_MATCHES])
         if len(matched) > MAX_MATCHES:
             # Named in full, so no subcommand of a large group goes unmentioned.
-            rest = ", ".join(f"/{command.name}" for command in matched[MAX_MATCHES:])
+            rest = ", ".join(f"/{command.name}{_restriction_tag(command)}" for command in matched[MAX_MATCHES:])
             body += f"\n\n…and {len(matched) - MAX_MATCHES} more commands: {rest}"
         notes: Dict[str, str] = {}
         for command in matched[:MAX_MATCHES]:
