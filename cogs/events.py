@@ -955,7 +955,7 @@ class EventsCog(commands.Cog):
         if event.creator_id != interaction.user.id and not getattr(permissions, "manage_events", False):
             await interaction.response.send_message(self._t(guild_id, "not_yours_move"), ephemeral=True)
             return
-        starts = self.parse_time(time)
+        starts = self.parse_time(time, guild_id)
         if starts is None:
             await interaction.response.send_message(self._t(guild_id, "invalid_time"), ephemeral=True)
             return

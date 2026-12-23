@@ -42,7 +42,8 @@ def _readers_only(channel: Any) -> bool:
     base = channel.parent if isinstance(channel, discord.Thread) else channel
     if not getattr(getattr(base, "guild", None), "chunked", False):
         return False
-    viewers = [m for m in getattr(base, "members", None) or [] if not m.bot]
+    # Not ``base.members``: for a voice or stage channel that is only who is connected right now.
+    viewers = [m for m in base.guild.members if not m.bot and base.permissions_for(m).view_channel]
     return bool(viewers) and all(can_read(base, m) for m in viewers)
 
 

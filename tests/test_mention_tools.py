@@ -151,8 +151,9 @@ async def test_a_role_gated_channel_is_read_when_every_viewer_has_the_history(mo
     read = _catchup(monkeypatch, SAID)
     monkeypatch.setattr(visibility, "audience_can_read", lambda channel: False)
     viewers = [SimpleNamespace(id=1, bot=False), SimpleNamespace(id=2, bot=False)]
-    monkeypatch.setattr(History, "guild", SimpleNamespace(chunked=True), raising=False)
-    monkeypatch.setattr(History, "members", viewers, raising=False)
+    monkeypatch.setattr(History, "guild", SimpleNamespace(chunked=True, members=viewers), raising=False)
+    # As in a voice channel: ``members`` is only who is connected, not everyone who can see it.
+    monkeypatch.setattr(History, "members", viewers[:1], raising=False)
     assert "see you" in await read()
 
     monkeypatch.setattr(visibility, "can_read", lambda channel, member: member.id != 2)
