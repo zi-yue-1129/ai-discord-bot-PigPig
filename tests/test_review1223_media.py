@@ -67,6 +67,20 @@ def test_a_download_is_refused_unless_the_host_is_public(url: str) -> None:
         asyncio.run(fetch_public(url, max_bytes=100, timeout=5))
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1.", "127.1", "2130706433", "0x7f000001"])
+def test_ambiguous_ipv4_addresses_are_refused_before_connecting(
+    host: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject noncanonical numeric addresses before starting any HTTP session."""
+    def unexpected_session(**kwargs: Any) -> None:
+        """Fail if the URL validator lets a noncanonical IP reach the HTTP client."""
+        raise AssertionError("HTTP session started for an ambiguous IPv4 address")
+
+    monkeypatch.setattr(safe_media.aiohttp, "ClientSession", unexpected_session)
+    with pytest.raises(UnsafeUrlError):
+        asyncio.run(fetch_public(f"http://{host}/x", max_bytes=100, timeout=5))
+
+
 def test_a_name_that_points_to_an_internal_address_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     async def resolve(self: Any, host: str, port: int = 0, family: Any = 0) -> list:
         return [{"hostname": host, "host": ip, "port": port, "family": 2, "proto": 0, "flags": 0}

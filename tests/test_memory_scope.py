@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
+import discord
 import pytest
 from fastapi import HTTPException
 
@@ -23,9 +24,13 @@ MEMBER_ID = "42"
 
 
 def _channel(guild_id: str, readable: bool) -> SimpleNamespace:
+    """Construct a channel with Discord's actual view and history permission flags."""
     member = SimpleNamespace(id=int(MEMBER_ID))
     guild = SimpleNamespace(id=int(guild_id), get_member=lambda user_id: member if user_id == int(MEMBER_ID) else None)
-    return SimpleNamespace(id=CHANNEL, guild=guild, permissions_for=lambda who: SimpleNamespace(read_messages=readable))
+    return SimpleNamespace(
+        id=CHANNEL, guild=guild,
+        permissions_for=lambda who: discord.Permissions(view_channel=readable, read_message_history=readable),
+    )
 
 
 def _request(channel: Optional[SimpleNamespace]) -> SimpleNamespace:

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from music_cog.helpers import (
     BOT_USER_ID,
     GUILD_ID,
@@ -50,8 +51,8 @@ def guild(voice_client: FakeVoiceClient) -> SimpleNamespace:
     return SimpleNamespace(id=GUILD_ID, name="guild", voice_client=voice_client)
 
 
-@pytest.fixture
-def cog(
+@pytest_asyncio.fixture
+async def cog(
     guild: SimpleNamespace, voice_client: FakeVoiceClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> YTMusic:
     """A music cog wired to fakes; no Discord connection or network is used."""
@@ -72,7 +73,7 @@ def cog(
         user=SimpleNamespace(id=BOT_USER_ID),
         state_manager=StateManager(),
         ui_manager=ui_manager,
-        loop=asyncio.get_event_loop_policy().get_event_loop(),
+        loop=asyncio.get_running_loop(),
         get_cog=lambda name: None,
         get_guild=lambda guild_id: guild if guild_id == GUILD_ID else None,
     )

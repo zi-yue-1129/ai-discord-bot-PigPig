@@ -5,6 +5,7 @@ import logging
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import discord
 import pytest
@@ -303,22 +304,30 @@ async def test_tenor_error_response_cannot_echo_the_key(monkeypatch: pytest.Monk
     assert "SECRETKEY" not in "".join(seen)
 
 
-def _failing_model(monkeypatch, module):
+def _failing_model(monkeypatch: pytest.MonkeyPatch, module: Any) -> list[dict[str, Any]]:
+    """Arrange for the model to time out and record invocations."""
     _model(monkeypatch, module)
+    calls: list[dict[str, Any]] = []
 
     class _Agent:
-        async def ainvoke(self, state):
+        async def ainvoke(self, state: dict[str, Any]) -> None:
+            """Simulate a timeout after receiving the summary request."""
+            calls.append(state)
             raise asyncio.TimeoutError
 
     monkeypatch.setattr(module, "create_agent", lambda **kwargs: _Agent())
+    return calls
 
 
 async def test_a_failed_summary_refunds_quota(monkeypatch: pytest.MonkeyPatch) -> None:
     """A model timeout must return the reservation to the user."""
-    _failing_model(monkeypatch, summarizer)
+    calls = _failing_model(monkeypatch, summarizer)
     bot = _bot()
     bot.rate_limiter = RateLimiter({"chat": LimitRule(1, 60)})
-    await _cog(bot).summarize_from(_Interaction(_History([_msg(1, "hi", author=2)])), _msg(1))
+    interaction = _Interaction(_History([_msg(1, "hi", author=2)]))
+    await summarizer.SummarizerCog.summarize_from(_cog(bot), interaction, _msg(1))
+    assert len(calls) == 1
+    assert "timed out" in interaction.sent[-1]["content"]
     assert bot.rate_limiter.hit("chat", 42) == 0
 
 
@@ -363,7 +372,9 @@ async def test_public_summary_fails_closed_with_incomplete_member_cache(monkeypa
 
 async def test_explanation_inlines_embed_images(monkeypatch: pytest.MonkeyPatch) -> None:
     """Embed images must go through the bounded downloader before model invocation."""
-    from llm.utils import embed_processor
+    # Collection can retain a different module instance in the package's attributes.
+    # Patch the globals of the loader actually bound to the menu implementation.
+    embed_globals = message_menus.load_embeds.__globals__
     given = _model(monkeypatch, message_menus, "description")
     inline = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}}
     urls = []
@@ -376,9 +387,9 @@ async def test_explanation_inlines_embed_images(monkeypatch: pytest.MonkeyPatch)
         assert data == b"image"
         return inline
 
-    monkeypatch.setattr(embed_processor, "fetch_public", fetch)
-    monkeypatch.setattr(embed_processor, "picture_part", picture)
-    monkeypatch.setattr(embed_processor, "_picture_cache", OrderedDict())
+    monkeypatch.setitem(embed_globals, "fetch_public", fetch)
+    monkeypatch.setitem(embed_globals, "picture_part", picture)
+    monkeypatch.setitem(embed_globals, "_picture_cache", OrderedDict())
     embed = discord.Embed(title="Picture").set_image(url="https://example.com/embed.png")
     cog = message_menus.MessageMenus(_bot())
     await cog.explain_menu(_Interaction(None), _msg(1, "hi", embeds=[embed]))

@@ -826,7 +826,8 @@ async def test_previous_in_a_single_track_queue_loop_does_not_enqueue_a_copy(
         cog.state_manager.cancel_player_loop(GUILD_ID)
 
 
-def test_restored_playlist_obeys_buffer_limit(cog: Any) -> None:
+@pytest.mark.asyncio
+async def test_restored_playlist_obeys_buffer_limit(cog: Any) -> None:
     """An oversized saved playlist from an older release is capped on restore."""
     limit = cog.queue_manager.MAX_BUFFERED_SONGS
     cog.queue_manager.set_playlist(GUILD_ID, [{"video_id": str(index)} for index in range(limit + 1)])

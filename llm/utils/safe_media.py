@@ -94,7 +94,13 @@ def _checked_url(url: URL) -> URL:
     try:
         ipaddress.ip_address(url.host.split("%", 1)[0])
     except ValueError:
-        return url  # A name; its addresses are checked by the resolver.
+        # System networking libraries also recognize abbreviated, hexadecimal,
+        # and integer IPv4 literals. Reject these ambiguous spellings before DNS.
+        try:
+            socket.inet_aton(url.host.rstrip("."))
+        except OSError:
+            return url  # A name; its addresses are checked by the resolver.
+        raise UnsafeUrlError("Noncanonical IPv4 address")
     if not _is_public_address(url.host):
         raise UnsafeUrlError("Not a public web address")
     return url

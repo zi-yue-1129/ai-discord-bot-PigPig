@@ -660,6 +660,7 @@ def test_empty_cors_origins_uses_the_same_default_for_login_and_cors(monkeypatch
     from dashboard import main
 
     monkeypatch.setattr(discord_oauth.base_config, "dashboard", {"cors_origins": []})
+    monkeypatch.setattr(main.base_config, "version", "1.0.0")
     from addons.settings import memory_config
     monkeypatch.setattr(memory_config, "enabled", False)
     bot = _Bot()
