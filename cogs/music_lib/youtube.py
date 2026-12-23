@@ -11,7 +11,7 @@ from youtube_search import YoutubeSearch
 from addons.settings import music_config
 from addons.logging import get_logger
 from .context import PlaybackContext
-from .sources import extract_youtube_id, is_preview_only, thumbnail_of
+from .sources import expand_short_link, extract_youtube_id, is_preview_only, thumbnail_of
 from .recommender import TasteMemory, filter_candidates, rank_candidates
 
 log = get_logger(source=__name__, server_id="system")
@@ -31,6 +31,20 @@ SEARCH_TIMEOUT_SECONDS = 15
 PREVIEW_ONLY_ERROR = "此曲目只提供 30 秒試聽，無法完整播放"
 # Reading a YouTube Mix takes about a second; give up well before autoplay feels stuck.
 MIX_TIMEOUT_SECONDS = 20
+
+# Songs read from one playlist link.
+MAX_PLAYLIST_TRACKS = 500
+# Forced on every YoutubeDL. The generic extractor opens any address it is sent to, including
+# ones inside the bot's own network, so only the sites the bot plays from are left.
+_SAFE_YTDL_OPTIONS = {
+    'allowed_extractors': [r'youtube.*', r'soundcloud.*'],
+    'max_filesize': 500 * 1024 * 1024,
+}
+
+
+def _youtube_dl(options: Dict[str, Any]) -> yt_dlp.YoutubeDL:
+    """Creates a YoutubeDL that only opens YouTube and SoundCloud."""
+    return yt_dlp.YoutubeDL({**options, **_SAFE_YTDL_OPTIONS})
 
 
 def parse_view_count(value: Any) -> int:
@@ -53,6 +67,8 @@ class YouTubeManager:
         self.time_limit = time_limit
         # Seeded so recommendation jitter is reproducible.
         self._rng = random.Random(20240601)
+        # Running downloads by output file: two for the same song would write into each other.
+        self.downloads: Dict[str, "asyncio.Future"] = {}
         try:
             self.settings = music_config
             self.ffmpeg_config = self.settings.ffmpeg
@@ -195,6 +211,7 @@ class YouTubeManager:
                 }],
                 'outtmpl': output_template,
                 'noplaylist': False,
+                'playlistend': MAX_PLAYLIST_TRACKS,
                 'extract_flat': True,
                 'quiet': True,
                 'no_warnings': True,
@@ -208,7 +225,7 @@ class YouTubeManager:
                 ydl_opts['cookiefile'] = cookies_path
 
             async def extract_info():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                with _youtube_dl(ydl_opts) as ydl:
                     return await asyncio.to_thread(ydl.extract_info, url, download=False)
             
             info_dict = await extract_info()
@@ -236,11 +253,11 @@ class YouTubeManager:
                 other_songs_info = [
                     {
                         "url": entry['url'],
-                        "title": entry.get('title', '未知標題'),
-                        "duration": entry.get('duration', 0),
+                        "title": entry.get('title') or '未知標題',
+                        "duration": entry.get('duration') or 0,
                         "video_id": entry.get('id', '未知ID'),
-                        "author": entry.get('uploader', '未知上傳者'),
-                        "views": entry.get('view_count', 0),
+                        "author": entry.get('uploader') or '未知上傳者',
+                        "views": entry.get('view_count') or 0,
                         "requester": ctx.user,
                         "user_avatar": ctx.user.display_avatar.url,
                         "file_path": None,
@@ -286,7 +303,7 @@ class YouTubeManager:
             ydl_opts['cookiefile'] = cookies_path
 
         def extract() -> Dict[str, Any]:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with _youtube_dl(ydl_opts) as ydl:
                 return ydl.extract_info(url, download=False)
 
         try:
@@ -319,6 +336,7 @@ class YouTubeManager:
             A tuple of (video_info, error_message).
         """
         try:
+            url = await expand_short_link(url)
             ydl_opts = {
                 'format': 'bestaudio/best',
                 'postprocessors': [{
@@ -341,7 +359,7 @@ class YouTubeManager:
                 ydl_opts['cookiefile'] = cookies_path
 
             async def extract_info():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                with _youtube_dl(ydl_opts) as ydl:
                     return await asyncio.to_thread(ydl.extract_info, url, download=False)
             
             info_dict = await extract_info()
@@ -350,7 +368,7 @@ class YouTubeManager:
             if is_preview_only(info_dict):
                 return None, PREVIEW_ONLY_ERROR
 
-            if not is_live and info_dict.get('duration', 0) > self.time_limit:
+            if not is_live and (info_dict.get('duration') or 0) > self.time_limit:
                 log.info(f"[音樂] 伺服器 ID: {ctx.guild.id}, 影片時長過長！")
                 return None, "影片時長過長！超過 30 分鐘"
 
@@ -360,7 +378,7 @@ class YouTubeManager:
                 "url": info_dict.get('webpage_url', url),
                 "stream_url": info_dict.get('url') if is_live else None,
                 "thumbnail": thumbnail_of(info_dict),
-                "duration": info_dict.get('duration', 0),
+                "duration": info_dict.get('duration') or 0,
                 "video_id": info_dict.get('id', '未知ID'),
                 "author": info_dict.get('uploader', '未知上傳者'),
                 "views": info_dict.get('view_count', 0),
@@ -391,6 +409,7 @@ class YouTubeManager:
             not possible (live stream, no usable URL, lookup failure) and the caller should
             use :meth:`download_audio` instead.
         """
+        url = await expand_short_link(url)
         ydl_opts: Dict[str, Any] = {
             'format': 'bestaudio/best',
             'noplaylist': True,
@@ -404,7 +423,7 @@ class YouTubeManager:
             ydl_opts['cookiefile'] = cookies_path
 
         def extract() -> Dict[str, Any]:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with _youtube_dl(ydl_opts) as ydl:
                 return ydl.extract_info(url, download=False)
 
         try:
@@ -418,7 +437,7 @@ class YouTubeManager:
             return None, PREVIEW_ONLY_ERROR
         if info.get('is_live') or not info.get('url'):
             return None, None
-        if info.get('duration', 0) > self.time_limit:
+        if (info.get('duration') or 0) > self.time_limit:
             log.info(f"[音樂] 伺服器 ID: {ctx.guild.id}, 影片時長過長！")
             return None, "影片時長過長！超過 30 分鐘"
 
@@ -429,7 +448,7 @@ class YouTubeManager:
             "thumbnail": thumbnail_of(info),
             "title": info.get('title', '未知標題'),
             "url": info.get('webpage_url', url),
-            "duration": info.get('duration', 0),
+            "duration": info.get('duration') or 0,
             "video_id": info.get('id', '未知ID'),
             "author": info.get('uploader', '未知上傳者'),
             "views": info.get('view_count', 0),
@@ -437,6 +456,15 @@ class YouTubeManager:
             "user_avatar": ctx.user.display_avatar.url,
             "is_live": False,
         }, None
+
+    def _download_ended(self, output_path: str, download: "asyncio.Future") -> None:
+        """Lets the next request for the same song go on, without a half-converted file to reuse."""
+        self.downloads.pop(output_path, None)
+        if download.cancelled() or download.exception() is not None:
+            try:
+                os.remove(output_path)
+            except FileNotFoundError:
+                pass
 
     @staticmethod
     def _remove_files_when_done(download: "asyncio.Future", folder: str, video_id: str) -> None:
@@ -469,7 +497,9 @@ class YouTubeManager:
         Returns:
             A tuple of (video_info, error_message).
         """
+        info_dict = None
         try:
+            url = await expand_short_link(url)
             await asyncio.to_thread(os.makedirs, folder, exist_ok=True)
             output_template = os.path.join(folder, '%(id)s')
 
@@ -542,7 +572,6 @@ class YouTubeManager:
             log.info(f"[音樂] 開始下載 (伺服器 ID: {ctx.guild.id}): {url} 到 {folder}")
 
             last_error = None
-            info_dict = None
 
             for strategy_idx, player_clients in enumerate(player_client_strategies):
                 ydl_opts = {**base_opts}
@@ -556,7 +585,7 @@ class YouTubeManager:
 
                 try:
                     # Single context: probe info and download in one YoutubeDL instance.
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    with _youtube_dl(ydl_opts) as ydl:
                         info_dict = await asyncio.to_thread(ydl.extract_info, url, download=False)
                         is_live = info_dict.get('is_live', False)
 
@@ -593,12 +622,19 @@ class YouTubeManager:
                         if is_preview_only(info_dict):
                             return None, PREVIEW_ONLY_ERROR
 
-                        if info_dict.get('duration', 0) > self.time_limit:
+                        if (info_dict.get('duration') or 0) > self.time_limit:
                             log.info(f"[音樂] 伺服器 ID: {ctx.guild.id}, 影片時長過長！")
                             return None, "影片時長過長！超過 30 分鐘"
 
                         log.info(f"[音樂] 正在下載 (策略 {strategy_idx + 1}/{len(player_client_strategies)}, 伺服器 ID: {ctx.guild.id}): {url}")
+                        output_path = os.path.join(folder, f"{info_dict['id']}.mp3")
+                        while output_path in self.downloads:
+                            await asyncio.wait([self.downloads[output_path]])
+                        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                            break  # another request for the same song has just downloaded it
                         download = asyncio.ensure_future(asyncio.to_thread(ydl.download, [url]))
+                        self.downloads[output_path] = download
+                        download.add_done_callback(lambda done, path=output_path: self._download_ended(path, done))
                         try:
                             await asyncio.shield(download)
                         except asyncio.CancelledError:
@@ -660,7 +696,7 @@ class YouTubeManager:
                 "url": info_dict.get('webpage_url', url),
                 "stream_url": None,
                 "thumbnail": thumbnail_of(info_dict),
-                "duration": info_dict.get('duration', 0),
+                "duration": info_dict.get('duration') or 0,
                 "video_id": info_dict.get('id', '未知ID'),
                 "author": info_dict.get('uploader', '未知上傳者'),
                 "views": info_dict.get('view_count', 0),
@@ -672,7 +708,7 @@ class YouTubeManager:
         except yt_dlp.utils.DownloadError as e:
             log.error(f"[音樂] yt-dlp 下載錯誤: {e}")
             # Clean up partial files if info_dict was obtained
-            if info_dict:
+            if info_dict and os.path.join(folder, f"{info_dict['id']}.mp3") not in self.downloads:
                 try:
                     partial = os.path.join(folder, f"{info_dict['id']}")
                     for path in (partial, f"{partial}.mp3"):
@@ -683,7 +719,7 @@ class YouTubeManager:
             return None, f"下載失敗: {str(e)}"
         except Exception as e:
             log.error(f"[音樂] 下載失敗: {e}")
-            if info_dict:
+            if info_dict and os.path.join(folder, f"{info_dict['id']}.mp3") not in self.downloads:
                 try:
                     partial = os.path.join(folder, f"{info_dict['id']}")
                     for path in (partial, f"{partial}.mp3"):
@@ -719,7 +755,7 @@ class YouTubeManager:
         url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
 
         def read_mix() -> Dict[str, Any]:
-            with yt_dlp.YoutubeDL(options) as ydl:
+            with _youtube_dl(options) as ydl:
                 return ydl.extract_info(url, download=False)
 
         try:
@@ -909,7 +945,7 @@ class YouTubeManager:
                     ydl_opts['cookiefile'] = cookies_path
                 
                 url = f"https://www.youtube.com/watch?v={video_id}"
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                with _youtube_dl(ydl_opts) as ydl:
                     info = await asyncio.to_thread(ydl.extract_info, url, download=False)
                     
                     if 'entries' in info and info['entries']:

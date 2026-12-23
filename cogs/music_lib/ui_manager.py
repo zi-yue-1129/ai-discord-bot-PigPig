@@ -150,7 +150,7 @@ class UIManager:
                 
                 # Only start progress updater if not live
                 if not item.get('is_live', False):
-                    view.start_progress_updater(item['duration'])
+                    view.start_progress_updater(item.get('duration') or 0)
             else:
                 state.current_message = None
             
@@ -193,7 +193,7 @@ class UIManager:
             live_text = self._translate_music(guild_id, "player", "live")
             embed.add_field(name=duration_text, value=f"**{live_text}** 🔴", inline=True)
         else:
-            minutes, seconds = divmod(item['duration'], 60)
+            minutes, seconds = divmod(item.get('duration') or 0, 60)
             embed.add_field(name=duration_text, value=f"{int(minutes):02d}:{int(seconds):02d}", inline=True)
 
         # Add views field
@@ -206,7 +206,7 @@ class UIManager:
         
         # Add progress bar only if not live
         if not is_live:
-            progress_bar = ProgressDisplay.create_progress_bar(0, item['duration'])
+            progress_bar = ProgressDisplay.create_progress_bar(0, item.get('duration') or 0)
             embed.add_field(name=progress_text, value=progress_bar, inline=False)
         
         

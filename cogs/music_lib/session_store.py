@@ -38,6 +38,10 @@ def load_song(data: Dict[str, Any], guild: Any) -> Dict[str, Any]:
     member = guild.get_member(requester_id) if requester_id else None
     song["requester"] = member or SimpleNamespace(id=requester_id, name=name, display_name=name)
     song.setdefault("user_avatar", None)
+    # Left out when unknown (private or deleted playlist entries).
+    song.setdefault("title", song.get("url") or "")
+    song.setdefault("author", "")
+    song.setdefault("duration", 0)
     song["file_path"] = None
     return song
 

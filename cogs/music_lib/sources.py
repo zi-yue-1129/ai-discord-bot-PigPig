@@ -4,18 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import html
+import http.client
 import re
+import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from addons.logging import get_logger
 
 log = get_logger(server_id="Bot", source=__name__)
 
-_YOUTUBE_HOSTS = ("youtube.com", "youtu.be")
-_SOUNDCLOUD_HOST = "soundcloud.com"
+# Exact hosts only: other subdomains (consent.youtube.com) forward to any address in the link.
+_YOUTU_BE_HOSTS = frozenset({"youtu.be", "www.youtu.be"})
+_YOUTUBE_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}) | _YOUTU_BE_HOSTS
+# YouTube pages that forward to an address given in the link.
+_YOUTUBE_REDIRECT_PAGES = frozenset({"redirect", "attribution_link", "signin", "logout"})
+_SOUNDCLOUD_HOSTS = frozenset({"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"})
+# Tracks of a set may be listed by their API address.
+_SOUNDCLOUD_API_HOSTS = frozenset({"api.soundcloud.com", "api-v2.soundcloud.com"})
 _SOUNDCLOUD_SHORT_HOST = "on.soundcloud.com"
+_SOUNDCLOUD_SHORT_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+_SHORT_LINK_TIMEOUT_SECONDS = 10
 # Second path segments of a SoundCloud profile that are pages, not a track.
 _SOUNDCLOUD_PROFILE_PAGES = frozenset(
     {"likes", "tracks", "albums", "reposts", "popular-tracks", "following", "followers", "comments", "spotlight"}
@@ -51,7 +61,7 @@ def classify_url(query: str, *, allowed_hosts: Tuple[str, ...], spotify_enabled:
 
     Args:
         query: What the user typed after ``/play`` (or asked the AI to play).
-        allowed_hosts: Hosts yt-dlp may open (subdomains included).
+        allowed_hosts: Sites yt-dlp may open (their known subdomains included).
         spotify_enabled: Whether Spotify track links are recognized.
 
     Returns:
@@ -74,12 +84,16 @@ def classify_url(query: str, *, allowed_hosts: Tuple[str, ...], spotify_enabled:
 
     if not any(_host_matches(host, allowed) for allowed in allowed_hosts):
         return "search"
-    if any(_host_matches(host, name) for name in _YOUTUBE_HOSTS):
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    if host in _YOUTUBE_HOSTS:
+        if segments and segments[0].lower() in _YOUTUBE_REDIRECT_PAGES:
+            return "search"
         return "playlist" if "list" in parse_qs(parsed.query) else "video"
-    if _host_matches(host, _SOUNDCLOUD_HOST):
-        segments = [segment for segment in parsed.path.split("/") if segment]
-        if host == _SOUNDCLOUD_SHORT_HOST:
-            return "video" if len(segments) == 1 else "search"
+    if host == _SOUNDCLOUD_SHORT_HOST:
+        return "video" if len(segments) == 1 else "search"
+    if host in _SOUNDCLOUD_API_HOSTS:
+        return "video" if len(segments) == 2 and segments[0] == "tracks" else "search"
+    if host in _SOUNDCLOUD_HOSTS:
         if len(segments) >= 3 and segments[1] == "sets":
             return "playlist"
         if len(segments) == 2 and segments[1] not in _SOUNDCLOUD_PROFILE_PAGES and segments[1] != "sets":
@@ -102,9 +116,9 @@ def extract_youtube_id(url: str) -> Optional[str]:
     parsed = urlparse(text if "://" in text else f"https://{text}")
     host = (parsed.hostname or "").lower()
     segments = [segment for segment in parsed.path.split("/") if segment]
-    if _host_matches(host, "youtu.be"):
+    if host in _YOUTU_BE_HOSTS:
         return segments[0] if segments else None
-    if not _host_matches(host, "youtube.com"):
+    if host not in _YOUTUBE_HOSTS:
         return None
     if segments and segments[0] in ("shorts", "live", "embed") and len(segments) > 1:
         return segments[1]
@@ -117,6 +131,59 @@ def _http_get(url: str, timeout: float) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read(_SPOTIFY_PAGE_LIMIT_BYTES).decode("utf-8", "replace")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Reports a redirect as an error instead of following it."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _redirect_target(url: str, timeout: float) -> Optional[str]:
+    """Returns where ``url`` redirects to, without opening that address."""
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout):
+            return None
+    except urllib.error.HTTPError as error:
+        with error:
+            location = error.headers.get("Location")
+        return urljoin(url, location) if location else None
+
+
+async def expand_short_link(url: str) -> str:
+    """Turns an ``on.soundcloud.com`` share link into the track link it stands for.
+
+    yt-dlp only opens such links with its generic extractor, which opens any address and is
+    therefore switched off.
+
+    Args:
+        url: Any link.
+
+    Returns:
+        The SoundCloud track link; ``url`` itself when it is not a share link or does not
+        lead to a track.
+    """
+    text = url.strip()
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    if (parsed.hostname or "").lower() != _SOUNDCLOUD_SHORT_HOST:
+        return url
+    if len(segments) != 1 or not _SOUNDCLOUD_SHORT_ID.match(segments[0]):
+        return url
+    try:
+        target = await asyncio.to_thread(
+            _redirect_target, f"https://{_SOUNDCLOUD_SHORT_HOST}/{segments[0]}", _SHORT_LINK_TIMEOUT_SECONDS
+        )
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        log.warning(f"[音樂] 讀取 SoundCloud 短網址失敗: {error}")
+        return url
+    if target and (urlparse(target).hostname or "").lower() in _SOUNDCLOUD_HOSTS and classify_url(
+        target, allowed_hosts=tuple(_SOUNDCLOUD_HOSTS), spotify_enabled=False
+    ) == "video":
+        return target
+    return url
 
 
 def parse_spotify_page(page: str) -> Optional[str]:

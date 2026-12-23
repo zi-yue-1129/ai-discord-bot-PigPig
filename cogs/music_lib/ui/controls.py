@@ -330,6 +330,19 @@ class MusicControlView(discord.ui.View):
             except Exception as e:
                 log.error(f"Failed to update button state: {e}")
 
+    def _adopt_message(self, new_message: discord.Message) -> discord.Message:
+        """Makes ``new_message`` the player panel, also where the next song looks for the old one.
+
+        Returns:
+            The panel it replaces.
+        """
+        old_message, self.message = self.message, new_message
+        state = self.get_state_manager().get_state(self.guild.id)
+        state.ui_messages = [message for message in state.ui_messages if message is not old_message] + [new_message]
+        if state.current_message is None or state.current_message is old_message:
+            state.current_message = new_message
+        return old_message
+
     async def refresh_queue_field(self) -> bool:
         """Brings the shown queue list up to date (songs may have been added or removed).
 
@@ -405,9 +418,11 @@ class MusicControlView(discord.ui.View):
                     if current_time - last_message_refresh >= message_refresh_interval:
                         try:
                             new_message = await self.message.channel.send(embed=self.current_embed, view=self)
-                            await self.message.delete()
-                            self.message = new_message
+                            old_message = self._adopt_message(new_message)
                             last_message_refresh = current_time
+                            await old_message.delete()
+                        except discord.errors.NotFound:
+                            pass  # the old panel was already gone
                         except Exception as e:
                             log.error(f"刷新訊息失敗: {e}")
                             break
@@ -444,10 +459,9 @@ class MusicControlView(discord.ui.View):
                                     try:
                                         new_message = await self.message.channel.send(embed=self.current_embed, view=self)
                                         try:
-                                            await self.message.delete()
+                                            await self._adopt_message(new_message).delete()
                                         except discord.errors.NotFound:
                                             pass
-                                        self.message = new_message
                                         last_update = current_time
                                         log.info("Successfully recreated message in update_progress")
                                     except Exception as inner_e:
@@ -504,8 +518,8 @@ class MusicControlView(discord.ui.View):
                 return None
 
         new_message = await try_edit_or_recreate(self.message, self.current_embed, self)
-        if new_message:
-            self.message = new_message
+        if new_message and new_message is not self.message:
+            self._adopt_message(new_message)
 
     @discord.ui.button(emoji='⏮️', style=discord.ButtonStyle.gray, custom_id="previous", row=0)
     async def previous(self, interaction: discord.Interaction, button: discord.ui.Button):

@@ -12,6 +12,7 @@
     "invalid_volume": "音量必须介于 0 到 100。",
     "invalid_position": "待播列表中没有这个位置的歌曲。",
     "playback_not_started": "歌曲已加入，但没有成功开始播放。",
+    "stopped_meanwhile": "准备歌曲时播放器已被停止，因此没有加入。",
     "already_playing": "这首歌正在播放，所以没有重复加入。",
     "not_in_queue": "这首歌已经不在队列中了。",
     "dj_only": "只有 DJ 才能这样做（服务器设置了 DJ 身份组）。",

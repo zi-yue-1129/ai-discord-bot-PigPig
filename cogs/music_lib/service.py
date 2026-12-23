@@ -41,6 +41,7 @@ FAILURE_REASONS = (
     "invalid_volume",
     "invalid_position",
     "playback_not_started",
+    "stopped_meanwhile",
     "already_playing",
     "not_in_queue",
     "dj_only",
@@ -218,8 +219,7 @@ class MusicService:
         if voice_client.channel == voice_state.channel:
             return None
 
-        busy = voice_client.is_playing() or voice_client.is_paused() or not self._cog.queue_manager.is_queue_empty(ctx.guild.id)
-        if busy:
+        if self._cog._is_busy(ctx.guild.id, voice_client):
             return _fail(
                 "not_in_bot_channel",
                 f"Nothing was played: the bot is already playing in the voice channel "
@@ -241,6 +241,12 @@ class MusicService:
         if voice_client is not None and not voice_client.is_paused():
             await self._cog._cancel_disconnect_timer(ctx.guild.id)
 
+    def _left_meanwhile(self, guild_id: int, session: int) -> Optional[ActionResult]:
+        """Refuses a song whose player was stopped while it was being looked up."""
+        if self._cog._session_ids[guild_id] == session:
+            return None
+        return _fail("stopped_meanwhile", "The player was stopped while the song was being prepared.")
+
     async def enqueue_video(
         self, ctx: PlaybackContext, url: str, play_next: bool = False
     ) -> Tuple[Optional[dict], Optional[ActionResult]]:
@@ -251,10 +257,13 @@ class MusicService:
         """
         cog = self._cog
         guild_id = ctx.guild.id
+        session = cog._session_ids[guild_id]
+        if play_next and not self.is_dj(ctx):
+            play_next = False  # cutting in moves everyone else's songs back, like the queue menu
         await self._keep_connected(ctx)
         _, folder = cog._get_guild_folder(guild_id)
         voice_client = ctx.guild.voice_client
-        nothing_playing = not (voice_client.is_playing() or voice_client.is_paused())
+        nothing_playing = voice_client is None or not (voice_client.is_playing() or voice_client.is_paused())
         if cog.queue_manager.get_queue(guild_id).qsize() == 0:
             video_info = None
             error = None
@@ -267,6 +276,10 @@ class MusicService:
             video_info, error = await cog.youtube.get_video_info_without_download(url, ctx)
         if error:
             return None, _fail("lookup_failed", str(error))
+        stopped = self._left_meanwhile(guild_id, session)
+        if stopped:
+            await self._discard_files(guild_id, [video_info])
+            return None, stopped
 
         video_info["added_by"] = ctx.user.id
         if not await cog.queue_manager.enqueue_request(guild_id, video_info, play_next=play_next):
@@ -281,11 +294,16 @@ class MusicService:
         """
         cog = self._cog
         guild_id = ctx.guild.id
+        session = cog._session_ids[guild_id]
         await self._keep_connected(ctx)
         _, folder = cog._get_guild_folder(guild_id)
         video_infos, error = await cog.youtube.download_playlist(url, folder, ctx)
         if error or not video_infos:
             return None, 0, _fail("lookup_failed", str(error or "The playlist is empty."))
+        stopped = self._left_meanwhile(guild_id, session)
+        if stopped:
+            await self._discard_files(guild_id, video_infos)
+            return None, 0, stopped
         if cog.queue_manager.is_shuffle_enabled(guild_id):
             # The video the link points at still starts; the rest of the list is shuffled.
             keep = 1 if video_infos[0].get("video_id") == extract_youtube_id(url) else 0
@@ -300,9 +318,12 @@ class MusicService:
         remaining = video_infos[slots:]
         for info in remaining:
             info["added_by"] = ctx.user.id
+        total = len(added)
         if remaining:
-            cog.queue_manager.extend_playlist(guild_id, remaining)
-        return added, len(video_infos), None
+            total += cog.queue_manager.extend_playlist(guild_id, remaining)
+        if not total:
+            return None, 0, _fail("queue_full", "The queue is full.")
+        return added, total, None
 
     # --------------------------------------------------------------------- play
     async def play(self, ctx: PlaybackContext, query: str, play_next: bool = False) -> ActionResult:
@@ -843,6 +864,12 @@ class MusicService:
         # In loop-queue mode the song being left goes back into the loop by itself.
         if queue_manager.get_play_mode(guild_id) != PlayMode.LOOP_QUEUE:
             queue._queue.appendleft(song)
+        else:
+            # The earlier song already waits for its next turn in the loop: move it, don't add a copy.
+            finished = queue_manager.guild_finished.get(guild_id, [])
+            for waiting in (queue._queue, finished):
+                for entry in [item for item in waiting if item.get("video_id") == earlier.get("video_id")]:
+                    waiting.remove(entry)
         earlier["added_by"] = earlier.get("added_by", ctx.user.id)
         queue._queue.appendleft(earlier)
         state.going_back = True
@@ -945,17 +972,20 @@ class MusicService:
             slots = max(0, min(_PLAYLIST_INITIAL_SLOTS - queue_size, len(songs)))
             for song in songs[:slots]:
                 await cog.queue_manager.add_to_queue(guild_id, song)
+            total = slots
             if songs[slots:]:
-                cog.queue_manager.extend_playlist(guild_id, songs[slots:])
+                total += cog.queue_manager.extend_playlist(guild_id, songs[slots:])
+            if not total:
+                return _fail("queue_full", "The queue is full.")
 
-            data: Dict[str, Any] = {"added": slots, "total": len(songs), "started": False}
+            data: Dict[str, Any] = {"added": slots, "total": total, "started": False}
             voice_client = ctx.guild.voice_client
             if voice_client is not None and cog._is_idle(voice_client):
                 await cog.play_next(ctx)
                 data["started"] = True
             else:
                 cog.prefetcher.schedule(ctx)
-            return ActionResult(ok=True, detail=f"Queued {len(songs)} songs.", data=data)
+            return ActionResult(ok=True, detail=f"Queued {total} songs.", data=data)
 
     # ------------------------------------------------------------------- queries
     def queue_titles(self, guild_id: int) -> List[str]:
