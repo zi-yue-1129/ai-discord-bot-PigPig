@@ -421,24 +421,31 @@ class CommunityTools:
             return f"Birthdays in the next {days} days (today is {today.month}/{today.day}):\n" + "\n".join(lines)
 
         async def hide_my_stats() -> str:
-            """Hides the person asking from rankings, recaps, achievement announcements and
-            "who is playing" posts (the same as /leaderboard optout hide:True).
+            """Asks the person asking, with buttons, whether to hide them from rankings, recaps,
+            achievement announcements and "who is playing" posts (the same as /leaderboard optout
+            hide:True).
 
             Only call this when the person asking clearly wants it for themselves, e.g. "don't put
-            me on the leaderboard". It can never change anyone else. Showing someone again is not
-            possible from chat: they run /leaderboard optout hide:False themselves.
+            me on the leaderboard". It can never change anyone else, and nothing changes until they
+            press Confirm. Showing someone again is not possible from chat: they run
+            /leaderboard optout hide:False themselves.
 
             Returns:
-                What changed.
+                Whether the question was posted. They are not hidden yet: never say they are.
             """
-            leaderboard.store.set_optout(guild.id, message.author.id, True)
-            dispatch = getattr(leaderboard.bot, "dispatch", None)
-            if dispatch is not None:
-                dispatch("member_hidden", guild.id, message.author.id)
+            try:
+                result = await leaderboard.propose_hide(message.channel, message.author)
+            except discord.HTTPException:
+                _logger.warning("hide_my_stats: could not post the question", exc_info=True)
+                return "The question could not be posted; they can use /leaderboard optout hide:True instead."
+            if result != "asked":
+                return (
+                    "Too many questions on this server are waiting for an answer; they can use "
+                    "/leaderboard optout hide:True instead."
+                )
             return (
-                "Done: they are now hidden from rankings, recaps, achievement announcements and \"who is playing\" "
-                "posts. They can still see their own stats privately with /profile, and show up again with "
-                "/leaderboard optout hide:False."
+                "Posted a question with Confirm and Cancel buttons; they are only hidden when they press "
+                "Confirm within 3 minutes. Tell them so."
             )
 
         async def remove_my_birthday() -> str:

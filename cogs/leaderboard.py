@@ -18,6 +18,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from addons.confirm import ConfirmView, ask
 from addons.logging import get_logger
 from addons.settings import base_config
 from function import func
@@ -45,6 +46,8 @@ _EVENT_STATS = {"gap_days"}
 _MEDALS = ["🥇", "🥈", "🥉"]
 # A member's game and event counts are re-read after a message at most this often.
 PLAY_CHECK_SECONDS = 600
+# "Hide your stats?" questions from the AI that may wait in one server at once (one per member).
+MAX_PENDING_HIDE_ASKS = 5
 # The stat each game counts towards, besides games_played.
 _GAME_STATS = {"quiz": "quiz_games", "guess_song": "song_games", "chain": "chain_games"}
 
@@ -68,6 +71,7 @@ class LeaderboardCog(commands.Cog):
         self._now = time.time
         self._unlocked: Dict[Tuple[int, int], Set[str]] = {}
         self._announced: Dict[Tuple[int, int], str] = {}
+        self._hide_asks: Dict[Tuple[int, int], ConfirmView] = {}
         self._message_checked: Set[Tuple[int, int]] = set()
         self._play_checked_at: Dict[Tuple[int, int], float] = {}
         # Achievements earned from games and events alone; the others need message stats.
@@ -76,6 +80,10 @@ class LeaderboardCog(commands.Cog):
 
     async def cog_load(self) -> None:
         self.lang_manager = LanguageManager.get_instance(self.bot)
+
+    async def cog_unload(self) -> None:
+        for view in list(self._hide_asks.values()):
+            view.stop()
 
     # ------------------------------------------------------------ helpers
     def _t(self, guild_id: Any, *keys: str, **kwargs: Any) -> str:
@@ -364,13 +372,44 @@ class LeaderboardCog(commands.Cog):
                 lines.append(self._r(guild_id, "your_rank", rank=mine[0], value=self._r(guild_id, unit, count=f"{mine[1]:,}")))
         return "\n".join(lines)
 
+    def hide_member(self, guild_id: int, user_id: int) -> None:
+        """Opts a member out and lets the other features take down what names them."""
+        self.store.set_optout(guild_id, user_id, True)
+        dispatch = getattr(self.bot, "dispatch", None)
+        if dispatch is not None:
+            dispatch("member_hidden", guild_id, user_id)
+
+    async def propose_hide(self, channel: Any, member: Any) -> str:
+        """Asks ``member``, with buttons, whether to hide them (the AI's ``hide_my_stats``).
+
+        Text in the chat can talk the model into calling the tool, and hiding also takes the
+        member's hall of fame quotes down, so nothing changes until they press Confirm.
+
+        Returns:
+            "asked" or "ask_limit".
+        """
+        guild_id = channel.guild.id
+        others = sum(1 for (server, user) in self._hide_asks if server == guild_id and user != member.id)
+        if others >= MAX_PENDING_HIDE_ASKS:
+            return "ask_limit"
+
+        async def on_confirm() -> str:
+            self.hide_member(guild_id, member.id)
+            return f"<@{member.id}> " + self._r(guild_id, "hidden")
+
+        view = ConfirmView(
+            member.id, lambda key: self._r(guild_id, key), on_confirm, self._hide_asks, (guild_id, member.id)
+        )
+        await ask(channel, self._r(guild_id, "ask_hide", member=f"<@{member.id}>"), view)
+        return "asked"
+
     @leaderboard.command(name="optout", description="Hide yourself from rankings, recaps and achievement announcements")
     @app_commands.describe(hide="True to hide yourself, False to show up again")
     async def optout(self, interaction: discord.Interaction, hide: bool) -> None:
-        self.store.set_optout(interaction.guild_id, interaction.user.id, hide)
-        dispatch = getattr(self.bot, "dispatch", None)
-        if hide and dispatch is not None:
-            dispatch("member_hidden", interaction.guild_id, interaction.user.id)
+        if hide:
+            self.hide_member(interaction.guild_id, interaction.user.id)
+        else:
+            self.store.set_optout(interaction.guild_id, interaction.user.id, False)
         await interaction.response.send_message(self._r(interaction.guild_id, "hidden" if hide else "shown"), ephemeral=True)
 
     async def _visible_target(self, interaction: discord.Interaction, user: Optional[discord.Member]) -> Optional[Any]:
