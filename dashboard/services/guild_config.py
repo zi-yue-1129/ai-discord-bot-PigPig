@@ -58,3 +58,14 @@ def migrate_server_modules(config: dict[str, Any]) -> None:
     server_level["modules"] = {**legacy, **canonical}
     prompts["server_level"] = server_level
     del prompts["modules"]
+
+
+def replace_direct_prompt(level: dict[str, Any], content: str) -> None:
+    """Replace a level's personality with a new direct prompt.
+
+    A later module edit can refine this new personality. Earlier module edits
+    and appended text belong to the previous direct personality.
+    """
+    for field in ("content", "modules", "custom_modules", "override_modules", "append_content"):
+        level.pop(field, None)
+    level["prompt"] = content

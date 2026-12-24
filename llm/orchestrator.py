@@ -16,6 +16,7 @@ from llm.utils.reply_retry import run_with_empty_retry
 
 import discord
 from discord import Message
+from discord.ext.commands import Bot
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, ModelCallLimitMiddleware
@@ -31,7 +32,6 @@ from llm.utils.model_call_timeout import ModelCallTimeoutMiddleware
 from function import func
 from addons.settings import llm_config, music_config, prompt_config
 
-from .prompting.system_prompt import get_system_prompt
 from .prompting.protected_prompt_manager import get_protected_prompt_manager
 
 from llm.context_manager import ContextManager
@@ -257,107 +257,74 @@ Focus on understanding what the user actually needs and prepare a clear analysis
         """
         return self._build_message_agent_prompt(bot_id, message)
 
-    def _build_message_agent_prompt(self, bot_id: int, message: Message) -> str:
-        """
-        Build system prompt for message_agent using ProtectedPromptManager.
-        
-        System-level modules (Discord format, input parsing, memory system, etc.)
-        are protected and always loaded from base_configs.
-        Only customizable modules (identity, personality) can be overridden by users.
-        
+    def _build_message_agent_prompt(
+        self, bot_id: int, message: Optional[Message], *, bot: Optional[Bot] = None
+    ) -> str:
+        """Build the reply prompt using trusted modules and stored personality overrides.
+
         Args:
-            bot_id: Discord bot ID
-            message: Discord message object
-            
+            bot_id: Discord bot ID.
+            message: Message supplying the guild and channel, if available.
+            bot: Active Discord client, if supplied by the reply handler.
+
         Returns:
-            Complete system prompt with protected system modules and customizable personality
+            The composed system prompt, with trusted rules in their base order.
         """
-        try:
-            # Get protected prompt manager
-            protected_manager = get_protected_prompt_manager()
-            
-            # Try to get user customizations from database/settings
-            # For now, we fallback to get_system_prompt for custom modules
-            custom_modules = {}
-            
-            # Attempt to get channel/server-specific customizations
-            # These should only affect customizable modules like identity, response_principles
-            if message and hasattr(message, "channel") and hasattr(message, "guild"):
-                try:
-                    from .prompting.system_prompt import get_channel_system_prompt
-                    channel_custom_prompt = get_channel_system_prompt(
-                        str(message.channel.id), 
-                        str(message.guild.id), 
-                        str(bot_id), 
-                        message
-                    )
-                    
-                    # If channel has custom prompt, use it for customizable modules only
-                    # The channel_custom_prompt should be parsed to extract only customizable parts
-                    if channel_custom_prompt and channel_custom_prompt.strip():
-                        # For now, if there's a channel custom prompt, we let it override
-                        # BUT in future versions, we should parse it to separate customizable
-                        # modules from protected ones
-                        # For safety, we still use protected manager's compose method
-                        pass
-                        
-                except Exception as exc:
-                    asyncio.create_task(
-                        func.report_error(exc, "Failed to get channel customizations for message_agent")
-                    )
-            
-            # Compose prompt with protected system modules + customizable modules
-            # Protected modules (output_format, input_parsing, memory_system, etc.) 
-            # are ALWAYS from base_configs
-            system_prompt = protected_manager.compose_system_prompt(
-                custom_module_contents=custom_modules
-            )
-            
-            # Apply dynamic replacements (bot_id, language, etc.)
-            base_vars = protected_manager.get_base_variables()
-            
-            # Replace template variables
-            try:
-                from addons.tokens import tokens
-                bot_owner_id = getattr(tokens, 'bot_owner_id', 0)
-            except ImportError:
-                bot_owner_id = 0
-            
-            system_prompt = system_prompt.replace('{bot_id}', str(bot_id))
-            system_prompt = system_prompt.replace('{bot_owner_id}', str(bot_owner_id))
-            system_prompt = system_prompt.replace('{bot_name}', base_vars.get('bot_name', '🐖🐖'))
-            system_prompt = system_prompt.replace('{creator}', base_vars.get('creator', 'StarPig'))
-            system_prompt = system_prompt.replace('{environment}', base_vars.get('environment', 'Discord server'))
-            
-            # Apply language replacements if available
-            if message and message.guild:
-                try:
-                    bot_instance = message.guild.me._state._get_client()
-                    lang_manager = bot_instance.get_cog("LanguageManager")
-                    if lang_manager:
-                        guild_id = str(message.guild.id)
-                        # Replace language placeholders
-                        import re
-                        placeholders = re.findall(r'\{\{lang\.[^}]+\}\}', system_prompt)
-                        for placeholder in placeholders:
-                            key = placeholder.strip('{}').replace('{{lang.', '').replace('}}', '')
-                            try:
-                                translation = lang_manager.get(guild_id, key)
-                                if translation:
-                                    system_prompt = system_prompt.replace(placeholder, translation)
-                            except Exception:
-                                continue
-                except Exception as exc:
-                    asyncio.create_task(
-                        func.report_error(exc, "Language replacement failed in message_agent prompt")
-                    )
-            
-            return system_prompt
-            
-        except Exception as e:
-            asyncio.create_task(func.report_error(e, "Orchestrator._build_message_agent_prompt"))
-            # Fall back to original get_system_prompt
-            return get_system_prompt(str(bot_id), message)
+        from addons.tokens import tokens
+
+        protected_manager = get_protected_prompt_manager()
+        custom_modules: Dict[str, str] = {}
+        lang_manager = None
+        guild_id = None
+        if message and message.guild:
+            guild_id = str(message.guild.id)
+            if bot is None and message.guild.me is not None:
+                bot = message.guild.me._state._get_client()
+            if bot is not None:
+                cog = bot.get_cog("SystemPromptManagerCog")
+                if cog is not None:
+                    manager = cog.get_system_prompt_manager()
+                    custom_modules = manager.get_custom_module_contents(guild_id, str(message.channel.id))
+                lang_manager = bot.get_cog("LanguageManager")
+
+        variables = {
+            "bot_id": str(bot_id),
+            "bot_owner_id": str(tokens.bot_owner_id),
+            **protected_manager.get_base_variables(),
+        }
+
+        # Only language placeholders defined by the trusted YAML are recognized.
+        language_placeholders = {
+            placeholder
+            for module in protected_manager.base_config.values()
+            if isinstance(module, dict) and isinstance(module.get("content"), str)
+            for placeholder in re.findall(r"\{\{lang\.[^}]+\}\}", module["content"])
+        }
+
+        def render(content: str) -> str:
+            for key, value in variables.items():
+                content = content.replace("{" + key + "}", value)
+            # Preserve existing language lookup behavior and handle each module independently.
+            lookup = getattr(lang_manager, "get", None)
+            if callable(lookup):
+                for placeholder in re.findall(r"\{\{lang\.[^}]+\}\}", content):
+                    if placeholder not in language_placeholders:
+                        continue
+                    key = placeholder.strip("{}")
+                    try:
+                        translation = lookup(guild_id, key)
+                    except Exception as exc:
+                        # Keep the optional template placeholder when localization fails.
+                        logger.error("Prompt language lookup failed", exception=exc, exc_info=True)
+                        continue
+                    if translation:
+                        content = content.replace(placeholder, translation)
+            return content
+
+        # Each custom value is opaque module content; no headers or format strings are parsed.
+        return protected_manager.compose_system_prompt(
+            custom_module_contents=custom_modules, render_content=render
+        )
 
 
     @staticmethod
@@ -788,7 +755,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 # Build message agent prompt using ProtectedPromptManager
                 # This ensures system-level modules (Discord format, input parsing, etc.)
                 # are protected from user modification
-                message_system_prompt = self._build_message_agent_prompt(bot.user.id, message)
+                message_system_prompt = self._build_message_agent_prompt(bot.user.id, message, bot=bot)
 
                 # Pre-fetch changelog data when version announcement is needed.
                 # Injected as a HumanMessage at the END of the messages list rather than

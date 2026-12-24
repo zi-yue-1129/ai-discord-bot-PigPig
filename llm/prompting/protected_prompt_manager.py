@@ -9,7 +9,7 @@ The system ensures critical prompts like Discord format instructions,
 context handling, and input parsing cannot be accidentally modified by users.
 """
 
-from typing import Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 from pathlib import Path
 import yaml
 
@@ -130,7 +130,7 @@ class ProtectedPromptManager:
             return None
         
         # If custom content is provided, use it
-        if custom_content:
+        if custom_content is not None:
             _logger.debug(f"Using custom content for module '{module_name}'")
             return custom_content
         
@@ -188,7 +188,8 @@ class ProtectedPromptManager:
     def compose_system_prompt(
         self,
         module_order: Optional[List[str]] = None,
-        custom_module_contents: Optional[Dict[str, str]] = None
+        custom_module_contents: Optional[Dict[str, str]] = None,
+        render_content: Optional[Callable[[str], str]] = None,
     ) -> str:
         """
         Compose complete system prompt from modules.
@@ -207,7 +208,12 @@ class ProtectedPromptManager:
         """
         if module_order is None:
             composition = self.base_config.get('composition', {})
-            module_order = composition.get('module_order', composition.get('default_modules', []))
+            module_order = list(composition.get('module_order', composition.get('default_modules', [])))
+            # Optional personality modules become active when explicitly customized.
+            for name in sorted(self.CUSTOMIZABLE_MODULES - set(module_order)):
+                if custom_module_contents and custom_module_contents.get(name):
+                    index = module_order.index('output_format') if 'output_format' in module_order else len(module_order)
+                    module_order.insert(index, name)
         
         prompt_parts: List[str] = []
         custom_contents = custom_module_contents or {}
@@ -239,10 +245,77 @@ class ProtectedPromptManager:
                     content = str(module_data) if module_data else None
             
             if content and content.strip():
-                prompt_parts.append(content.strip())
+                part = content.strip()
+                prompt_parts.append(render_content(part) if render_content else part)
         
         return "\n\n".join(prompt_parts)
     
+    def resolve_custom_modules(
+        self, system_prompts: Dict[str, Any], channel_id: Optional[str] = None
+    ) -> Dict[str, str]:
+        """Resolve stored server and channel personality overrides by module.
+
+        A direct prompt replaces the entire customizable personality. Explicit
+        module overrides at that level then apply on top of it. A channel without
+        a direct prompt inherits the server's remaining modules.
+
+        Args:
+            system_prompts: Normalized guild system prompt settings.
+            channel_id: Channel to resolve, or None for the server personality.
+
+        Returns:
+            Customizable module overrides, including empty strings for modules
+            suppressed by a direct prompt.
+        """
+        if not system_prompts.get("enabled", True):
+            return {}
+
+        overrides: Dict[str, str] = {}
+        levels = [system_prompts.get("server_level", {})]
+        if channel_id is not None:
+            levels.append(system_prompts.get("channels", {}).get(channel_id, {}))
+        for level in levels:
+            if not isinstance(level, dict):
+                raise ValueError("Invalid system prompt level")
+            if not level.get("enabled", True):
+                continue
+            direct = level.get("prompt", level.get("content", ""))
+            if not isinstance(direct, str):
+                raise ValueError("Invalid direct system prompt")
+            if direct.strip():
+                overrides = dict.fromkeys(self.CUSTOMIZABLE_MODULES, "")
+                overrides["identity"] = direct
+
+            # Older configurations may contain custom_modules as well as modules.
+            for field in ("custom_modules", "modules"):
+                modules = level.get(field, {})
+                if not isinstance(modules, dict):
+                    raise ValueError("Invalid system prompt module mapping")
+                for name, content in modules.items():
+                    if name in self.CUSTOMIZABLE_MODULES:
+                        if not isinstance(content, str):
+                            raise ValueError("Invalid custom module content")
+                        if content.strip():
+                            overrides[name] = content
+
+            append = level.get("append_content", "")
+            if not isinstance(append, str):
+                raise ValueError("Invalid appended personality content")
+            if append.strip():
+                identity = overrides.get("identity")
+                if identity is None:
+                    identity = self.get_customizable_module("identity") or ""
+                overrides["identity"] = f"{identity}\n\n{append}"
+        return overrides
+
+    def compose_personality(self, custom_module_contents: Dict[str, str]) -> str:
+        """Compose only editable personality text, with template variables intact."""
+        composition = self.base_config["composition"]
+        order = composition.get("module_order", composition.get("default_modules", []))
+        modules = [name for name in order if name in self.CUSTOMIZABLE_MODULES]
+        modules.extend(sorted(self.CUSTOMIZABLE_MODULES.intersection(custom_module_contents) - set(modules)))
+        return self.compose_system_prompt(modules, custom_module_contents)
+
     def get_base_variables(self) -> Dict[str, str]:
         """
         Get base configuration variables (bot_name, creator, etc.).

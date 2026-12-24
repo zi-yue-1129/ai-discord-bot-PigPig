@@ -37,7 +37,7 @@ from dashboard.middleware.rate_limit import enforce_api_limit, read_json_limited
 from dashboard.services.atomic_json import write_json_atomic
 from dashboard.services.bot_caches import clear_prompt_cache
 from dashboard.services.guild_config import (
-    CHANNEL_MODES, GUILD_MODES, migrate_server_modules, validate_guild_config,
+    CHANNEL_MODES, GUILD_MODES, migrate_server_modules, replace_direct_prompt, validate_guild_config,
 )
 from function import ROOT_DIR
 
@@ -48,7 +48,7 @@ _CHANNEL_CONFIG_DIR = Path(ROOT_DIR) / "data" / "channel_configs"
 _EPISODIC_DB = Path(ROOT_DIR) / "data" / "memory" / "episodic.db"
 _PROCEDURAL_DB = Path(ROOT_DIR) / "data" / "memory" / "procedural.db"
 
-from addons.settings import memory_config
+from addons.settings import memory_config, prompt_config
 
 
 # ── Helpers ───────────────────────────────────────────────────────────
@@ -305,7 +305,7 @@ async def update_channel(
 
 # ── System Prompt ─────────────────────────────────────────────────────
 
-_PROMPT_YAML = Path(ROOT_DIR) / "configs" / "prompt" / "message_agent.yaml"
+_PROMPT_YAML = Path(prompt_config.path) / "message_agent.yaml"
 
 # Modules that cannot be edited by server admins (from ProtectedPromptManager)
 _PROTECTED_MODULES: frozenset[str] = frozenset({
@@ -315,6 +315,7 @@ _PROTECTED_MODULES: frozenset[str] = frozenset({
     "information_handling",
     "error_handling",
     "reminders",
+    "personality_modification",
 })
 
 _CUSTOMIZABLE_MODULES: frozenset[str] = frozenset({
@@ -440,7 +441,7 @@ async def list_prompt_modules(
     yaml_cfg = _load_yaml_config()
     guild_cfg = _read_guild_config(guild_id)
     sp = guild_cfg.get("system_prompts", {})
-    sp_enabled: bool = sp.get("enabled", False)
+    sp_enabled: bool = sp.get("enabled", True)
     custom_modules: dict[str, Any] = _server_modules(sp)
 
     composition: dict[str, Any] = yaml_cfg.get("composition", {})
@@ -514,7 +515,7 @@ async def update_prompt_module(
         )
 
     yaml_cfg = _load_yaml_config()
-    if module_name not in yaml_cfg:
+    if module_name not in _CUSTOMIZABLE_MODULES or module_name not in yaml_cfg:
         raise HTTPException(
             status_code=400,
             detail=f"Unknown module '{module_name}'.",
@@ -571,7 +572,7 @@ async def get_prompt(
 
     return JSONResponse({
         "guild_id": guild_id,
-        "enabled": sp.get("enabled", False),
+        "enabled": sp.get("enabled", True),
         # Bot's SystemPromptManager uses key 'prompt' (not 'content')
         "prompt": server_level.get("prompt", server_level.get("content", "")),
         "prompt_name": server_level.get("name", ""),
@@ -609,7 +610,7 @@ async def update_prompt(
     server_level = sp.setdefault("server_level", {})
     if "prompt" in body:
         # Write as 'prompt' to match SystemPromptManager.set_server_prompt
-        server_level["prompt"] = str(body["prompt"])
+        replace_direct_prompt(server_level, str(body["prompt"]))
     if "prompt_name" in body:
         server_level["name"] = str(body["prompt_name"])
 
@@ -650,7 +651,7 @@ async def get_channel_prompt(
 
     return JSONResponse({
         "channel_id": channel_id,
-        "enabled": ch_cfg.get("enabled", False),
+        "enabled": ch_cfg.get("enabled", bool(ch_cfg)),
         "prompt": ch_cfg.get("prompt", ""),
     })
 
@@ -691,7 +692,7 @@ async def update_channel_prompt(
     if "enabled" in body:
         ch_cfg["enabled"] = bool(body["enabled"])
     if "prompt" in body:
-        ch_cfg["prompt"] = str(body["prompt"])
+        replace_direct_prompt(ch_cfg, str(body["prompt"]))
 
     _write_guild_config(guild_id, cfg)
     clear_prompt_cache(_get_bot(request), guild_id)
@@ -859,7 +860,7 @@ async def list_channel_prompt_modules(
     server_modules: dict[str, Any] = _server_modules(sp)
     channels: dict[str, Any] = sp.get("channels", {})
     ch_cfg: dict[str, Any] = channels.get(channel_id, {})
-    ch_enabled: bool = ch_cfg.get("enabled", False)
+    ch_enabled: bool = ch_cfg.get("enabled", bool(ch_cfg))
     channel_modules: dict[str, Any] = ch_cfg.get("modules", {})
 
     composition: dict[str, Any] = yaml_cfg.get("composition", {})
@@ -929,7 +930,7 @@ async def update_channel_prompt_module(
         )
 
     yaml_cfg = _load_yaml_config()
-    if module_name not in yaml_cfg:
+    if module_name not in _CUSTOMIZABLE_MODULES or module_name not in yaml_cfg:
         raise HTTPException(
             status_code=400,
             detail=f"Unknown module '{module_name}'.",
