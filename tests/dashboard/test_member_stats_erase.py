@@ -66,15 +66,15 @@ def _client(monkeypatch: pytest.MonkeyPatch, db_path: Path, payload: dict[str, A
 
 
 @pytest.mark.parametrize(
-    ("route", "body", "left"),
+    ("route", "body", "left", "total_after"),
     [
-        (f"/api/user/memory/episodic/{GUILD}", None, [OTHER_GUILD]),
-        ("/api/user/memory", {"confirm": True}, []),
-        (f"/api/admin/users/{USER}/memory", {"confirm": True}, []),
+        (f"/api/user/memory/episodic/{GUILD}", None, [OTHER_GUILD], 2),
+        ("/api/user/memory", {"confirm": True}, [], 2),
+        (f"/api/admin/users/{USER}/memory", {"confirm": True}, [], 1),
     ],
 )
 def test_each_erase_path_removes_public_words_and_they_do_not_come_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, body: Any, left: list
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, body: Any, left: list, total_after: int
 ) -> None:
     storage = _seed(tmp_path / "procedural.db")
     client = _client(monkeypatch, tmp_path / "procedural.db", {"sub": USER, "role": "owner", "guild_ids": []})
@@ -87,7 +87,7 @@ def test_each_erase_path_removes_public_words_and_they_do_not_come_back(
     # A new message starts a fresh profile: the erased words do not reappear.
     _run(storage.upsert_user_stats(USER, GUILD, "freshword", "1", "2026-10-21T04:00:00Z", public=True))
     assert _words(storage, GUILD) == [("freshword", 1)]
-    assert _run(storage.get_user_stats(USER, GUILD))["total_messages"] == 1
+    assert _run(storage.get_user_stats(USER, GUILD))["total_messages"] == total_after
 
 
 def test_erasing_works_on_a_database_without_the_public_words_table(tmp_path: Path) -> None:

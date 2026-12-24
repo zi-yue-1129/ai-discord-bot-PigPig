@@ -6,6 +6,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Iterator, List, Optional, Union
 
@@ -35,13 +36,24 @@ REPEAT_INTERVALS = {"daily": 24 * 3600, "weekly": 7 * 24 * 3600}
 REPEAT_CHOICES = ("none",) + tuple(REPEAT_INTERVALS)
 
 
-def next_occurrence(due_at: float, repeat: str, now: float) -> float | None:
-    """The first occurrence of a repeating reminder after ``now``, or None when it does not repeat."""
+def next_occurrence(due_at: float, repeat: str, now: float, zone: Optional[tzinfo] = None) -> float | None:
+    """The first occurrence of a repeating reminder after ``now``, or None when it does not repeat.
+
+    With a ``zone`` it keeps its clock time there across daylight saving changes.
+    """
     interval = REPEAT_INTERVALS.get(repeat)
     if interval is None:
         return None
     missed = max(int((now - due_at) // interval) + 1, 1)
-    return due_at + missed * interval
+    if zone is None:
+        return due_at + missed * interval
+    wall = datetime.fromtimestamp(due_at, zone).replace(tzinfo=None)
+
+    def occurrence(number: int) -> float:
+        return (wall + timedelta(seconds=number * interval)).replace(tzinfo=zone).timestamp()
+
+    # A daylight saving change moves an occurrence by an hour or so, so the first one after now may be a neighbour.
+    return next(when for when in map(occurrence, range(max(missed - 1, 1), missed + 3)) if when > now)
 
 
 @dataclass(frozen=True)
@@ -147,6 +159,10 @@ class ReminderStore:
     def due(self, now: float) -> List[Reminder]:
         """Returns the pending reminders due at or before ``now``."""
         return self._select("AND due_at <= ?", (now,))
+
+    def is_pending(self, reminder_id: int) -> bool:
+        """Returns whether a reminder still waits to be delivered (it was not cancelled meanwhile)."""
+        return bool(self._select("AND id = ?", (reminder_id,)))
 
     def list_for_creator(self, creator_id: int) -> List[Reminder]:
         """Returns the pending reminders a user set."""

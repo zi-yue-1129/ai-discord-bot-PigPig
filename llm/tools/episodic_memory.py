@@ -5,8 +5,28 @@ from langchain.tools import tool
 
 from function import func
 from cogs.memory.interfaces.vector_store_interface import MemoryFragment
+from addons.visibility import can_read, is_public
 from llm.memory.fragment_time import describe_fragment_time, source_label
 from llm.memory.privacy import hidden_in_guild_async, without_hidden_participants
+
+# A server-wide search reads more than it tells, since what may not be repeated here is dropped afterwards.
+_GLOBAL_SEARCH_K = 10
+
+
+def _tellable(fragments: List[MemoryFragment], message: Any, current_channel_id: Optional[str]) -> List[MemoryFragment]:
+    """The fragments that may be retold in the channel of ``message``: its own, and those of channels
+    that are public and that the asker can read. A channel that cannot be checked counts as private."""
+    allowed = {current_channel_id: True}
+    kept = []
+    for fragment in fragments:
+        channel_id = str((fragment.metadata or {}).get("channel_id") or "")
+        if channel_id not in allowed:
+            channel = message.guild.get_channel_or_thread(int(channel_id)) if channel_id.isdigit() else None
+            allowed[channel_id] = is_public(channel) and can_read(channel, message.author)
+        if allowed[channel_id]:
+            kept.append(fragment)
+    return kept
+
 
 class EpisodicMemoryTools:
     """Container for episodic memory tools bound to a runtime.
@@ -62,7 +82,7 @@ class EpisodicMemoryTools:
                 vector_query (Optional[str]): Natural-language semantic query for vector search.
                 keyword_query (Optional[str]): A few single topic words, space separated, no IDs or sentences.
                 user_id (Optional[str]): If provided, filter memories to the specified user.
-                global_search (bool): If True, search across all channels of this server. If False, search only in current channel. Default is False.
+                global_search (bool): If True, search across all public channels of this server. If False, search only in current channel. Default is False.
 
             Returns:
                 str: A human-readable, plain-text summary of matched MemoryFragment entries,
@@ -109,8 +129,13 @@ class EpisodicMemoryTools:
                     user_id=user_id,
                     channel_id=search_channel_id,
                     guild_id=search_guild_id,
+                    **({"vector_k": _GLOBAL_SEARCH_K, "keyword_k": _GLOBAL_SEARCH_K} if search_channel_id is None else {}),
                 )
-    
+
+                # The answer is posted in this channel, so a private or age-restricted one is not retold.
+                if fragments and search_channel_id is None and guild is not None:
+                    fragments = _tellable(fragments, message, current_channel_id)
+
                 # What a hidden member (/leaderboard optout) said is not retold; without the list nothing is.
                 if fragments and guild is not None:
                     fragments = without_hidden_participants(fragments, await hidden_in_guild_async(bot, guild.id))

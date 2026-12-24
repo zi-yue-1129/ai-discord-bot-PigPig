@@ -13,6 +13,8 @@ from datetime import date, datetime, timedelta
 from typing import List, Optional, Union
 
 _NUMBER = r"(?:\d+|[零一二兩两三四五六七八九十]+)"
+# Lengths of time may also be written with a decimal point ("1.5小時後").
+_AMOUNT = rf"(?:\d+\.\d+|{_NUMBER})"
 _DIGITS = {"零": 0, "一": 1, "二": 2, "兩": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 
 # Unit words of a length of time, longest first so that 分鐘 is not read as 分.
@@ -29,7 +31,7 @@ _UNIT_NAMES = {word: name for name, words in _UNITS.items() for word in words}
 # Words that read as a length of time even without 後: "10分鐘" is one, "10日" or "3時" is a date or a clock time.
 _UNITS_ALONE = {"秒鐘", "秒钟", "分鐘", "分钟", "分間", "個小時", "个小时", "小時", "小时", "個鐘頭", "个钟头", "鐘頭", "钟头", "時間"}
 _UNIT = "|".join(sorted(_UNIT_NAMES, key=len, reverse=True))
-_PART = re.compile(rf"(?:(?P<half_first>半)(?:個|个)?|(?P<number>{_NUMBER})(?:個|个)?(?P<half_mid>半)?)(?P<unit>{_UNIT})(?P<half_last>半)?")
+_PART = re.compile(rf"(?:(?P<half_first>半)(?:個|个)?|(?P<number>{_AMOUNT})(?:個|个)?(?P<half_mid>半)?)(?P<unit>{_UNIT})(?P<half_last>半)?")
 _AFTER = ("之後", "之后", "以後", "以后", "後", "后", "あと")
 
 _DAY_WORDS = {
@@ -52,6 +54,7 @@ _JA_WEEKDAYS = "月火水木金土日"
 
 _DATE = re.compile(
     rf"(?:(?P<year>\d{{4}})年)?(?:(?P<month>{_NUMBER})月|(?P<next_month>下個月|下个月|来月))(?P<day>{_NUMBER})(?:日|號|号)"
+    rf"|(?P<this_month>這個月|这个月|本月|今月)?の?(?P<day3>{_NUMBER})(?:日|號|号)"
     r"|(?:(?P<year2>\d{4})[/-])?(?P<month2>\d{1,2})[/-](?P<day2>\d{1,2})(?!\d)"
 )
 _WEEKDAY = re.compile(
@@ -93,22 +96,33 @@ def _length(text: str, now: datetime) -> Optional[timedelta]:
         body = body[len(before):]
     later = bool(after or before)
     seconds, months, position = 0.0, 0, 0
+    unit = ""
     sizes = {"seconds": 1, "minutes": 60, "hours": 3600, "days": 86400, "weeks": 604800}
     while position < len(body):
         match = _PART.match(body, position)
         if match is None:
+            # "1小時30" leaves out the last 分.
+            minutes = body[position:]
+            if unit == "hours" and re.fullmatch(r"\d{1,2}", minutes):
+                seconds += int(minutes) * 60
+                break
             return None
         word = match["unit"]
+        # Once one unit says it is a length, the rest are too: "1小時30分".
         if not later and word not in _UNITS_ALONE:
             return None
+        later = True
         unit = _UNIT_NAMES[word]
         half = 0.5 if (match["half_first"] or match["half_mid"] or match["half_last"]) else 0.0
-        count = 0 if match["half_first"] else _number(match["number"])
+        if match["half_first"]:
+            count = 0
+        else:
+            count = float(match["number"]) if "." in match["number"] else _number(match["number"])
         if count is None or count > 100000:
             return None
         if unit in ("months", "years"):
             per = 12 if unit == "years" else 1
-            if half and per == 1:
+            if not float((count + half) * per).is_integer():
                 return None
             months += int((count + half) * per)
         else:
@@ -145,8 +159,19 @@ class _Text:
 
 
 def _calendar_date(match: re.Match, today: date) -> Optional[date]:
-    """The date a matched "12月31日", "下個月5號" or "12/31" names; without a year, the next one."""
+    """The date a matched "12月31日", "下個月5號", "25日" or "12/31" names; without a year, the next one."""
     try:
+        if match["day3"]:
+            day = _number(match["day3"])
+            if not day or day > 31:
+                return None
+            if match["this_month"]:
+                return date(today.year, today.month, day)
+            # The next month that has this day: at most the one after a shorter month.
+            first = datetime(today.year, today.month, 1)
+            months = (add_months(first, ahead) for ahead in range(3))
+            fitting = (m for m in months if day <= calendar.monthrange(m.year, m.month)[1])
+            return next(found for m in fitting if (found := date(m.year, m.month, day)) >= today)
         if match["next_month"]:
             moved = add_months(datetime(today.year, today.month, 1), 1)
             return date(moved.year, moved.month, _number(match["day"]))

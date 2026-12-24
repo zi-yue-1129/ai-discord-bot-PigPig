@@ -19,13 +19,17 @@ from fastapi import Query
 
 
 from addons.logging import get_logger
+from addons.memory_locks import user_memory_lock
 from addons.tokens import tokens
 from dashboard.middleware.permission import require_owner
+from dashboard.middleware.rate_limit import enforce_api_limit, read_json_limited
+from dashboard.services.bot_caches import forget_member
+from dashboard.services.frontend_origins import DEFAULT_FRONTEND_ORIGIN, is_http_origin
 from dashboard.services.member_stats import delete_member_stats
 from function import ROOT_DIR
 
 log = get_logger(server_id="Bot", source=__name__)
-router = APIRouter(prefix="/api/admin", tags=["admin"])
+router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(enforce_api_limit)])
 
 _START_TIME = time.time()
 
@@ -154,7 +158,7 @@ async def write_config(
     """Write/update a YAML configuration file (merge-based: only submitted top-level keys are overwritten)."""
     if file not in _ALLOWED_CONFIGS:
         raise HTTPException(status_code=400, detail=f"Unknown config: {file}")
-    body = await request.json()
+    body = await read_json_limited(request)
     config_data = body.get("config")
     if config_data is None:
         raise HTTPException(status_code=400, detail="Missing 'config' in request body")
@@ -203,30 +207,33 @@ async def write_config(
 
     # Merge: read existing config, overwrite only the submitted top-level keys.
     # This ensures unsubmitted keys (e.g. deeply nested fields not shown in the GUI) are preserved.
-    existing: dict = {}
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                loaded = yaml.safe_load(f)
-                if isinstance(loaded, dict):
-                    existing = loaded
-        except OSError as exc:
-            log.warning(f"Could not read existing config '{file}.yaml': {exc}, starting fresh")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            existing = yaml.safe_load(f)
+        if not isinstance(existing, dict):
+            raise ValueError("Configuration must be a mapping")
+    except FileNotFoundError:
+        existing = {}
+    except (OSError, ValueError, yaml.YAMLError):
+        log.error(f"Could not read existing config '{file}.yaml'", exc_info=True)
+        raise HTTPException(status_code=500, detail="Existing configuration is unreadable; nothing was saved")
 
+    _restore_masked(config_data, existing)
     existing.update(config_data)
+    if file == "base":
+        _check_dashboard_section(existing)
 
     try:
         tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                yaml.dump(existing, f, default_flow_style=False, allow_unicode=True)
+                yaml.safe_dump(existing, f, default_flow_style=False, allow_unicode=True)
+                f.flush()
+                os.fsync(f.fileno())
+            _check_loadable(file, tmp_path)
             os.replace(tmp_path, path)
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
     except OSError as exc:
         log.error(f"Failed to write config '{file}.yaml': {exc}")
         raise HTTPException(status_code=500, detail="Failed to write configuration file")
@@ -235,21 +242,181 @@ async def write_config(
     return JSONResponse({"detail": f"{file}.yaml updated successfully"})
 
 
+def _check_dashboard_section(config: dict[str, Any]) -> None:
+    """Refuses dashboard settings that would lock everybody out of the dashboard."""
+    section = config.get("dashboard", {})
+    if not isinstance(section, dict):
+        raise HTTPException(status_code=400, detail="'dashboard' must be a mapping")
+    origins = section.get("cors_origins", [DEFAULT_FRONTEND_ORIGIN])
+    if (
+        not isinstance(origins, list)
+        or not origins
+        or not all(is_http_origin(origin) for origin in origins)
+    ):
+        raise HTTPException(
+            status_code=400, detail="'dashboard.cors_origins' must contain HTTP(S) origins like https://example.com"
+        )
+    port = section.get("port", 8005)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise HTTPException(status_code=400, detail="'dashboard.port' must be a whole number from 1 to 65535")
+
+
+def _check_loadable(file: str, path: str) -> None:
+    """Builds the bot's own config object from a written file, as the next start will.
+
+    Raises:
+        HTTPException: 400 when the bot could not start with this file.
+    """
+    # Imported here because the settings module is replaced wholesale by some dashboard tests.
+    from addons.rate_limiter import RateLimiter
+    from addons.settings import BaseConfig, LLMConfig, MemoryConfig, MusicConfig
+
+    config_class = {"base": BaseConfig, "llm": LLMConfig, "memory": MemoryConfig, "music": MusicConfig}[file]
+    try:
+        config = config_class(path)
+        if file == "base":
+            RateLimiter.from_config(config.rate_limits)
+        _check_runtime_settings(file, config)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"The bot could not start with this {file}.yaml, so it was not saved: {exc}"
+        ) from exc
+
+
+def _check_runtime_settings(file: str, config: Any) -> None:
+    """Validate loaded fields consumed directly by startup components.
+
+    The config constructors leave some fields untyped. Check their consumers'
+    constraints without opening databases, starting threads or contacting services.
+
+    Args:
+        file: Name of the configuration file.
+        config: Loaded configuration object.
+
+    Raises:
+        ValueError: A setting cannot be used safely by a startup component.
+    """
+    if file == "base":
+        for field in ("ipc_server", "auto_response", "community", "reminders", "backup"):
+            if not isinstance(getattr(config, field), dict):
+                raise ValueError(f"'{field}' must be a mapping")
+        for field in ("welcome", "birthday", "weekly", "playing", "quotes"):
+            if config.community.get(field) is not None and not isinstance(config.community[field], dict):
+                raise ValueError(f"'community.{field}' must be a mapping")
+        if not isinstance(config.prefix, str) and not (
+            isinstance(config.prefix, list) and all(isinstance(prefix, str) for prefix in config.prefix)
+        ):
+            raise ValueError("'prefix' must be text or a list of strings")
+        if not isinstance(config.dashboard.get("host", "0.0.0.0"), str):
+            raise ValueError("'dashboard.host' must be text")
+        async_logging = config.logging["async"]
+        if int(async_logging["batch_size"]) < 1 or not 0 < float(async_logging["flush_interval"]) < math.inf:
+            raise ValueError("Logging batch size and flush interval must be positive")
+        if not isinstance(config.logging["console"]["level"], str):
+            raise ValueError("Logging level must be text")
+    elif file == "memory":
+        for field in ("short_term_limit", "processing_concurrency", "embedding_dim", "episodic_recent_max"):
+            value = getattr(config, field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"'{field}' must be a positive integer")
+        if config.short_term_trim_step is not None:
+            int(config.short_term_trim_step)
+        if config.procedural_max_cache_size < 0 or config.episodic_max_cache_size < 0:
+            raise ValueError("Memory cache sizes must be non-negative")
+        for field in ("procedural_cache_ttl", "processing_delay"):
+            if not 0 <= getattr(config, field) < math.inf:
+                raise ValueError(f"'{field}' must be finite and non-negative")
+        if not 0 < config.episodic_recent_ttl < math.inf:
+            raise ValueError("'episodic_recent_ttl' must be finite and positive")
+        for field in ("procedural_data_path", "episodic_data_path"):
+            value = getattr(config, field)
+            if not isinstance(value, str) or not value or "\x00" in value:
+                raise ValueError(f"'{field}' must be a nonempty path")
+        if config.provider_options is not None and not isinstance(config.provider_options, dict):
+            raise ValueError("'provider_options' must be a mapping")
+    elif file == "music":
+        for field, value in (
+            ("music_temp_base", config.music_temp_base),
+            ("autoplay.database_path", config.autoplay.database_path),
+            ("library.database_path", config.library.database_path),
+        ):
+            if not isinstance(value, str) or not value or "\x00" in value:
+                raise ValueError(f"'{field}' must be a nonempty path")
+        if not isinstance(config.ffmpeg, dict):
+            raise ValueError("'ffmpeg' must be a mapping")
+
+
+_MASK = "****"
+
+
+def _is_secret_key(key: Any) -> bool:
+    """Whether a config field holds a secret, judged by its name."""
+    name = str(key).lower().replace("keyword", "")
+    return not name.endswith("_env") and any(kw in name for kw in ("key", "secret", "token", "password"))
+
+
+def _mask(value: str) -> str:
+    """The form of a secret shown on the page; a short one shows nothing of itself."""
+    if not value:
+        return value
+    return value[:4] + _MASK + value[-4:] if len(value) > 8 else _MASK
+
+
+def _restore_masked(new: Any, old: Any, secret: bool = False) -> Any:
+    """Puts the stored secrets back where the page returned their masked form.
+
+    Args:
+        new: The submitted value; mappings and lists are changed in place.
+        old: The stored value at the same place.
+        secret: Whether the value belongs to a secret field.
+
+    Returns:
+        The value to store.
+
+    Raises:
+        HTTPException: 400 when a masked value has no stored secret it stands for.
+    """
+    if isinstance(new, dict):
+        stored = old if isinstance(old, dict) else {}
+        for key, value in new.items():
+            new[key] = _restore_masked(value, stored.get(key), _is_secret_key(key))
+    elif isinstance(new, list):
+        stored = old if isinstance(old, list) else []
+        for i, value in enumerate(new):
+            candidate = stored[i] if i < len(stored) else None
+            if secret and isinstance(value, str) and (len(new) != len(stored) or value != _mask(str(candidate))):
+                # Entries were added, removed or reordered: find the one secret this mask stands for.
+                matches = {s for s in stored if isinstance(s, str) and _mask(s) == value}
+                candidate = matches.pop() if len(matches) == 1 else None
+            new[i] = _restore_masked(value, candidate, secret)
+    elif secret and isinstance(new, str) and _MASK in new:
+        if isinstance(old, str) and new in (old, _mask(old)):
+            return old
+        raise HTTPException(status_code=400, detail="A hidden secret was changed or moved; enter it in full")
+    return new
+
+
 def _mask_secrets(data: Any, depth: int = 0) -> None:
     """Recursively mask values that look like API keys.
 
     Fields ending in ``_env`` hold the name of an environment variable, not a secret, so
     they stay readable (masking them would corrupt the name when the page saves it back).
     """
-    if depth > 10 or not isinstance(data, dict):
+    if depth > 10:
+        return
+    if isinstance(data, list):
+        for item in data:
+            _mask_secrets(item, depth + 1)
+        return
+    if not isinstance(data, dict):
         return
     for key, value in data.items():
-        if isinstance(value, str) and not key.lower().endswith("_env") and any(
-            kw in key.lower() for kw in ("key", "secret", "token", "password")
-        ):
-            if len(value) > 8:
-                data[key] = value[:4] + "****" + value[-4:]
-        elif isinstance(value, dict):
+        if _is_secret_key(key) and isinstance(value, str):
+            data[key] = _mask(value)
+        elif _is_secret_key(key) and isinstance(value, list):
+            data[key] = [_mask(item) if isinstance(item, str) else item for item in value]
+            _mask_secrets(data[key], depth + 1)
+        else:
             _mask_secrets(value, depth + 1)
 
 
@@ -283,19 +450,11 @@ async def execute_update(
     request: Request,
     user: dict = Depends(require_owner),
 ) -> JSONResponse:
-    """Execute a bot update (requires confirmation)."""
-    body = await request.json()
-    if not body.get("confirm"):
-        raise HTTPException(status_code=400, detail="Confirmation required")
-    try:
-        from addons.update import VersionChecker
-        from addons.settings import update_config
-        checker = VersionChecker(update_config.github)
-        result = await checker.perform_update()
-        return JSONResponse({"detail": "Update initiated", "result": result})
-    except Exception as e:
-        log.error(f"Update execution failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    """Refuse to update: only the bot command can run an update."""
+    raise HTTPException(
+        status_code=501,
+        detail="The dashboard cannot run updates. Use the /update_now command in Discord instead.",
+    )
 
 
 # ── User Management (Bot Owner) ───────────────────────────────────────
@@ -513,51 +672,56 @@ async def admin_delete_user_memory(
     user: dict = Depends(require_owner),
 ) -> JSONResponse:
     """Delete all memory data for a specific user (Bot Owner only)."""
-    body: dict = await request.json()
+    body: dict = await read_json_limited(request)
     if not body.get("confirm"):
         raise HTTPException(status_code=400, detail="Requires {'confirm': true}")
 
     deleted: dict[str, int] = {}
     stats_db = Path(ROOT_DIR) / "data" / "stats" / "stats.db"
 
-    if _PROCEDURAL_DB.exists():
-        try:
-            async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
-                c = await db.execute("DELETE FROM users WHERE discord_id = ?", (user_id,))
-                deleted["procedural_users"] = c.rowcount
-                deleted.update(await delete_member_stats(db, user_id))
-                await db.commit()
-        except Exception as exc:
-            log.error(f"admin_delete_user_memory failed for {user_id}: {exc}")
-            raise HTTPException(status_code=503, detail="Failed to delete user memory")
+    async with user_memory_lock(user_id):
+        if _PROCEDURAL_DB.exists():
+            try:
+                async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
+                    c = await db.execute("DELETE FROM users WHERE discord_id = ?", (user_id,))
+                    deleted["procedural_users"] = c.rowcount
+                    deleted.update(await delete_member_stats(db, user_id))
+                    await db.commit()
+            except Exception as exc:
+                log.error(f"admin_delete_user_memory failed for {user_id}: {exc}")
+                raise HTTPException(status_code=503, detail="Failed to delete user memory")
 
-    if stats_db.exists():
-        try:
-            async with aiosqlite.connect(str(stats_db)) as db:
-                c = await db.execute("DELETE FROM message_events WHERE user_id = ?", (user_id,))
-                deleted["message_events"] = c.rowcount
-                c = await db.execute("DELETE FROM command_events WHERE user_id = ?", (user_id,))
-                deleted["command_events"] = c.rowcount
-                await db.commit()
-        except Exception as exc:
-            log.warning(f"admin stats deletion failed for {user_id}: {exc}")
+        if stats_db.exists():
+            try:
+                async with aiosqlite.connect(str(stats_db)) as db:
+                    c = await db.execute("DELETE FROM message_events WHERE user_id = ?", (user_id,))
+                    deleted["message_events"] = c.rowcount
+                    c = await db.execute("DELETE FROM command_events WHERE user_id = ?", (user_id,))
+                    deleted["command_events"] = c.rowcount
+                    await db.commit()
+            except Exception as exc:
+                log.warning(f"admin stats deletion failed for {user_id}: {exc}")
 
-    # Delete vectors from Qdrant (admin-only; affects channel memory continuity)
-    bot = request.app.state.bot
-    vector_manager = getattr(bot, "vector_manager", None)
-    if vector_manager and getattr(vector_manager, "store", None):
-        try:
-            await vector_manager.store.delete_vectors_by_user(user_id)
-            deleted["qdrant_vectors"] = -1  # count not available from Qdrant API
-            log.info(f"Qdrant vectors deleted for user {user_id}")
-        except Exception as exc:
-            log.warning(f"Qdrant vector deletion failed for {user_id}: {exc}")
-            deleted["qdrant_vectors"] = 0
+        # Delete vectors from Qdrant (admin-only; affects channel memory continuity)
+        bot = request.app.state.bot
+        vectors_failed = False
+        vector_manager = getattr(bot, "vector_manager", None)
+        if vector_manager and getattr(vector_manager, "store", None):
+            try:
+                await vector_manager.store.delete_vectors_by_user(user_id)
+                deleted["qdrant_vectors"] = -1  # count not available from Qdrant API
+                log.info(f"Qdrant vectors deleted for user {user_id}")
+            except Exception as exc:
+                log.warning(f"Qdrant vector deletion failed for {user_id}: {exc}")
+                vectors_failed = True
 
-    # What the running bot recalled or cached of this member must go too, not just the stored vectors
-    provider = getattr(getattr(getattr(bot, "orchestrator", None), "context_manager", None), "episodic_provider", None)
-    if provider is not None and user_id.isdigit():
-        provider.forget_user(int(user_id))
+        # What the running bot recalled or cached of this member must go too, not just the stored vectors
+        await forget_member(bot, user_id, erased=True)
+    if vectors_failed:
+        raise HTTPException(
+            status_code=503,
+            detail="The member's profile was deleted, but their conversation memories could not be. Please try again.",
+        )
 
     log.info(f"Admin GDPR deletion for user {user_id} by owner: {deleted}")
     return JSONResponse({"detail": "User memory deleted", "user_id": user_id, "deleted_rows": deleted})

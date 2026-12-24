@@ -41,6 +41,7 @@ except Exception as e:
         print("Failed to configure stdlib logging interception:", e)
 
 import discord
+import signal
 import sys
 import os
 import traceback
@@ -54,12 +55,14 @@ import json
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable, List
 from discord.ext import commands, tasks
+from collections import OrderedDict
 from itertools import cycle
 from cogs.music_lib.state_manager import StateManager
 from cogs.music_lib.ui_manager import UIManager
 from llm.orchestrator import Orchestrator
+from llm.utils.message_content import is_forward
 from llm.utils.phase_timer import PhaseTimer
 from addons.logging import get_logger
 
@@ -89,6 +92,92 @@ def cog_load_order(modules):
     it was loaded kept ``None`` and showed bare translation keys such as "title".
     """
     return sorted(modules, key=lambda name: (name not in FIRST_COGS, name))
+
+
+# Long replies whose extra messages are remembered, to remove them when the question is edited.
+MAX_REMEMBERED_CONTINUATIONS = 500
+# How long a re-answer waits for the answer it replaces to stop.
+STOP_ANSWER_TIMEOUT_SECONDS = 10
+
+
+async def run_answer(bot: Any, message_id: int, answer: Callable[[], Awaitable[None]]) -> bool:
+    """Run the newest answer after the previous answer has fully stopped.
+
+    Returns:
+        Whether this answer completed. Superseded requests and requests whose
+        predecessor could not be stopped return False.
+    """
+    running = getattr(bot, "running_answers", None)
+    if running is None:
+        running = bot.running_answers = {}
+    requests = getattr(bot, "answer_requests", None)
+    if requests is None:
+        requests = bot.answer_requests = {}
+    request = object()
+    requests[message_id] = request
+    try:
+        previous = running.get(message_id)
+        if previous is not None and not previous.done():
+            # Additional edits wait for the same task, including its cancellation cleanup.
+            if not previous.cancelling():
+                previous.cancel()
+            done, _ = await asyncio.wait({previous}, timeout=STOP_ANSWER_TIMEOUT_SECONDS)
+            if not done:
+                log.warning(f"Previous answer for message {message_id} did not stop in time")
+                return False
+        if requests.get(message_id) is not request:
+            return False
+
+        task = asyncio.create_task(answer())
+        running[message_id] = task
+
+        def finished(completed: asyncio.Task[None]) -> None:
+            if running.get(message_id) is completed:
+                del running[message_id]
+
+        task.add_done_callback(finished)
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            if not task.cancelling():
+                task.cancel()
+            raise
+        if task.cancelled():
+            return False
+        task.result()
+        return True
+    finally:
+        if requests.get(message_id) is request:
+            del requests[message_id]
+
+
+async def _remove_continuations(bot: Any, message_id: int) -> None:
+    """Delete extra reply messages, retaining any that still need cleanup."""
+    remembered = getattr(bot, "_continuations", {})
+    messages = remembered.get(message_id, [])
+    while messages:
+        extra = messages[-1]
+        try:
+            await asyncio.wait_for(extra.delete(), timeout=STOP_ANSWER_TIMEOUT_SECONDS)
+        except discord.NotFound:
+            log.debug("Continuation message was already deleted")
+        except (discord.HTTPException, asyncio.TimeoutError) as error:
+            log.error("Could not remove a continuation from an edited reply", exception=error, exc_info=True)
+            raise
+        messages.pop()
+    remembered.pop(message_id, None)
+
+
+def handle_sigterm_like_ctrl_c() -> None:
+    """Makes ``docker stop`` (SIGTERM) shut the bot down like Ctrl+C does.
+
+    The default ends the process at once: no close(), no cog_unload, so unsaved data is lost.
+    asyncio's Ctrl+C handler cancels the main task, after which the bot closes normally.
+    """
+    try:
+        signal.signal(signal.SIGTERM, signal.getsignal(signal.SIGINT))
+    except (ValueError, TypeError) as e:  # not in the main thread, or an unknown handler
+        log.warning(f"Could not set up a graceful stop on SIGTERM: {e}")
 
 
 class PigPig(commands.Bot):
@@ -129,6 +218,9 @@ class PigPig(commands.Bot):
 
         # Per-user limits on AI chat and image generation, set by the bot owner in base.yaml.
         self.edit_replies = EditReplyTracker()
+        self.running_answers: dict[int, asyncio.Task[None]] = {}
+        self.answer_requests: dict[int, object] = {}
+        self._continuations: "OrderedDict[int, List[discord.Message]]" = OrderedDict()
         self.rate_limiter = RateLimiter.from_config(
             getattr(base_config, "rate_limits", None),
             owner_id=getattr(tokens, "bot_owner_id", 0),
@@ -136,7 +228,7 @@ class PigPig(commands.Bot):
 
         # Statistics Subsystem
         from dashboard.services.stats_collector import StatsCollector
-        self.stats_collector = StatsCollector()
+        self.stats_collector = StatsCollector(bot=self)
 
         # Memory subsystem (instantiate only when enabled)
         if getattr(memory_config, "enabled", True):
@@ -327,7 +419,8 @@ class PigPig(commands.Bot):
 
                 # Only trigger handle_message if in allowed channel and mentioned or auto-response enabled
                 is_reply_to_bot = False
-                if message.reference:
+                # The reference of a forward points at the forwarded message; that is not a reply to it.
+                if message.reference and not is_forward(message):
                     ref_msg = None
                     if hasattr(message.reference, 'resolved') and isinstance(message.reference.resolved, discord.Message):
                         ref_msg = message.reference.resolved
@@ -340,7 +433,8 @@ class PigPig(commands.Bot):
                 is_mentioned = self.user.id in message.raw_mentions and not message.mention_everyone
                 directly_asked = is_mentioned or is_reply_to_bot
                 auto_reply = (
-                    not directly_asked
+                    is_allowed
+                    and not directly_asked
                     and auto_response_enabled
                     and await channel_manager.should_auto_respond(message, guild_id)
                 )
@@ -366,14 +460,19 @@ class PigPig(commands.Bot):
                             _announce = (_seen_ver != _current_ver)
 
                     timer.mark("routing")
-                    message_edit = await message.reply("...")
-                    self.edit_replies.record(message.channel.id, message.id, message_edit.id)
-                    timer.mark("placeholder_reply")
-                    await self.orchestrator.handle_message(
-                        self, message_edit, message, bound_log,
-                        announce_new_version=_announce,
-                        timer=timer,
-                    )
+
+                    async def answer() -> None:
+                        message_edit = await message.reply("...")
+                        self.edit_replies.record(message.channel.id, message.id, message_edit.id)
+                        timer.mark("placeholder_reply")
+                        await self.orchestrator.handle_message(
+                            self, message_edit, message, bound_log,
+                            announce_new_version=_announce,
+                            timer=timer,
+                        )
+
+                    if not await run_answer(self, message.id, answer):
+                        return  # edited meanwhile: the edit is answered instead
                     channel_manager.record_bot_reply(message.channel.id, message.author.id)
 
                     # Mark guild as having seen this version only after a successful reply.
@@ -490,6 +589,8 @@ class PigPig(commands.Bot):
             return
 
         ref = after.reference
+        if is_forward(after):
+            ref = None
         ref_msg = getattr(ref, "resolved", None) or getattr(ref, "cached_message", None) if ref else None
         is_reply_to_bot = isinstance(ref_msg, discord.Message) and ref_msg.author.id == self.user.id
         if not (self.user.id in after.raw_mentions or is_reply_to_bot):
@@ -498,7 +599,7 @@ class PigPig(commands.Bot):
         is_allowed, _auto, channel_mode = channel_manager.is_allowed_channel(after.channel, guild_id)
         if channel_mode == 'story':
             story_manager_cog = self.get_cog('StoryManagerCog')
-            if story_manager_cog:
+            if story_manager_cog and self.edit_replies.allow_reanswer(after.channel.id, after.id):
                 await self._story_turn(after, story_manager_cog)
             return
         if not is_allowed:
@@ -510,16 +611,26 @@ class PigPig(commands.Bot):
         if not await self._charge_chat(after):
             return
 
-        reply = await self._find_previous_reply(after)
-        if reply is not None:
-            try:
-                await reply.edit(content="...", embeds=[], attachments=[], view=None)
-            except discord.HTTPException:
-                reply = None
-        if reply is None:
-            reply = await after.reply("...")
-        self.edit_replies.record(after.channel.id, after.id, reply.id)
-        await self.orchestrator.handle_message(self, reply, after, logger)
+        async def answer() -> None:
+            reply = await self._find_previous_reply(after)
+            if reply is not None:
+                try:
+                    await reply.edit(content="...", embeds=[], attachments=[], view=None)
+                except discord.HTTPException:
+                    reply = None
+            if reply is None:
+                reply = await after.reply("...")
+            await _remove_continuations(self, after.id)
+            self.edit_replies.record(after.channel.id, after.id, reply.id)
+            await self.orchestrator.handle_message(self, reply, after, logger)
+
+        await run_answer(self, after.id, answer)
+
+    def remember_continuations(self, message_id: int, messages: List[discord.Message]) -> None:
+        """Remembers the extra messages of a long answer; a re-answer after an edit removes them."""
+        self._continuations[message_id] = messages
+        while len(self._continuations) > MAX_REMEMBERED_CONTINUATIONS:
+            self._continuations.popitem(last=False)
 
     async def _find_previous_reply(self, message: discord.Message):
         """The bot's earlier reply to `message`, from the tracker or else the last 50 messages."""
@@ -566,6 +677,8 @@ class PigPig(commands.Bot):
         # A frozen event loop cannot report itself: a watchdog thread records the stuck threads
         # and restarts the bot (see addons/watchdog.py).
         self.loop_watchdog = start_loop_watchdog(asyncio.get_running_loop(), Path(ROOT_DIR))
+
+        handle_sigterm_like_ctrl_c()
 
         # Loading all the modules in `cogs` folder
         for module in cog_load_order(os.listdir(ROOT_DIR + '/cogs')):

@@ -8,6 +8,7 @@ bot's asyncio event loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING
 
 import uvicorn
@@ -25,6 +26,7 @@ from dashboard.routers.user import router as user_router
 from dashboard.routers.stats import router as stats_router
 from dashboard.websocket.log_streamer import router as ws_router
 from dashboard.middleware.rate_limit import limiter, rate_limit_exceeded_handler
+from dashboard.services.frontend_origins import frontend_origins
 from dashboard.services.stats_collector import StatsCollector
 
 if TYPE_CHECKING:
@@ -73,7 +75,7 @@ def create_app(bot: "PigPig") -> FastAPI:
 
     # ── CORS ──────────────────────────────────────────────────────────
     dashboard_cfg = getattr(base_config, "dashboard", {}) or {}
-    cors_origins = dashboard_cfg.get("cors_origins", ["http://localhost:5173"])
+    cors_origins = frontend_origins(dashboard_cfg)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
@@ -143,10 +145,24 @@ async def start_dashboard(bot: "PigPig") -> None:
         access_log=False,
     )
     server = uvicorn.Server(config)
+    # The bot handles Ctrl+C and SIGTERM itself; uvicorn would catch them and only stop the dashboard.
+    server.capture_signals = contextlib.nullcontext
     bot._dashboard_server = server
 
     log.info(f"Dashboard starting on http://{host}:{port}")
-    asyncio.create_task(server.serve())
+    bot._dashboard_task = asyncio.create_task(_serve(server))
+
+
+async def _serve(server: uvicorn.Server) -> None:
+    """Runs the server; when it can't start (port in use), the bot goes on without a dashboard."""
+    try:
+        await server.serve()
+    except SystemExit as exc:
+        # uvicorn exits the process on a failed start, which would end the whole bot.
+        log.error(f"Dashboard could not start (exit code {exc.code}); is its port already in use? The bot runs without it.")
+    except Exception as exc:
+        # The dashboard is optional, so the bot continues if its server fails.
+        log.error(f"Dashboard stopped: {type(exc).__name__}: {exc}", exception=exc, exc_info=True)
 
 
 async def stop_dashboard(bot: "PigPig") -> None:

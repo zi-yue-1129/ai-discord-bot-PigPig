@@ -440,14 +440,19 @@ async def test_joining_a_full_event_through_the_ai_never_tells_the_place_in_line
 
 @pytest.mark.asyncio
 async def test_the_join_tool_refuses_other_servers_started_and_unreadable_events(world: SimpleNamespace) -> None:
+    """Only published events in readable channels may be considered for signup."""
     join = _tools(world, EventTools)["join_event"].coroutine
     elsewhere = world.store.add(GUILD_ID + 1, 500, 3, "theirs", NOW + 3600, 0, 15, NOW)
     started = world.store.add(GUILD_ID, 500, 3, "late", NOW - 60, 0, 15, NOW - 600)
+    world.store.set_message(elsewhere, 4000 + elsewhere)
+    world.store.set_message(started, 4000 + started)
+    unpublished = world.store.add(GUILD_ID, 500, 3, "draft", NOW + 3600, 0, 15, NOW)
     world.guild.channel(666, readers={3})
     private = _event(world, channel_id=666)
 
     assert "no such event" in await join(event_id=elsewhere)
     assert "already started" in await join(event_id=started)
+    assert "no such event" in await join(event_id=unpublished)
     assert "no such event" in await join(event_id=private.id)
     assert world.here.messages == []
 

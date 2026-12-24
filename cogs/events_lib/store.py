@@ -59,6 +59,10 @@ _TRY_AT = "COALESCE(next_try_at, starts_at - remind_minutes * 60)"
 GOING, MAYBE = "going", "maybe"
 # open: waiting for the reminder; reminded: the reminder went out (or gave up); cancelled.
 OPEN, REMINDED, CANCELLED = "open", "reminded", "cancelled"
+# Kept as an event's ``discord_event_id`` once an admin removed its entry, so it is not listed again.
+NATIVE_REMOVED = 0
+# Written before creating a Discord entry so an interrupted creation can be reconciled.
+NATIVE_PENDING = -1
 
 
 @dataclass(frozen=True)
@@ -74,7 +78,7 @@ class Event:
     remind_minutes: int
     status: str
     attempts: int
-    # The matching entry in Discord's own event list, if one was made.
+    # The matching Discord entry, NATIVE_PENDING during creation, or NATIVE_REMOVED after admin removal.
     discord_event_id: Optional[int] = None
     rescheduled_at: Optional[float] = None
 
@@ -178,8 +182,24 @@ class EventStore:
         return found[0] if found else None
 
     def upcoming(self, guild_id: int, now: float) -> List[Event]:
+        """Return announced, non-cancelled events that have yet to start.
+
+        Args:
+            guild_id: Server whose events are requested.
+            now: Current Unix timestamp.
+
+        Returns:
+            Upcoming events ordered by start time.
+        """
         return self._select(
-            "guild_id = ? AND status != ? AND starts_at > ? ORDER BY starts_at", (guild_id, CANCELLED, now)
+            "guild_id = ? AND status != ? AND starts_at > ? AND message_id IS NOT NULL ORDER BY starts_at",
+            (guild_id, CANCELLED, now),
+        )
+
+    def cancelled_but_listed(self, now: float) -> List[Event]:
+        """Return upcoming cancelled events with a known or pending Discord entry."""
+        return self._select(
+            "status = ? AND discord_event_id != ? AND starts_at > ?", (CANCELLED, NATIVE_REMOVED, now)
         )
 
     def count_upcoming(self, guild_id: int, now: float, creator_id: Optional[int] = None) -> int:

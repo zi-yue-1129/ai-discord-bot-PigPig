@@ -1,40 +1,38 @@
-"""
-頻道系統提示管理模組的自訂例外類別
+"""Localized errors raised by system prompt configuration and validation."""
 
-定義了所有與系統提示相關的例外狀況，提供明確的錯誤處理機制。
-"""
+from typing import Any, Optional
 
-from typing import Optional
+from addons.logging import get_logger
+
+log = get_logger(server_id="Bot", source=__name__)
 
 
 class SystemPromptError(Exception):
-    """系統提示相關錯誤的基類"""
+    """Base exception for system prompt operations."""
     
-    def __init__(self, message: str, error_code: Optional[str] = None):
-        """
-        初始化系統提示錯誤
+    def __init__(self, message: str, error_code: Optional[str] = None) -> None:
+        """Initialize a system prompt error.
         
         Args:
-            message: 錯誤訊息
-            error_code: 錯誤代碼（可選）
+            message: The user-facing error message.
+            error_code: Optional machine-readable error code.
         """
         super().__init__(message)
         self.error_code = error_code
 
 
 class PermissionError(SystemPromptError):
-    """權限不足錯誤"""
+    """The user lacks permission for a system prompt operation."""
     
     def __init__(self, message: Optional[str] = None, required_permission: Optional[str] = None,
-                 lang_manager=None, guild_id: Optional[str] = None):
-        """
-        初始化權限錯誤
+                 lang_manager: Any = None, guild_id: Optional[str] = None) -> None:
+        """Initialize a permission error.
         
         Args:
-            message: 錯誤訊息（如果為 None，將使用本地化訊息）
-            required_permission: 所需權限（可選）
-            lang_manager: 語言管理器（可選）
-            guild_id: 伺服器 ID（可選）
+            message: Explicit error message, or None to localize it.
+            required_permission: Permission required for the action.
+            lang_manager: Optional language manager.
+            guild_id: Guild whose language should be used.
         """
         if message is None:
             message = self._get_localized_message("permission_denied", lang_manager, guild_id)
@@ -42,29 +40,29 @@ class PermissionError(SystemPromptError):
         super().__init__(message, "PERMISSION_DENIED")
         self.required_permission = required_permission
     
-    def _get_localized_message(self, key: str, lang_manager, guild_id: Optional[str]) -> str:
-        """獲取本地化訊息"""
+    def _get_localized_message(self, key: str, lang_manager: Any, guild_id: Optional[str]) -> str:
+        """Retrieve the localized error message."""
         if lang_manager and guild_id:
             try:
                 return lang_manager.translate(guild_id, "commands", "system_prompt", "errors", key)
-            except Exception:
-                pass
+            except Exception as error:
+                # The exception retains a default message if localization fails.
+                log.error("Permission error translation failed", exception=error, exc_info=True)
         return "您沒有權限執行此操作"
 
 
 class ValidationError(SystemPromptError):
-    """驗證失敗錯誤"""
+    """System prompt input failed validation."""
     
     def __init__(self, message: Optional[str] = None, field: Optional[str] = None,
-                 lang_manager=None, guild_id: Optional[str] = None):
-        """
-        初始化驗證錯誤
+                 lang_manager: Any = None, guild_id: Optional[str] = None) -> None:
+        """Initialize a validation error.
         
         Args:
-            message: 錯誤訊息（如果為 None，將使用本地化訊息）
-            field: 驗證失敗的欄位（可選）
-            lang_manager: 語言管理器（可選）
-            guild_id: 伺服器 ID（可選）
+            message: Explicit error message, or None to localize it.
+            field: Name of the invalid field.
+            lang_manager: Optional language manager.
+            guild_id: Guild whose language should be used.
         """
         if message is None:
             message = self._get_localized_message("validation_failed", lang_manager, guild_id, field)
@@ -72,32 +70,29 @@ class ValidationError(SystemPromptError):
         super().__init__(message, "VALIDATION_FAILED")
         self.field = field
     
-    def _get_localized_message(self, key: str, lang_manager, guild_id: Optional[str], field: Optional[str] = None) -> str:
-        """獲取本地化訊息"""
+    def _get_localized_message(self, key: str, lang_manager: Any, guild_id: Optional[str], field: Optional[str] = None) -> str:
+        """Retrieve the localized validation error with the field name."""
         if lang_manager and guild_id:
             try:
-                base_message = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", key)
-                if field:
-                    return base_message.format(field=field)
-                return base_message
-            except Exception:
-                pass
+                return lang_manager.translate(guild_id, "commands", "system_prompt", "errors", key, error=field or "?")
+            except Exception as error:
+                # Keep the default validation message when translation fails.
+                log.error("Validation error translation failed", exception=error, exc_info=True)
         return "驗證失敗"
 
 
 class ConfigurationError(SystemPromptError):
-    """配置錯誤"""
+    """A system prompt configuration operation failed."""
     
     def __init__(self, message: Optional[str] = None, config_path: Optional[str] = None,
-                 lang_manager=None, guild_id: Optional[str] = None):
-        """
-        初始化配置錯誤
+                 lang_manager: Any = None, guild_id: Optional[str] = None) -> None:
+        """Initialize a configuration error.
         
         Args:
-            message: 錯誤訊息（如果為 None，將使用本地化訊息）
-            config_path: 配置路徑（可選）
-            lang_manager: 語言管理器（可選）
-            guild_id: 伺服器 ID（可選）
+            message: Explicit error message, or None to localize it.
+            config_path: Path to the affected configuration file.
+            lang_manager: Optional language manager.
+            guild_id: Guild whose language should be used.
         """
         if message is None:
             message = self._get_localized_message("configuration_error", lang_manager, guild_id)
@@ -105,28 +100,28 @@ class ConfigurationError(SystemPromptError):
         super().__init__(message, "CONFIGURATION_ERROR")
         self.config_path = config_path
     
-    def _get_localized_message(self, key: str, lang_manager, guild_id: Optional[str]) -> str:
-        """獲取本地化訊息"""
+    def _get_localized_message(self, key: str, lang_manager: Any, guild_id: Optional[str]) -> str:
+        """Retrieve the localized configuration error message."""
         if lang_manager and guild_id:
             try:
                 return lang_manager.translate(guild_id, "commands", "system_prompt", "errors", key)
-            except Exception:
-                pass
+            except Exception as error:
+                # Keep the default configuration error message when translation fails.
+                log.error("Configuration error translation failed", exception=error, exc_info=True)
         return "配置錯誤"
 
 
 class ContentTooLongError(ValidationError):
-    """內容過長錯誤"""
+    """System prompt content exceeds the configured length limit."""
     
-    def __init__(self, max_length: int, current_length: int, lang_manager=None, guild_id=None):
-        """
-        初始化內容過長錯誤
+    def __init__(self, max_length: int, current_length: int, lang_manager: Any = None, guild_id: Optional[str] = None) -> None:
+        """Initialize an error containing the actual and maximum lengths.
         
         Args:
-            max_length: 最大允許長度
-            current_length: 當前內容長度
-            lang_manager: 語言管理器（可選）
-            guild_id: 伺服器 ID（可選）
+            max_length: Maximum permitted character count.
+            current_length: Actual character count.
+            lang_manager: Optional language manager.
+            guild_id: Guild whose language should be used.
         """
         message = f"內容過長（當前 {current_length} 字元，最大 {max_length} 字元）"
         
@@ -135,10 +130,11 @@ class ContentTooLongError(ValidationError):
                 message = lang_manager.translate(
                     guild_id,
                     "commands", "system_prompt",
-                    "errors", "prompt_too_long"
-                ).format(length=current_length, max=max_length)
-            except Exception:
-                pass  # 使用預設訊息
+                    "errors", "content_too_long", length=current_length, max=max_length,
+                )
+            except Exception as error:
+                # Keep the default length error message when translation fails.
+                log.error("Content length error translation failed", exception=error, exc_info=True)
         
         super().__init__(message, "content")
         self.max_length = max_length
@@ -146,16 +142,15 @@ class ContentTooLongError(ValidationError):
 
 
 class ChannelNotFoundError(SystemPromptError):
-    """頻道未找到錯誤"""
+    """The requested channel could not be found."""
     
-    def __init__(self, channel_id: str, lang_manager=None, guild_id=None):
-        """
-        初始化頻道未找到錯誤
+    def __init__(self, channel_id: str, lang_manager: Any = None, guild_id: Optional[str] = None) -> None:
+        """Initialize a missing channel error.
         
         Args:
-            channel_id: 頻道 ID
-            lang_manager: 語言管理器（可選）
-            guild_id: 伺服器 ID（可選）
+            channel_id: ID of the missing channel.
+            lang_manager: Optional language manager.
+            guild_id: Guild whose language should be used.
         """
         message = f"找不到頻道 ID: {channel_id}"
         
@@ -164,27 +159,27 @@ class ChannelNotFoundError(SystemPromptError):
                 message = lang_manager.translate(
                     guild_id,
                     "commands", "system_prompt",
-                    "errors", "channel_not_found"
-                ).format(channel_id=channel_id)
-            except Exception:
-                pass  # 使用預設訊息
+                    "errors", "channel_not_found", channel_id=channel_id,
+                )
+            except Exception as error:
+                # Keep the default missing channel error message when translation fails.
+                log.error("Channel error translation failed", exception=error, exc_info=True)
         
         super().__init__(message, "CHANNEL_NOT_FOUND")
         self.channel_id = channel_id
 
 
 class PromptNotFoundError(SystemPromptError):
-    """系統提示未找到錯誤"""
+    """The requested system prompt could not be found."""
     
-    def __init__(self, scope: str, target_id: str, lang_manager=None, guild_id=None):
-        """
-        初始化系統提示未找到錯誤
+    def __init__(self, scope: str, target_id: str, lang_manager: Any = None, guild_id: Optional[str] = None) -> None:
+        """Initialize a missing system prompt error.
         
         Args:
-            scope: 範圍（channel/server）
-            target_id: 目標 ID
-            lang_manager: 語言管理器（可選）
-            guild_id: 伺服器 ID（可選）
+            scope: Channel or server prompt scope.
+            target_id: ID of the channel or server.
+            lang_manager: Optional language manager.
+            guild_id: Guild whose language should be used.
         """
         message = f"未找到 {scope} {target_id} 的系統提示"
         
@@ -193,10 +188,11 @@ class PromptNotFoundError(SystemPromptError):
                 message = lang_manager.translate(
                     guild_id,
                     "commands", "system_prompt",
-                    "errors", "prompt_not_found"
-                ).format(scope=scope, target_id=target_id)
-            except Exception:
-                pass  # 使用預設訊息
+                    "errors", "prompt_not_found", scope=scope, target_id=target_id,
+                )
+            except Exception as error:
+                # Keep the default missing prompt error message when translation fails.
+                log.error("Prompt error translation failed", exception=error, exc_info=True)
         
         super().__init__(message, "PROMPT_NOT_FOUND")
         self.scope = scope
@@ -204,17 +200,16 @@ class PromptNotFoundError(SystemPromptError):
 
 
 class OperationTimeoutError(SystemPromptError):
-    """操作超時錯誤"""
+    """A system prompt operation exceeded its time limit."""
     
-    def __init__(self, operation: str, timeout_seconds: float, lang_manager=None, guild_id=None):
-        """
-        初始化操作超時錯誤
+    def __init__(self, operation: str, timeout_seconds: float, lang_manager: Any = None, guild_id: Optional[str] = None) -> None:
+        """Initialize a timeout error.
         
         Args:
-            operation: 操作名稱
-            timeout_seconds: 超時秒數
-            lang_manager: 語言管理器（可選）
-            guild_id: 伺服器 ID（可選）
+            operation: Name of the timed-out operation.
+            timeout_seconds: Time limit in seconds.
+            lang_manager: Optional language manager.
+            guild_id: Guild whose language should be used.
         """
         message = f"操作 '{operation}' 超時（{timeout_seconds}秒）"
         
@@ -223,10 +218,11 @@ class OperationTimeoutError(SystemPromptError):
                 message = lang_manager.translate(
                     guild_id,
                     "commands", "system_prompt",
-                    "errors", "timeout"
-                ).format(operation=operation, timeout=timeout_seconds)
-            except Exception:
-                pass  # 使用預設訊息
+                    "errors", "timeout", operation=operation, timeout=timeout_seconds,
+                )
+            except Exception as error:
+                # Keep the default timeout message when translation fails.
+                log.error("Timeout error translation failed", exception=error, exc_info=True)
         
         super().__init__(message, "OPERATION_TIMEOUT")
         self.operation = operation
@@ -234,16 +230,15 @@ class OperationTimeoutError(SystemPromptError):
 
 
 class ModuleNotFoundError(SystemPromptError):
-    """模組未找到錯誤"""
+    """The requested system prompt module could not be found."""
     
-    def __init__(self, module_name: str, lang_manager=None, guild_id=None):
-        """
-        初始化模組未找到錯誤
+    def __init__(self, module_name: str, lang_manager: Any = None, guild_id: Optional[str] = None) -> None:
+        """Initialize a missing module error.
         
         Args:
-            module_name: 模組名稱
-            lang_manager: 語言管理器（可選）
-            guild_id: 伺服器 ID（可選）
+            module_name: Name of the missing module.
+            lang_manager: Optional language manager.
+            guild_id: Guild whose language should be used.
         """
         message = f"未找到模組: {module_name}"
         
@@ -252,26 +247,26 @@ class ModuleNotFoundError(SystemPromptError):
                 message = lang_manager.translate(
                     guild_id,
                     "commands", "system_prompt",
-                    "errors", "modules_unavailable"
-                ).format(module=module_name)
-            except Exception:
-                pass  # 使用預設訊息
+                    "errors", "modules_unavailable", module=module_name,
+                )
+            except Exception as error:
+                # Keep the default missing module error message when translation fails.
+                log.error("Module error translation failed", exception=error, exc_info=True)
         
         super().__init__(message, "MODULE_NOT_FOUND")
         self.module_name = module_name
 
 
 class UnsafeContentError(ValidationError):
-    """不安全內容錯誤"""
+    """System prompt content contains a prohibited pattern."""
     
-    def __init__(self, detected_pattern: str, lang_manager=None, guild_id=None):
-        """
-        初始化不安全內容錯誤
+    def __init__(self, detected_pattern: str, lang_manager: Any = None, guild_id: Optional[str] = None) -> None:
+        """Initialize an error identifying an unsafe pattern.
         
         Args:
-            detected_pattern: 檢測到的危險模式
-            lang_manager: 語言管理器（可選）
-            guild_id: 伺服器 ID（可選）
+            detected_pattern: Prohibited content pattern that was found.
+            lang_manager: Optional language manager.
+            guild_id: Guild whose language should be used.
         """
         message = f"檢測到不安全的內容模式: {detected_pattern}"
         
@@ -280,10 +275,11 @@ class UnsafeContentError(ValidationError):
                 message = lang_manager.translate(
                     guild_id,
                     "commands", "system_prompt",
-                    "errors", "validation_failed"
-                ).format(error=f"檢測到不安全的內容模式: {detected_pattern}")
-            except Exception:
-                pass  # 使用預設訊息
+                    "errors", "unsafe_content", error=detected_pattern,
+                )
+            except Exception as error:
+                # Keep the default unsafe-content error message when translation fails.
+                log.error("Unsafe content error translation failed", exception=error, exc_info=True)
         
         super().__init__(message, "content")
         self.detected_pattern = detected_pattern

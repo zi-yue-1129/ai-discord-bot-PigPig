@@ -1,20 +1,20 @@
+import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 import yaml
 import re
-from datetime import datetime, timedelta
-import pytz
+from datetime import date, datetime, timedelta, timezone
 import os
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from .language_manager import LanguageManager
+from .community_lib.dates import configured_timezone
 from addons.logging import get_logger
 from function import func
 from addons.discord_text import reply_in_chunks
 
 logger = get_logger(server_id="Bot", source="schedule")
 
-SCHEDULE_TZ = pytz.timezone('Asia/Taipei')
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 DAY_CHOICES = [
     app_commands.Choice(name="Monday", value="monday"),
@@ -26,6 +26,71 @@ DAY_CHOICES = [
     app_commands.Choice(name="Sunday", value="sunday"),
 ]
 _TIME_RANGE = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*-\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
+
+# Largest schedule file read, uploaded or stored: parsing 1 MB of YAML takes seconds.
+MAX_UPLOAD_BYTES = 64 * 1024
+ATTACHMENT_READ_TIMEOUT_SECONDS = 30
+MAX_STORED_BYTES = 256 * 1024
+MAX_DAYS = 14
+MAX_EVENTS = 200
+MAX_DESCRIPTION_CHARS = 300
+
+
+class ScheduleTooLargeError(ValueError):
+    """An uploaded schedule file is over MAX_UPLOAD_BYTES."""
+
+
+class _ScheduleLoader(yaml.SafeLoader):
+    """Safe YAML without merge keys ("<<"), which can grow a tiny file without end."""
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        """Reject merge keys before the YAML constructor can expand aliases."""
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise yaml.constructor.ConstructorError(None, None, "merge keys are not supported", key_node.start_mark)
+
+
+def _scalar_text(value: Any, limit: int) -> Optional[str]:
+    """``value`` as text of at most ``limit`` characters; None for lists and mappings, whose text can be huge."""
+    if not isinstance(value, (str, int, float, date)):
+        return None
+    text = str(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def clean_schedule(schedule: Any) -> Dict[str, List[Dict[str, str]]]:
+    """Only the days and their events (time, description) of ``schedule``, as short plain texts."""
+    cleaned: Dict[str, List[Dict[str, str]]] = {}
+    total = 0
+    for day, events in (schedule.items() if isinstance(schedule, dict) else ()):
+        name = _scalar_text(day, 50)
+        if name is None or len(cleaned) >= MAX_DAYS:
+            continue
+        kept = cleaned.setdefault(name, [])
+        for event in events if isinstance(events, list) else ():
+            if total >= MAX_EVENTS:
+                break
+            if not isinstance(event, dict):
+                continue
+            fields = (("time", 50), ("description", MAX_DESCRIPTION_CHARS))
+            texts = {key: _scalar_text(event.get(key), limit) for key, limit in fields}
+            kept.append({key: text for key, text in texts.items() if text is not None})
+            total += 1
+    return cleaned
+
+
+def read_schedule_file(filepath: str) -> dict:
+    """The stored schedule at ``filepath`` with its events cleaned; empty when the file is too large to read."""
+    if os.path.getsize(filepath) > MAX_STORED_BYTES:
+        logger.warning("Schedule file %s is too large and is ignored", filepath)
+        return {}
+    with open(filepath, "r", encoding='utf-8') as f:
+        data = yaml.load(f, Loader=_ScheduleLoader)
+    if not isinstance(data, dict):
+        return {}
+    if isinstance(data.get("schedule"), dict):
+        data["schedule"] = clean_schedule(data["schedule"])
+    return data
 
 
 def normalize_time_range(text: str) -> Optional[str]:
@@ -128,8 +193,12 @@ class ScheduleManager(commands.Cog):
         self.schedule_dir = "data/schedule"
         os.makedirs(self.schedule_dir, exist_ok=True)
         self.lang_manager: Optional[LanguageManager] = None
-        # (user id, event start) already announced, so a restart or a slow tick does not repeat one.
-        self._notified: Set[Tuple[int, str]] = set()
+        # One change at a time, so two commands never overwrite each other's change.
+        self._write_lock = asyncio.Lock()
+        # Schedule files as last read by the notice loop: path -> ((changed at, size), data).
+        self._read_files: Dict[str, Tuple[Tuple[int, int], dict]] = {}
+        # (user id, event start, time range, description) already announced, so a restart or a slow tick does not repeat one.
+        self._notified: Set[Tuple[int, str, str, str]] = set()
 
     async def cog_load(self):
         """當 Cog 載入時初始化語言管理器"""
@@ -143,39 +212,53 @@ class ScheduleManager(commands.Cog):
         filepath = os.path.join(self.schedule_dir, f"{user_id}.yaml")
         if not os.path.exists(filepath):
             return None
-        with open(filepath, "r", encoding='utf-8') as f:
-            return yaml.safe_load(f) or {}
+        return read_schedule_file(filepath)
+
+    def _load_unless_unchanged(self, user_id: int) -> dict:
+        """Like _load_user_schedule, but a file that did not change since the last call is not parsed again."""
+        filepath = os.path.join(self.schedule_dir, f"{user_id}.yaml")
+        info = os.stat(filepath)
+        stamp = (info.st_mtime_ns, info.st_size)
+        known = self._read_files.get(filepath)
+        if known is None or known[0] != stamp:
+            # Remembered before parsing, so a file that cannot be read is reported once, not every minute.
+            self._read_files[filepath] = (stamp, {})
+            known = self._read_files[filepath] = (stamp, read_schedule_file(filepath))
+        return known[1]
 
     def _save_user_schedule(self, user_id: int, data: dict) -> None:
         with open(os.path.join(self.schedule_dir, f"{user_id}.yaml"), "w", encoding='utf-8') as f:
             yaml.dump(data, f, allow_unicode=True)
 
     @tasks.loop(minutes=1)
-    async def notify_upcoming(self):
+    async def notify_upcoming(self) -> None:
         """Pings users whose schedule has an event starting in their chosen number of minutes."""
-        now = datetime.now(SCHEDULE_TZ).replace(second=0, microsecond=0)
         for name in os.listdir(self.schedule_dir):
             if not name.endswith(".yaml") or not name[:-5].isdigit():
                 continue
             user_id = int(name[:-5])
             try:
-                data = self._load_user_schedule(user_id) or {}
+                data = await asyncio.to_thread(self._load_unless_unchanged, user_id)
                 notify = data.get("notify") or {}
                 if not isinstance(notify, dict) or not notify.get("enabled"):
                     continue
                 lead = int(notify.get("minutes_before", 10))
-                start = now + timedelta(minutes=lead)
+                channel = self.bot.get_channel(data.get("channel_id", 0))
+                guild_id = getattr(getattr(channel, "guild", None), "id", None)
+                zone = configured_timezone(self.bot, guild_id)
+                now = datetime.now(zone).replace(second=0, microsecond=0)
+                start = (now.astimezone(timezone.utc) + timedelta(minutes=lead)).astimezone(zone)
                 for time_range, description in events_starting_at(data.get("schedule", {}), start):
-                    key = (user_id, start.strftime("%Y-%m-%d %H:%M"))
+                    key = (user_id, start.strftime("%Y-%m-%d %H:%M"), time_range, description)
                     if key in self._notified:
                         continue
                     self._notified.add(key)
                     await self._send_event_notice(user_id, data.get("channel_id", 0), time_range, description, lead)
             except Exception as e:
                 await func.report_error(e, f"schedule notify for user {user_id}")
-        # Keep only today's keys.
-        today = now.strftime("%Y-%m-%d")
-        self._notified = {k for k in self._notified if k[1].startswith(today)}
+        # The guilds may be on different dates; retain recent local keys across midnight.
+        cutoff = (datetime.now(configured_timezone()) - timedelta(days=2)).strftime("%Y-%m-%d")
+        self._notified = {key for key in self._notified if key[1][:10] >= cutoff}
 
     @notify_upcoming.before_loop
     async def _wait_until_ready(self):
@@ -214,21 +297,22 @@ class ScheduleManager(commands.Cog):
         minutes_before: Optional[app_commands.Range[int, 0, 120]] = None,
     ) -> None:
         guild_id = str(interaction.guild_id) if interaction.guild_id else "0"
-        data = self._load_user_schedule(interaction.user.id)
-        if data is None:
-            await interaction.response.send_message(
-                self.lang_manager.translate(guild_id, "commands", "query_schedule", "responses", "no_schedule"),
-                ephemeral=True,
-            )
-            return
-        data, _ = self._sanitize_schedule_data(data, interaction.channel_id)
-        previous = data.get("notify") if isinstance(data.get("notify"), dict) else {}
-        lead = minutes_before if minutes_before is not None else int(previous.get("minutes_before", 10))
-        data["notify"] = {"enabled": enabled, "minutes_before": lead}
-        # Notices go to the channel where the user last turned them on.
-        if enabled and interaction.channel_id:
-            data["channel_id"] = interaction.channel_id
-        self._save_user_schedule(interaction.user.id, data)
+        async with self._write_lock:
+            data = await asyncio.to_thread(self._load_user_schedule, interaction.user.id)
+            if data is None:
+                await interaction.response.send_message(
+                    self.lang_manager.translate(guild_id, "commands", "query_schedule", "responses", "no_schedule"),
+                    ephemeral=True,
+                )
+                return
+            data, _ = self._sanitize_schedule_data(data, interaction.channel_id)
+            previous = data.get("notify") if isinstance(data.get("notify"), dict) else {}
+            lead = minutes_before if minutes_before is not None else int(previous.get("minutes_before", 10))
+            data["notify"] = {"enabled": enabled, "minutes_before": lead}
+            # Notices go to the channel where the user last turned them on.
+            if enabled and interaction.channel_id:
+                data["channel_id"] = interaction.channel_id
+            self._save_user_schedule(interaction.user.id, data)
         key = "enabled" if enabled else "disabled"
         await interaction.response.send_message(
             self.lang_manager.translate(guild_id, "commands", "schedule_notify", "responses", key, minutes=lead),
@@ -253,18 +337,28 @@ class ScheduleManager(commands.Cog):
         return data, repaired
 
     @app_commands.command(name="upload_schedule", description="Upload your schedule as a YAML file")
-    async def upload_schedule_command(self, interaction: discord.Interaction, file: discord.Attachment):
+    async def upload_schedule_command(self, interaction: discord.Interaction, file: discord.Attachment) -> None:
+        """Read and store a bounded YAML attachment for the requesting user."""
         await interaction.response.defer(thinking=True)
         guild_id = str(interaction.guild_id) if interaction.guild_id else "0"
         
         try:
-            yaml_data = await file.read()
-            await self._core_upload_schedule(interaction.user.id, interaction.channel_id, yaml_data)
+            if getattr(file, "size", 0) > MAX_UPLOAD_BYTES:
+                raise ScheduleTooLargeError(f"{file.size} bytes")
+            yaml_data = await asyncio.wait_for(file.read(), timeout=ATTACHMENT_READ_TIMEOUT_SECONDS)
+            async with self._write_lock:
+                await self._core_upload_schedule(interaction.user.id, interaction.channel_id, yaml_data)
             success_msg = self.lang_manager.translate(
                 guild_id, "commands", "upload_schedule", "responses", "success"
             ) if self.lang_manager else "行程表已成功上傳！"
             await interaction.edit_original_response(content=success_msg)
+        except ScheduleTooLargeError:
+            await interaction.edit_original_response(content=self.lang_manager.translate(
+                guild_id, "commands", "upload_schedule", "responses", "too_large", limit=MAX_UPLOAD_BYTES // 1024
+            ) if self.lang_manager else f"行程表檔案太大（上限 {MAX_UPLOAD_BYTES // 1024} KB）。")
         except Exception as e:
+            # Report a failed upload to the user so they can retry it.
+            logger.error("Schedule upload failed", exc_info=True)
             await func.report_error(e, "uploading schedule")
             error_msg = self.lang_manager.translate(
                 guild_id, "commands", "upload_schedule", "responses", "error", error=str(e)
@@ -272,11 +366,20 @@ class ScheduleManager(commands.Cog):
             await interaction.edit_original_response(content=error_msg)
 
     async def _core_upload_schedule(self, user_id: int, channel_id: int, yaml_data: bytes):
+        if len(yaml_data) > MAX_UPLOAD_BYTES:
+            raise ScheduleTooLargeError(f"{len(yaml_data)} bytes")
         try:
-            schedule = yaml.safe_load(yaml_data)
+            schedule = await asyncio.to_thread(yaml.load, yaml_data, _ScheduleLoader)
             if not isinstance(schedule, dict):
                 raise yaml.YAMLError("YAML root must be a mapping.")
-            schedule_data = {"channel_id": channel_id, "schedule": schedule}
+            schedule_data = {"channel_id": channel_id, "schedule": clean_schedule(schedule)}
+            try:
+                previous = await asyncio.to_thread(self._load_user_schedule, user_id) or {}
+            except (yaml.YAMLError, OSError, ValueError):
+                previous = {}  # a broken old file is simply replaced
+            if isinstance(previous.get("notify"), dict):
+                # A new timetable keeps the owner's /schedule_notify choice.
+                schedule_data["notify"] = previous["notify"]
             with open(os.path.join(self.schedule_dir, f"{user_id}.yaml"), "w", encoding='utf-8') as f:
                 yaml.dump(schedule_data, f, allow_unicode=True)
         except yaml.YAMLError as e:
@@ -316,11 +419,19 @@ class ScheduleManager(commands.Cog):
             ) if self.lang_manager else f"查詢行程表時發生錯誤：{str(e)}"
             await interaction.edit_original_response(content=error_msg)
 
-    async def _core_query_schedule(self, interaction_or_ctx, query_type: str, target_user_id:int, time: str = None, day: str = None):
+    async def _core_query_schedule(
+        self,
+        interaction_or_ctx: discord.Interaction | commands.Context,
+        query_type: str,
+        target_user_id: int,
+        time: Optional[str] = None,
+        day: Optional[str] = None,
+    ) -> str:
+        """Format a schedule after verifying access to its recorded source channel."""
         guild_id = str(interaction_or_ctx.guild_id) if hasattr(interaction_or_ctx, 'guild_id') and interaction_or_ctx.guild_id else str(interaction_or_ctx.guild.id) if hasattr(interaction_or_ctx, 'guild') else "0"
         
         try:
-            user_id = interaction_or_ctx.user.id if hasattr(interaction_or_ctx, 'user') else interaction_or_ctx.author.id
+            requester = interaction_or_ctx.user if hasattr(interaction_or_ctx, 'user') else interaction_or_ctx.author
             channel_id = interaction_or_ctx.channel_id if hasattr(interaction_or_ctx, 'channel_id') else interaction_or_ctx.channel.id
         except AttributeError:
             return "Invalid interaction or context object."
@@ -331,14 +442,13 @@ class ScheduleManager(commands.Cog):
                 guild_id, "commands", "query_schedule", "responses", "no_schedule"
             ) if self.lang_manager else "找不到您的行程表。請使用 `/upload_schedule` 命令上傳行程表。"
         
-        with open(filepath, "r", encoding='utf-8') as f:
-            schedule_data = yaml.safe_load(f)
-        if schedule_data is None:
-            schedule_data = {}
-        schedule_data, repaired = self._sanitize_schedule_data(schedule_data, channel_id)
-        if repaired:
-            with open(filepath, "w", encoding='utf-8') as fw:
-                yaml.dump(schedule_data, fw, allow_unicode=True)
+        schedule_data = await asyncio.to_thread(read_schedule_file, filepath)
+        source_channel_id = schedule_data.get("channel_id")
+        # Access must be checked against the saved channel, never a reader's fallback channel.
+        if type(source_channel_id) is not int or source_channel_id <= 0:
+            return self.lang_manager.translate(
+                guild_id, "commands", "query_schedule", "responses", "channel_not_found"
+            ) if self.lang_manager else "找不到頻道。"
 
         guild = interaction_or_ctx.guild
         try:
@@ -351,24 +461,26 @@ class ScheduleManager(commands.Cog):
             ) if self.lang_manager else "找不到該使用者。"
 
         query_channel = guild.get_channel(channel_id)
-        schedule_channel = guild.get_channel(schedule_data.get("channel_id", 0))
+        schedule_channel = guild.get_channel(source_channel_id)
 
         if query_channel is None or schedule_channel is None:
             return self.lang_manager.translate(
                 guild_id, "commands", "query_schedule", "responses", "channel_not_found"
             ) if self.lang_manager else "找不到頻道。"
 
-        query_perms = query_channel.permissions_for(interaction_or_ctx.user)
-        schedule_perms = schedule_channel.permissions_for(queried_user)
+        query_perms = query_channel.permissions_for(requester)
+        # The one asking must be able to see where the schedule was uploaded, whoever owns it.
+        schedule_perms = schedule_channel.permissions_for(requester)
 
         if not query_perms.read_messages or not schedule_perms.read_messages:
             return self.lang_manager.translate(
                 guild_id, "commands", "query_schedule", "responses", "permission_denied"
             ) if self.lang_manager else "您或被查詢者無權限查看此頻道。"
 
-        schedule = schedule_data.get("schedule", {})
-        tz = pytz.timezone('Asia/Taipei')
-        now = datetime.now(tz)
+        schedule = schedule_data.get("schedule")
+        if not isinstance(schedule, dict):
+            schedule = {}
+        now = datetime.now(configured_timezone(self.bot, guild_id))
 
         if query_type == "full":
             return self.format_full_schedule(schedule, guild_id)
@@ -472,7 +584,7 @@ class ScheduleManager(commands.Cog):
     @app_commands.command(name="update_schedule", description="Add or change an event in your schedule")
     @app_commands.describe(day="Day of the week", time="Time range, e.g. 09:00-10:30", description="What happens then")
     @app_commands.choices(day=DAY_CHOICES)
-    async def update_schedule_command(self, interaction: discord.Interaction, day: app_commands.Choice[str], time: str, description: str):
+    async def update_schedule_command(self, interaction: discord.Interaction, day: app_commands.Choice[str], time: str, description: app_commands.Range[str, 1, MAX_DESCRIPTION_CHARS]):
         guild_id = str(interaction.guild_id) if interaction.guild_id else "0"
         time_range = normalize_time_range(time)
         if time_range is None:
@@ -484,7 +596,8 @@ class ScheduleManager(commands.Cog):
         await interaction.response.defer(thinking=True)
         
         try:
-            await self._core_update_schedule(interaction.user.id, day.value, time_range, description, interaction.channel_id)
+            async with self._write_lock:
+                await self._core_update_schedule(interaction.user.id, day.value, time_range, description, interaction.channel_id)
             success_msg = self.lang_manager.translate(
                 guild_id, "commands", "update_schedule", "responses", "success"
             ) if self.lang_manager else "行程表已成功更新或創建！"
@@ -502,10 +615,7 @@ class ScheduleManager(commands.Cog):
             with open(filepath, 'w', encoding='utf-8') as f:
                 yaml.dump({"channel_id": channel_id or 0, "schedule": {}}, f)
 
-        with open(filepath, "r", encoding='utf-8') as f:
-            schedule_data = yaml.safe_load(f)
-        if schedule_data is None:
-            schedule_data = {}
+        schedule_data = await asyncio.to_thread(read_schedule_file, filepath)
         schedule_data, repaired = self._sanitize_schedule_data(schedule_data, schedule_data.get('channel_id', 0) if isinstance(schedule_data, dict) else 0)
         if repaired:
             with open(filepath, "w", encoding='utf-8') as fw:
@@ -521,6 +631,8 @@ class ScheduleManager(commands.Cog):
                 event["description"] = description
                 break
         else:
+            if sum(len(day_events) for day_events in schedule.values()) >= MAX_EVENTS:
+                raise ScheduleTooLargeError(f"a schedule holds at most {MAX_EVENTS} events")
             events.append({"time": time, "description": description})
 
         schedule_data["schedule"] = schedule

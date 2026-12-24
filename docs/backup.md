@@ -2,7 +2,7 @@
 
 ## Nightly backup
 
-After `backup.hour` (machine time) the bot copies every SQLite database under `data/` and takes a
+After `backup.hour` (owner default time zone, Asia/Taipei unless configured) the bot copies every SQLite database under `data/` and takes a
 snapshot of the Qdrant memory collection into `data/backups/nightly/<date_time>/`. The newest `keep`
 backups are kept. Settings are in the `backup` section of `base.yaml`.
 

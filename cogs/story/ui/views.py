@@ -512,6 +512,8 @@ class NPCSelectView(StoryTextMixin, discord.ui.View):
         logger.info(f"[DEBUG] 開始獲取可選擇的角色列表...")
         characters = character_db.get_selectable_characters(interaction.guild_id, interaction.user.id)
         logger.info(f"[DEBUG] 找到 {len(characters)} 個可選擇的角色")
+        # Discord 選單最多 25 個選項（含預設旁白）；使用者自己的角色優先
+        characters = sorted(characters, key=lambda char: char.creator_id != interaction.user.id)[:24]
         
         if characters:
             for i, char in enumerate(characters):
@@ -627,17 +629,14 @@ class NPCSelectView(StoryTextMixin, discord.ui.View):
             await interaction.response.defer(ephemeral=True)
             self.logger.info("[DEBUG] Interaction deferred.")
 
-            if not self.npc_select.values:
-                self.logger.warning("[DEBUG] No values selected in npc_select.")
-                await interaction.followup.send(self._t("story", "views", "select_at_least_one"), ephemeral=True)
-                return
+            # 沒動過選單時 values 是空的，但畫面上已預選旁白
+            selected = self.npc_select.values or ['_DEFAULT_NARRATOR_']
+            self.logger.info(f"[DEBUG] Raw selected values: {selected}")
 
-            self.logger.info(f"[DEBUG] Raw selected values: {self.npc_select.values}")
-
-            use_narrator = '_DEFAULT_NARRATOR_' in self.npc_select.values
+            use_narrator = '_DEFAULT_NARRATOR_' in selected
             self.logger.info(f"[DEBUG] use_narrator flag set to: {use_narrator}")
             
-            real_character_ids_str = [v for v in self.npc_select.values if v != '_DEFAULT_NARRATOR_']
+            real_character_ids_str = [v for v in selected if v != '_DEFAULT_NARRATOR_']
             self.logger.info(f"[DEBUG] Filtered real_character_ids_str: {real_character_ids_str}")
             
             # 角色 ID 是 UUID 字符串，不需要轉換為整數

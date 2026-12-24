@@ -16,10 +16,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import discord
 
 from addons.logging import get_logger
-from addons.visibility import audience_can_read
+from addons import visibility
 from cogs.memory.db.stats_storage import MAX_WORD_CHARS, week_start
 
 from .limits import CommunityLimits
+from .text import cut
 
 logger = get_logger(server_id="Bot", source=__name__)
 
@@ -102,16 +103,16 @@ def _visible(guild: Any, rows: Sequence[Tuple[Any, int]], hidden: Set[int], limi
 
 
 def is_public(guild: Any, channel: Any) -> bool:
-    """Whether every member can see ``channel`` and read its history (see ``audience_can_read``).
+    """Whether what is said in ``channel`` may be repeated server-wide (see ``visibility.is_public``).
 
     ``@everyone`` must be allowed, and no role or member overwrite may deny it; private threads
-    and anything that cannot be established count as not public.
+    and anything that cannot be established count as not public, and so do age-restricted channels.
     """
-    return audience_can_read(channel)
+    return visibility.is_public(channel)
 
 
 def public_channel_ids(guild: Any) -> List[str]:
-    """The ids of the channels and (public) threads every member can read."""
+    """The ids of the channels and (public) threads every member can read, without age-restricted ones."""
     found = [c for c in getattr(guild, "channels", []) if is_public(guild, c)]
     found += [t for t in getattr(guild, "threads", []) if is_public(guild, t)]
     return [str(c.id) for c in found]
@@ -159,13 +160,13 @@ class RecapBuilder:
             return None
         gid = str(guild.id)
         since, until = start.timestamp(), end.timestamp()
-        recap = Recap(week=week_start(start), start=start, end=end)
+        recap = Recap(week=week_start(end), start=start, end=end)
 
         per_user = await collector.message_counts_by_user(gid, since, until)
         # What hidden members wrote is not counted either: the total would give them away.
         recap.total = _total_without(per_user, hidden)
         recap.previous_total = _total_without(
-            await collector.message_counts_by_user(gid, since - 7 * 86400, until - 7 * 86400), hidden
+            await collector.message_counts_by_user(gid, (start - timedelta(days=7)).timestamp(), since), hidden
         )
         recap.talkers = _visible(guild, per_user, hidden, TOP_TALKERS)
         # The per-channel counts leave hidden members out as well, or total and channels would differ by them.
@@ -186,9 +187,9 @@ class RecapBuilder:
         if storage is not None:
             # Only what was said where everyone can read it goes into a public post.
             public = public_channel_ids(guild)
-            recap.emojis = await storage.get_weekly_terms(gid, recap.week, "emoji", TOP_EMOJIS, public)
+            recap.emojis = await storage.get_terms_in_range(gid, since, until, "emoji", TOP_EMOJIS, public)
             # Words counted before the length cap existed are skipped here too.
-            words = await storage.get_weekly_terms(gid, recap.week, "word", TOP_WORDS * 4, public)
+            words = await storage.get_terms_in_range(gid, since, until, "word", TOP_WORDS * 4, public)
             recap.words = [(w, n) for w, n in words if len(w) <= MAX_WORD_CHARS][:TOP_WORDS]
             funny = _visible(guild, await storage.reactions_by_author(gid, since, until), hidden, 1)
             if funny:
@@ -242,9 +243,7 @@ class RecapBuilder:
             content = (message.content or "").strip()
             if not content:
                 continue
-            if len(content) > QUOTE_CHARS:
-                content = content[: QUOTE_CHARS - 1] + "…"
-            return {"member": author[0][0], "content": content, "url": message.jump_url, "count": row["count"]}
+            return {"member": author[0][0], "content": cut(content, QUOTE_CHARS), "url": message.jump_url, "count": row["count"]}
         return None
 
     async def _missing(self, guild: Any, storage: Any, now: datetime, hidden: Set[int]) -> List[Tuple[Any, int]]:

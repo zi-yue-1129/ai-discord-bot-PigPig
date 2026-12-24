@@ -1,5 +1,6 @@
 """Log compression/retention, database backups and the log writer surviving failures."""
 import gzip
+from pathlib import Path
 import logging
 import sqlite3
 import time
@@ -146,3 +147,22 @@ def test_writer_survives_an_unwritable_log_directory(tmp_path, monkeypatch):
         assert written.read_text() == '{"ok":1}\n'
     finally:
         writer.stop()
+
+
+def test_backup_name_uses_owner_timezone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new backup uses the same calendar as the owner's nightly job."""
+    from datetime import timezone, tzinfo
+
+    instant = datetime(2026, 1, 1, 20, tzinfo=timezone.utc)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            """Return a UTC host time or the requested zone."""
+            return instant.replace(tzinfo=None) if tz is None else instant.astimezone(tz)
+
+    monkeypatch.setitem(create_backup.__globals__, "datetime", Frozen)
+    monkeypatch.chdir(tmp_path)
+    _database(Path("data/a.db"), "x").close()
+    manifest = create_backup(BackupConfig(dir="backups", qdrant=False))
+    assert manifest["name"] == "20260102_040000"

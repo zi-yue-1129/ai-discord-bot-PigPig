@@ -12,11 +12,12 @@ import asyncio
 import contextlib
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
+import aiohttp
 import dateparser
 import discord
 from discord import app_commands
@@ -28,8 +29,9 @@ from function import func
 from addons.confirm import ConfirmView, ask, close_late
 from addons.visibility import audience_can_read, can_post, can_read, current_member, is_public
 
+from .community_lib.dates import configured_timezone
 from .community_lib.store import CommunityStore
-from .events_lib.store import CANCELLED, GOING, MAYBE, OPEN, Event, EventStore, Roster
+from .events_lib.store import CANCELLED, GOING, MAYBE, NATIVE_PENDING, NATIVE_REMOVED, OPEN, Event, EventStore, Roster
 from .language_manager import LanguageManager
 
 EVENTS_DB_PATH = "data/events.db"
@@ -58,6 +60,11 @@ RESCHEDULE_COOLDOWN_SECONDS = 600
 RESCHEDULE_NOTICES_PER_HOUR = 3
 # How long an entry in Discord's event list lasts (events have no end time of their own).
 NATIVE_DURATION = timedelta(hours=2)
+# How often a cancelled event that could not be taken off that list is tried again.
+NATIVE_RETRY_SECONDS = 600
+NATIVE_REQUEST_TIMEOUT_SECONDS = 30
+# What a Discord call raises when it is refused, or when the network drops.
+_DISCORD_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
 
 
 def mention_lines(user_ids: List[int], limit: int = FIELD_LIMIT, more: str = "+{count}") -> str:
@@ -200,6 +207,7 @@ class EventsCog(commands.Cog):
         self.lang_manager: Optional[LanguageManager] = None
         self.logger = get_logger(server_id="Bot", source="events")
         self._now = time.time
+        self._next_native_retry = 0.0
         self._wake: Optional[asyncio.Event] = None
         self._scheduler: Optional[asyncio.Task] = None
         self.view = EventView(bot)
@@ -359,7 +367,11 @@ class EventsCog(commands.Cog):
 
         The list is seen by the whole server, so only events announced in a public channel
         (see ``addons.visibility.is_public``) are listed, and only while the server has the
-        option on. Nobody is named in the entry. Failures only leave the entry out.
+        option on. Nobody is named in the entry. Interrupted creations are reconciled
+        before another Discord entry can be created.
+
+        Args:
+            event_id: Identifier of the announced event to synchronize.
         """
         async with self._lock(event_id):
             event = self.store.get(event_id)
@@ -374,11 +386,28 @@ class EventsCog(commands.Cog):
                 and self._sync_enabled(event.guild_id) and is_public(channel)
             )
             try:
+                link = f"https://discord.com/channels/{event.guild_id}/{event.channel_id}/{event.message_id}"
+                if event.discord_event_id == NATIVE_PENDING:
+                    # The creation request may have succeeded before SQLite saved its ID.
+                    # Recover the bot's entry by its unique announcement link.
+                    entries = await asyncio.wait_for(
+                        guild.fetch_scheduled_events(), timeout=NATIVE_REQUEST_TIMEOUT_SECONDS
+                    )
+                    entry = next(
+                        (entry for entry in entries
+                         if entry.creator_id == self.bot.user.id and entry.description
+                         and entry.description.endswith(link)),
+                        None,
+                    )
+                    recovered_id = entry.id if entry is not None else None
+                    self.store.set_discord_event(event.id, recovered_id)
+                    event = replace(event, discord_event_id=recovered_id)
                 if not wanted:
                     await self._remove_native(guild, event)
                     return
+                if event.discord_event_id == NATIVE_REMOVED:
+                    return
                 start = datetime.fromtimestamp(event.starts_at, timezone.utc)
-                link = f"https://discord.com/channels/{event.guild_id}/{event.channel_id}/{event.message_id}"
                 fields = dict(
                     name=event.title[:100],
                     start_time=start,
@@ -392,19 +421,26 @@ class EventsCog(commands.Cog):
                         await entry.edit(**fields)
                         return
                     except discord.NotFound:
-                        self.store.set_discord_event(event.id, None)
+                        self.store.set_discord_event(event.id, NATIVE_REMOVED)
                         return  # an admin removed it: leave it removed
-                entry = await guild.create_scheduled_event(
-                    entity_type=discord.EntityType.external,
-                    privacy_level=discord.PrivacyLevel.guild_only,
-                    **fields,
+                self.store.set_discord_event(event.id, NATIVE_PENDING)
+                entry = await asyncio.wait_for(
+                    guild.create_scheduled_event(
+                        entity_type=discord.EntityType.external,
+                        privacy_level=discord.PrivacyLevel.guild_only,
+                        **fields,
+                    ),
+                    timeout=NATIVE_REQUEST_TIMEOUT_SECONDS,
                 )
                 self.store.set_discord_event(event.id, entry.id)
-            except (discord.HTTPException, ValueError):
+            except sqlite3.Error:
+                # The announcement remains valid, and a pending creation can be recovered on the next sync.
+                self.logger.error("events: could not save Discord event state for event %s", event.id, exc_info=True)
+            except (*_DISCORD_ERRORS, ValueError):
                 self.logger.warning(f"events: could not list event {event.id} in Discord's events", exc_info=True)
 
     async def _remove_native(self, guild: Any, event: Event) -> None:
-        if event.discord_event_id is None:
+        if event.discord_event_id in (None, NATIVE_REMOVED):
             return
         try:
             entry = await guild.fetch_scheduled_event(event.discord_event_id)
@@ -412,6 +448,31 @@ class EventsCog(commands.Cog):
         except discord.NotFound:
             pass
         self.store.set_discord_event(event.id, None)
+
+    async def _retry_native_removals(self, now: float) -> None:
+        """Takes cancelled events off Discord's event list when that failed at the time."""
+        if now < self._next_native_retry:
+            return
+        self._next_native_retry = now + NATIVE_RETRY_SECONDS
+        for event in self.store.cancelled_but_listed(now):
+            await self.sync_native(event.id)
+
+    # --------------------------------------------------------------- opt-out
+    @commands.Cog.listener()
+    async def on_member_hidden(self, guild_id: int, user_id: int) -> None:
+        """Takes a member who just opted out off the messages of their upcoming events."""
+        for event in self.store.upcoming(guild_id, self._now()):
+            async with self._lock(event.id):
+                event = self.store.get(event.id)
+                if event is None:
+                    continue
+                roster = self.store.roster(event)
+                if user_id != event.creator_id and user_id not in roster.going + roster.waiting + roster.maybe:
+                    continue
+                try:
+                    await self._refresh_message(event)
+                except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
+                    self.logger.warning(f"events: could not update the message of event {event.id}", exc_info=True)
 
     # ----------------------------------------------------------- "go together"
     async def create_for_member(self, interaction: discord.Interaction, title: str, time_text: str) -> None:
@@ -490,7 +551,7 @@ class EventsCog(commands.Cog):
         async with self._lock(event_id):
             # Checked under the lock: a cancel may have finished, or the start passed, while this one waited.
             event = self.store.get(event_id)
-            if event is None or event.status == CANCELLED:
+            if event is None or event.message_id is None or event.status == CANCELLED:
                 return "event_gone", None, None, None
             if event.starts_at <= self._now():
                 return "event_started", None, None, None
@@ -520,7 +581,7 @@ class EventsCog(commands.Cog):
             ``(problem, event, roster after)``; ``problem`` is a response key when nothing was recorded.
         """
         event = self.store.get(event_id)
-        if event is None or event.guild_id != guild.id or event.status == CANCELLED:
+        if event is None or event.message_id is None or event.guild_id != guild.id or event.status == CANCELLED:
             return "not_found", None, None
         channel = guild.get_channel_or_thread(event.channel_id)
 
@@ -549,7 +610,7 @@ class EventsCog(commands.Cog):
         """
         guild = channel.guild
         event = self.store.get(event_id)
-        if event is None or event.guild_id != guild.id or event.status == CANCELLED:
+        if event is None or event.message_id is None or event.guild_id != guild.id or event.status == CANCELLED:
             return "not_found"
         if not can_read(guild.get_channel_or_thread(event.channel_id), member):
             return "not_found"
@@ -630,10 +691,15 @@ class EventsCog(commands.Cog):
         reminders = self.bot.get_cog("ReminderCog") if hasattr(self.bot, "get_cog") else None
         if reminders is not None and hasattr(reminders, "parse_time"):
             return reminders.parse_time(text, guild_id)
+        zone = configured_timezone(self.bot, guild_id)
+        now = datetime.fromtimestamp(self._now(), zone).replace(tzinfo=None)
         try:
-            return dateparser.parse(text, settings={"PREFER_DATES_FROM": "future", "RETURN_AS_TIMEZONE_AWARE": False})
-        except Exception:
+            parsed = dateparser.parse(text, settings={"PREFER_DATES_FROM": "future", "RELATIVE_BASE": now})
+        except (ValueError, OverflowError):
             return None
+        if parsed is not None and parsed.tzinfo is None:
+            return parsed.replace(tzinfo=zone)
+        return parsed
 
     def check_start(self, guild_id: int, creator_id: int, starts_at: float) -> Optional[str]:
         """Why an event of ``creator_id`` starting at ``starts_at`` cannot be made now (a response
@@ -897,14 +963,17 @@ class EventsCog(commands.Cog):
         if not events:
             await interaction.response.send_message(self._t(guild_id, "none_upcoming"), ephemeral=True)
             return
+        # Hidden members are not counted, like on the event's message.
+        hidden = self.hidden_ids(guild_id)
         lines = []
         for event in events:
             roster = self.store.roster(event)
             link = f"https://discord.com/channels/{event.guild_id}/{event.channel_id}/{event.message_id}"
             lines.append(
                 self._t(
-                    guild_id, "list_line", id=event.id, title=event.title, when=f"<t:{int(event.starts_at)}:R>",
-                    going=len(roster.going), link=link,
+                    guild_id, "list_line" if hidden is not None else "list_line_uncounted", id=event.id,
+                    title=event.title, when=f"<t:{int(event.starts_at)}:R>",
+                    going=len([user for user in roster.going if user not in (hidden or ())]), link=link,
                 )
             )
         text = "\n".join(lines)
@@ -1131,6 +1200,7 @@ class EventsCog(commands.Cog):
         while True:
             try:
                 await self._deliver_due(self._now())
+                await self._retry_native_removals(self._now())
                 upcoming = self.store.next_reminder_at()
                 delay = MAX_SLEEP_SECONDS if upcoming is None else min(max(0.0, upcoming - self._now()), MAX_SLEEP_SECONDS)
             except Exception as error:
@@ -1148,7 +1218,7 @@ class EventsCog(commands.Cog):
             await self._remind(event, now)
 
     async def _remind(self, event: Event, now: float) -> None:
-        """Mentions everyone going; marks the event reminded only once every message was sent.
+        """Reminds visible attendees; marks the event reminded once the messages were sent.
 
         Each message records whom it mentioned, so a retry after a failure (or a restart) mentions
         only the people still waiting for their reminder, even if someone left and joined again.
@@ -1175,7 +1245,20 @@ class EventsCog(commands.Cog):
                 (self._t(event.guild_id, key, title=title, when=when) for title in (event.title, self._shown_title(event, None))),
                 key=len,
             )
+            sent = False
             for users in mention_groups(longest, going):
+                # Recheck before each send, including after awaiting an earlier chunk.
+                try:
+                    hidden = self.hidden_ids(event.guild_id)
+                except Exception:
+                    # The event can still be announced without identifying attendees.
+                    self.logger.error("events: could not read reminder opt-outs", exc_info=True)
+                    hidden = None
+                if hidden is None:
+                    self.logger.error("events: opt-outs unavailable for guild %s; suppressing reminder mentions", event.guild_id)
+                users = [] if hidden is None else [user for user in users if user not in hidden]
+                if not users and sent:
+                    continue
                 prefix = self._t(event.guild_id, key, title=self._shown_title(event, channel), when=when)
                 mentions = discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(u) for u in users])
                 # Recorded before sending and taken back on failure: a crash in between can at worst
@@ -1183,7 +1266,8 @@ class EventsCog(commands.Cog):
                 self.store.mark_users_reminded(event.id, users)
                 try:
                     await channel.send(mention_chunks(prefix, users)[0], allowed_mentions=mentions)
-                except discord.HTTPException:
+                    sent = True
+                except _DISCORD_ERRORS:
                     self.store.unmark_users_reminded(event.id, users)
                     self.logger.warning(f"events: reminder for event {event.id} failed", exc_info=True)
                     self._fail(event, now)
@@ -1203,7 +1287,7 @@ class EventsCog(commands.Cog):
         except discord.NotFound:
             self.logger.info(f"events: channel of event {event.id} is gone; no reminder")
             self.store.mark_reminded(event.id)
-        except discord.HTTPException:
+        except _DISCORD_ERRORS:
             self.logger.warning(f"events: could not fetch the channel of event {event.id}", exc_info=True)
             self._fail(event, now)
         return None

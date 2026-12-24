@@ -31,8 +31,8 @@ def storage(tmp_path: Path) -> StatsStorage:
 
 
 @pytest.fixture
-def taipei_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    monkeypatch.setenv("TZ", "Asia/Taipei")
+def utc_host_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("TZ", "UTC")
     time.tzset()
     yield
     monkeypatch.undo()
@@ -148,7 +148,7 @@ async def test_days_logged_while_counting_live_are_never_imported_again(
 
 
 @pytest.mark.asyncio
-async def test_active_hours_and_streak_days_use_local_time(storage: StatsStorage, taipei_time: None) -> None:
+async def test_active_hours_and_streak_days_use_local_time(storage: StatsStorage, utc_host_time: None) -> None:
     await storage.upsert_user_stats(USER, GUILD, "hello there", "1", "2026-10-11T17:30:00Z")
 
     row = _row(storage)
@@ -157,7 +157,7 @@ async def test_active_hours_and_streak_days_use_local_time(storage: StatsStorage
 
 
 @pytest.mark.asyncio
-async def test_imported_log_records_also_use_local_time(storage: StatsStorage, taipei_time: None) -> None:
+async def test_imported_log_records_also_use_local_time(storage: StatsStorage, utc_host_time: None) -> None:
     record = {"user_id": USER, "guild_id": GUILD, "message_content": "hello", "channel_id": "1",
               "timestamp": "2026-10-11T17:30:00Z"}
 
@@ -184,3 +184,40 @@ async def test_a_new_favourite_word_enters_a_full_word_cloud(storage: StatsStora
     assert len(top_words) == _MAX_TOP_WORDS
     assert top_words["zebra"] > 3
     assert max(top_words, key=top_words.get) == "zebra"
+
+
+@pytest.mark.asyncio
+async def test_cumulative_stats_obey_the_guild_timezone(tmp_path: Path, utc_host_time: None) -> None:
+    """Explicit guild settings override the owner default when counting messages."""
+    bot = SimpleNamespace(get_cog=lambda name: SimpleNamespace(
+        store=SimpleNamespace(read_settings=lambda guild_id: SimpleNamespace(timezone="America/New_York"))
+    ))
+    storage = StatsStorage(DatabaseConnection(tmp_path / "local.db"), bot=bot)
+    await storage.upsert_user_stats(USER, GUILD, "hello", "1", "2026-10-11T17:30:00Z")
+    assert _row(storage)["active_hours"] == {"13": 1}
+    assert _row(storage)["streak_last_date"] == "2026-10-11"
+
+
+@pytest.mark.asyncio
+async def test_dashboard_daily_counts_ignore_host_timezone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, utc_host_time: None) -> None:
+    """Dashboard day buckets and labels use the effective configured clock."""
+    from datetime import datetime, timezone, tzinfo
+    from dashboard.services import stats_collector
+
+    instant = datetime(2026, 10, 12, 1, tzinfo=timezone.utc)
+    previous = datetime(2026, 10, 11, 17, 30, tzinfo=timezone.utc)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            """Return a fixed instant in the requested timezone."""
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr(stats_collector, "datetime", Frozen)
+    monkeypatch.setattr(stats_collector.time, "time", lambda: instant.timestamp())
+    monkeypatch.setattr(stats_collector, "_PROCEDURAL_DB", str(tmp_path / "missing.db"))
+    collector = stats_collector.StatsCollector(str(tmp_path / "stats.db"))
+    await collector.initialize()
+    await collector.record_message(GUILD, USER, "1", previous.timestamp())
+    data = await collector.get_guild_stats(GUILD, "7d")
+    assert data["daily_messages"][-1] == {"date": "2026-10-12", "count": 1}

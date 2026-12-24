@@ -34,6 +34,7 @@ from .community_lib.dates import (
     is_valid_birthday,
     local_now,
     parse_timezone,
+    resolve_timezone,
     upcoming_birthdays,
 )
 from .community_lib.joins import JoinTracker
@@ -377,10 +378,11 @@ class CommunityCog(commands.Cog):
             if settings.weekly_enabled:
                 monday = recap_week_due(local, settings.weekly_day, settings.weekly_hour)
                 if monday is not None:
-                    end = min(local, monday + timedelta(days=7))
+                    end = monday + timedelta(days=settings.weekly_day, hours=settings.weekly_hour)
+                    start = end - timedelta(days=7)
                     await self._run_job(
                         guild.id, "weekly", monday.date().isoformat(),
-                        lambda: self._weekly_job(guild, settings, monday, end),
+                        lambda: self._weekly_job(guild, settings, start, end),
                     )
             if local.hour < settings.birthday_hour:
                 continue
@@ -628,7 +630,7 @@ class CommunityCog(commands.Cog):
         def on_off(value: bool) -> str:
             return self._t(guild.id, "on" if value else "off")
 
-        zone = settings.timezone or self.limits.default_timezone or self._t(guild.id, "host_timezone")
+        zone = resolve_timezone(settings.timezone, self.limits.default_timezone).key
         return self._t(
             guild.id,
             "status",
@@ -670,8 +672,8 @@ class CommunityCog(commands.Cog):
         self.store.update_settings(interaction.guild_id, announce_channel_id=channel.id)
         await interaction.response.send_message(self._t(interaction.guild_id, "channel_set", channel=channel.mention), ephemeral=True)
 
-    @community.command(name="timezone", description="Set this server's time zone for daily messages")
-    @app_commands.describe(name="An IANA time zone such as Asia/Taipei; leave empty to use the bot's default")
+    @community.command(name="timezone", description="Set this server's time zone for reminders, schedules and community features")
+    @app_commands.describe(name="An IANA time zone such as Asia/Taipei; leave empty for the owner default (Asia/Taipei unless configured)")
     async def set_timezone(self, interaction: discord.Interaction, name: Optional[str] = None) -> None:
         if not await self._can_manage(interaction):
             return
@@ -682,7 +684,7 @@ class CommunityCog(commands.Cog):
         settings = self.store.update_settings(interaction.guild_id, timezone=name or None)
         now = self._local_now(settings)
         await interaction.response.send_message(
-            self._t(interaction.guild_id, "timezone_set", name=name or "-", time=now.strftime("%Y-%m-%d %H:%M")),
+            self._t(interaction.guild_id, "timezone_set", name=resolve_timezone(settings.timezone, self.limits.default_timezone).key, time=now.strftime("%Y-%m-%d %H:%M")),
             ephemeral=True,
         )
 
@@ -884,15 +886,15 @@ class CommunityCog(commands.Cog):
             text = self._t(interaction.guild_id, "playing_off")
         await interaction.response.send_message(text, ephemeral=True)
 
-    @community.command(name="weekly_preview", description="Preview this week's recap so far (only you see it)")
+    @community.command(name="weekly_preview", description="Preview a recap of the past seven days (only you see it)")
     async def weekly_preview(self, interaction: discord.Interaction) -> None:
         if not await self._can_manage(interaction):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         settings = self.store.get_settings(interaction.guild_id)
         local = self._local_now(settings)
-        monday = local.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=local.weekday())
-        embed = await self.post_weekly_recap(interaction.guild, settings, monday, local, preview_channel=interaction.channel)
+        start = local - timedelta(days=7)
+        embed = await self.post_weekly_recap(interaction.guild, settings, start, local, preview_channel=interaction.channel)
         if embed is None:
             await interaction.followup.send(self._t(interaction.guild_id, "weekly_unavailable"), ephemeral=True)
         else:

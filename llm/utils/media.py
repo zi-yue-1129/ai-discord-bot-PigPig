@@ -7,6 +7,7 @@ import aiohttp
 import base64
 import asyncio
 from function import func
+from llm.utils.safe_media import flatten_picture
 MAX_NUM_FRAMES = 16  # if cuda OOM set a smaller number
 TARGET_IMAGE_SIZE = (224, 224)  # 設置目標圖像大小
 
@@ -22,8 +23,8 @@ def image_to_base64(pil_image):
     # 建立一個BytesIO物件
     buffered = io.BytesIO()
     
-    # 將PIL Image存成PNG格式到BytesIO
-    pil_image.save(buffered, format="JPEG")
+    # 將PIL Image存成JPEG格式到BytesIO（JPEG不支援透明度）
+    flatten_picture(pil_image).save(buffered, format="JPEG")
     
     # 取得bytes
     img_bytes = buffered.getvalue()

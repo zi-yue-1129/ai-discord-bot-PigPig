@@ -1,6 +1,7 @@
 """Tests for new ProceduralStorage methods added for dashboard memory management."""
 import json
 import asyncio
+import importlib
 import sys
 import tempfile
 import types
@@ -41,8 +42,8 @@ _settings_mod = _stub_module(
     attachment_config=_real_attachment_config if _real_attachment_config is not None else MagicMock(),
     AttachmentConfig=_real_AttachmentConfig if _real_AttachmentConfig is not None else MagicMock(),
 )
-# Ensure parent package is also registered
-sys.modules.setdefault("addons", _stub_module("addons"))
+# Keep the real package so lightweight modules such as the shared memory lock remain importable.
+importlib.import_module("addons")
 
 # -- addons.logging ---------------------------------------------------------
 _logging_mod = _stub_module(
@@ -65,7 +66,7 @@ _stub_module(
 # -- function (ROOT_DIR) ----------------------------------------------------
 _stub_module(
     "function",
-    ROOT_DIR="/tmp/pigpig_test_root",
+    ROOT_DIR=os.path.join(tempfile.gettempdir(), "pigpig_test_root"),
     func=MagicMock(report_error=AsyncMock(return_value=None)),
 )
 
@@ -178,6 +179,8 @@ def _build_test_app(owner_payload: dict | None, user_payload: dict | None = None
     fake_bot.guilds = []
     fake_bot.is_ready.return_value = True
     fake_bot.latency = 0.05
+    fake_bot.orchestrator.context_manager.procedural_provider.invalidate = AsyncMock()
+    fake_bot.vector_manager.store.delete_vectors_by_user = AsyncMock(return_value=-1)
     app.state.bot = fake_bot
     app.state.stats_collector = MagicMock()
 

@@ -1,5 +1,5 @@
 import discord
-from typing import Optional
+from typing import Any, Optional
 from cogs.language_manager import LanguageManager
 from addons.logging import get_logger
 from ..context import PlaybackContext
@@ -76,12 +76,15 @@ class SongSelectView(discord.ui.View):
             log.error(f"Unexpected error in timeout handler: {e}")
 
 class SongSelectMenu(discord.ui.Select):
-    def __init__(self, results, view):
-        self.view_parent = view  # 儲存父 view 以存取翻譯方法
+    """Selection menu for a list of search results."""
+
+    def __init__(self, results: list[dict[str, Any]], view: SongSelectView) -> None:
+        """Builds options for search results, including those with unknown lengths."""
+        self.view_parent = view
         options = []
         for i, result in enumerate(results, 1):
             # Format duration from seconds to MM:SS
-            duration_secs = result.get('duration', 0)
+            duration_secs = result.get('duration') or 0
             minutes, seconds = divmod(duration_secs, 60)
             duration_str = f"{int(minutes):02d}:{int(seconds):02d}"
             
@@ -104,8 +107,8 @@ class SongSelectMenu(discord.ui.Select):
         )
         self.results = results
 
-    async def callback(self, interaction: discord.Interaction):
-        """Handle song selection"""
+    async def callback(self, interaction: discord.Interaction) -> None:
+        """Handles the listener's song selection."""
         try:
             selected_index = int(self.values[0])
             selected_song = self.results[selected_index].copy()  # Create a copy to avoid modifying original
@@ -115,7 +118,7 @@ class SongSelectMenu(discord.ui.Select):
                 'requester': interaction.user,
                 'user_avatar': interaction.user.display_avatar.url,
                 'title': selected_song.get('title', '未知標題'),
-                'duration': selected_song.get('duration', 0),
+                'duration': selected_song.get('duration') or 0,
                 'video_id': selected_song.get('video_id', selected_song.get('id', '未知ID')),
                 'author': selected_song.get('author', selected_song.get('channel', '未知上傳者')),
                 'views': selected_song.get('views', '0'),

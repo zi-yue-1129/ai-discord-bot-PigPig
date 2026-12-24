@@ -143,6 +143,7 @@
         "validation": {
             "prompt_empty": "❌ 系统提示词内容不能为空",
             "prompt_too_long": "❌ 系统提示词过长（最多4000字符），当前{length}字符",
+            "select_channels": "请先选择源频道和目标频道",
             "same_channel": "❌ 源频道和目标频道不能相同",
             "module_empty": "❌ {module}模块内容不能为空"
         }

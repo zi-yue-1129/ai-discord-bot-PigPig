@@ -45,7 +45,7 @@ auto_response:
 
 # Community features (/community). Server admins turn each one on; these are the bot owner's limits.
 community:
-  default_timezone: ""        # e.g. "Asia/Taipei"; empty uses this machine's time zone. Servers can set their own.
+  default_timezone: "Asia/Taipei" # Empty also uses Asia/Taipei. Servers can set their own.
   welcome:
     max_ai_per_hour: 20       # AI-written welcomes per server per hour; after that a fixed text is used
     burst_threshold: 5        # this many joins within burst_seconds counts as a raid:
@@ -161,7 +161,7 @@ logging:
 # Nightly backup of the SQLite databases and the Qdrant memory collection (see docs/backup.md).
 backup:
   enabled: true
-  hour: 4                     # hour of the day, this machine's time
+  hour: 4                     # hour in community.default_timezone (Asia/Taipei by default)
   keep: 7                     # backups kept; older ones are deleted
   dir: "data/backups/nightly"
   qdrant: true

@@ -143,6 +143,7 @@
         "validation": {
             "prompt_empty": "❌ 系統提示詞內容不能為空",
             "prompt_too_long": "❌ 系統提示詞過長（最多4000字元），目前{length}字元",
+            "select_channels": "請先選擇來源頻道和目標頻道",
             "same_channel": "❌ 來源頻道和目標頻道不能相同",
             "module_empty": "❌ {module}模組內容不能為空"
         }

@@ -161,7 +161,10 @@ class DiscordInteractionTools:
                 return "No channel context available."
 
             sticker = None
-            sid = int(sticker_id)
+            try:
+                sid = int(sticker_id)
+            except (TypeError, ValueError):
+                return f"Error: {sticker_id!r} is not a sticker ID. Use a numeric ID from `get_guild_stickers`."
 
             # Try guild sticker first, then fall back to standard sticker
             if message.guild:
@@ -225,9 +228,11 @@ class DiscordInteractionTools:
                 return "Error: Channel context unavailable."
             
             try:
-                # Find the most recent message by the bot
-                async for msg in message.channel.history(limit=20):
-                    if msg.author.id == message.guild.me.id:
+                # Only messages from before the one being answered: the newest one is the placeholder
+                # this reply is being written into. "..." is another reply still being written, and
+                # a message with buttons is a game, a panel or an open question.
+                async for msg in message.channel.history(limit=20, before=message):
+                    if msg.author.id == message.guild.me.id and not msg.components and msg.content != "...":
                         await msg.delete()
                         return "Successfully retracted/deleted my previous message."
                 return "No visible recent messages from me to delete."

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, List, Optional, Set
 from addons.rate_limiter import format_wait
 from addons.logging import get_logger
+from addons.visibility import audience_can_read
 
 import discord
 from discord.ext import commands
@@ -140,6 +141,11 @@ def _can_read_history(interaction: Any) -> bool:
     return permissions is None or bool(permissions.read_message_history)
 
 
+def _viewers_can_read_history(channel: Any) -> bool:
+    """Check channel permissions without relying on a potentially incomplete member cache."""
+    return audience_can_read(channel)
+
+
 async def run_summary(
     cog: Any,
     interaction: discord.Interaction,
@@ -186,10 +192,12 @@ async def run_summary(
         await interaction.response.send_message(text, ephemeral=True)
         return
 
-    await interaction.response.defer(ephemeral=ephemeral, thinking=True)
     summary_sent = False
 
     try:
+        # Only publish a summary when the entire channel audience can read its history.
+        ephemeral = ephemeral or not _viewers_can_read_history(interaction.channel)
+        await interaction.response.defer(ephemeral=ephemeral, thinking=True)
         log.info(f"Starting message fetch for channel {interaction.channel.name if hasattr(interaction.channel, 'name') else 'unknown'}, limit: {limit}.")
         history = await collect()
         if since is not None and not history:
@@ -285,6 +293,8 @@ async def run_summary(
             )
 
         full_summary = response["messages"][-1].content
+        if not isinstance(full_summary, str) or not full_summary.strip():
+            raise ValueError("The model returned an empty or invalid summary")
         log.info("Summary generated, starting post-processing.")
 
         def replace_with_link(match):
@@ -322,7 +332,6 @@ async def run_summary(
             
         main_embed.set_footer(text=footer_text)
         await interaction.followup.send(embed=main_embed, ephemeral=ephemeral)
-        summary_sent = True
         
         if len(summary_chunks) > 1:
             log.info(f"Summary long, splitting into {len(summary_chunks)} messages.")
@@ -337,6 +346,7 @@ async def run_summary(
                     cont_footer = f"Summary continuation... ({i+1}/{len(summary_chunks)})"
                 continuation_embed.set_footer(text=cont_footer)
                 await interaction.followup.send(embed=continuation_embed, ephemeral=ephemeral)
+        summary_sent = True
 
     except discord.Forbidden:
         error_text = cog.lang_manager.translate(
@@ -356,7 +366,6 @@ async def run_summary(
         await interaction.followup.send(error_text, ephemeral=True)
     finally:
         if not summary_sent and limiter is not None:
-            # No summary was produced (empty channel, timeout, error), so it does not cost a use.
             limiter.refund(use)
 
 

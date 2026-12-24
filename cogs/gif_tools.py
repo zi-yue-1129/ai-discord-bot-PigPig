@@ -79,7 +79,11 @@ class GifTools(commands.Cog):
                 guild_id, "commands", "gif_tools","searching_gif", query=query
             ) if self.lang_manager else f"搜尋 GIF: {query}"
             self.logger.info(search_log)
-            response = await asyncio.to_thread(requests.get, url, params=params, timeout=TENOR_TIMEOUT_SECONDS)
+            try:
+                response = await asyncio.to_thread(requests.get, url, params=params, timeout=TENOR_TIMEOUT_SECONDS)
+            except requests.RequestException as e:
+                # The text of a requests error holds the whole URL with the API key; keep it out of logs and reports.
+                raise RuntimeError(f"Tenor request failed: {type(e).__name__}") from None
             
             if response.status_code == 200:
                 data = json.loads(response.content)
@@ -99,7 +103,6 @@ class GifTools(commands.Cog):
                     guild_id, "commands", "gif_tools","api_error", error=response.status_code
                 ) if self.lang_manager else f"Tenor API 回應錯誤: {response.status_code}"
                 self.logger.error(api_error_log)
-                self.logger.debug(f"回應內容: {response.text}")
                 return []
             
         except Exception as e:

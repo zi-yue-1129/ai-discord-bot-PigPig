@@ -200,15 +200,17 @@ async def test_additional_users_from_stm_fetches_procedural_for_all(monkeypatch)
     """Procedural provider is invoked for both author and additional STM user ids."""
     monkeypatch.setattr(context_manager, "func", types.SimpleNamespace(report_error=_noop_report_error))
 
-    # STM returns a message whose content references a second user
+    # STM returns a message a second user wrote
     second_user_id = "789"
-    stm_message = _BaseMessage(content=f"UserID:{second_user_id} said hello")
+    stm_message = _BaseMessage(content="hello", name=f"second_{second_user_id}")
     short_term_provider = StubShortTermProvider(messages=[stm_message])
     procedural_provider = StubProceduralProvider()
     manager = ContextManager(short_term_provider, procedural_provider, episodic_provider=None)
 
     author_id = "123"
-    procedural_str, short_term_msgs = await manager.get_context(_make_message(author_id))
+    message = _make_message(author_id)
+    message.guild = types.SimpleNamespace(id=42, get_member=lambda user_id: user_id)
+    procedural_str, short_term_msgs = await manager.get_context(message)
 
     # All user ids that were requested across all provider calls
     all_fetched_ids: set[str] = set()
@@ -248,11 +250,11 @@ async def _fetched_ids(monkeypatch, hidden):
         return hidden
 
     monkeypatch.setattr(context_manager, "hidden_in_guild_async", read_hidden)
-    stm = [_BaseMessage(content="UserID:789 said hello"), _BaseMessage(content="UserID:790 said hi")]
+    stm = [_BaseMessage(content="hello", name="a_789"), _BaseMessage(content="hi", name="b_790")]
     procedural_provider = StubProceduralProvider()
     manager = ContextManager(StubShortTermProvider(messages=stm), procedural_provider, episodic_provider=None, bot=object())
     message = _make_message("123")
-    message.guild = types.SimpleNamespace(id=42)
+    message.guild = types.SimpleNamespace(id=42, get_member=lambda user_id: user_id)
 
     await manager.get_context(message)
 

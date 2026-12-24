@@ -12,6 +12,7 @@ from addons.log_maintenance import run_log_maintenance
 from addons.logging import get_logger
 from addons.tokens import tokens
 from function import func
+from .community_lib.dates import configured_timezone
 
 log = get_logger(server_id="Bot", source=__name__)
 
@@ -52,7 +53,7 @@ class MaintenanceCog(commands.Cog):
     async def backup(self) -> None:
         try:
             config = BackupConfig.from_dict(getattr(settings.base_config, "backup", None))
-            now = datetime.now()
+            now = datetime.now(configured_timezone())
             if not config.enabled or now.hour < config.hour or self._backup_attempted == now.date():
                 return
             self._backup_attempted = now.date()
@@ -68,7 +69,7 @@ class MaintenanceCog(commands.Cog):
                     api_key=getattr(tokens, "vector_store_api_key", None),
                 )
             extra = [getattr(memory, "procedural_data_path", ""), getattr(memory, "episodic_data_path", "")]
-            manifest = await asyncio.to_thread(create_backup, config, "data", extra, target)
+            manifest = await asyncio.to_thread(create_backup, config, "data", extra, target, now)
             log.info(f"Backup {manifest['name']}: {len(manifest['databases'])} databases, qdrant={manifest['qdrant']}")
             if manifest["errors"]:
                 raise OSError(f"Backup {manifest['name']} is incomplete: {manifest['errors']}")

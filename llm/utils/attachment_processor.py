@@ -16,24 +16,25 @@ import asyncio
 import base64
 import hashlib
 import io
+import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-import aiohttp
 import numpy as np
 from PIL import Image
 
 from addons.settings import attachment_config
 from addons.logging import get_logger
+from llm.utils.safe_media import FileTooLargeError, fetch_public, flatten_picture, media_slots, open_picture
 
 if TYPE_CHECKING:
     import discord
 
 log = get_logger(source=__name__, server_id="system")
 
-_DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=15.0)
+_DOWNLOAD_TIMEOUT_SECONDS = 15.0
 
 # Start of the text part a text file turns into; the chat history uses it to share one size budget.
 TEXT_FILE_PREFIX = "[File "
@@ -83,13 +84,12 @@ async def _download(url: str) -> bytes:
         Raw response bytes.
 
     Raises:
-        aiohttp.ClientResponseError: If the server returns a non-2xx status.
-        aiohttp.ClientError: On network-level failures.
+        FileTooLargeError: If the file is larger than ``max_download_bytes``.
+        aiohttp.ClientError: On HTTP errors and network-level failures.
     """
-    async with aiohttp.ClientSession(timeout=_DOWNLOAD_TIMEOUT) as session:
-        async with session.get(url) as resp:
-            resp.raise_for_status()
-            return await resp.read()
+    return await fetch_public(
+        url, max_bytes=attachment_config.max_download_bytes, timeout=_DOWNLOAD_TIMEOUT_SECONDS
+    )
 
 
 def _pil_to_content_part(img: Image.Image) -> dict:
@@ -120,7 +120,7 @@ def _resize_if_needed(img: Image.Image, max_dim: int) -> Image.Image:
     w, h = img.size
     if max(w, h) > max_dim:
         scale = max_dim / max(w, h)
-        img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
     return img
 
 
@@ -175,8 +175,11 @@ def _decode_image(data: bytes, max_dimension: int) -> Image.Image:
 
     Returns:
         RGB PIL Image, resized if necessary.
+
+    Raises:
+        FileTooLargeError: The picture has too many pixels to decode.
     """
-    img = Image.open(io.BytesIO(data)).convert("RGB")
+    img = open_picture(data, max_dimension).convert("RGB")
     return _resize_if_needed(img, max_dimension)
 
 
@@ -195,8 +198,20 @@ async def _process_image(data: bytes) -> list[dict]:
     )
 
 
+async def picture_part(data: bytes) -> dict:
+    """The content part of a downloaded picture, decoded in one of the shared picture slots."""
+    async def decode() -> list[dict]:
+        async with media_slots("fast"):
+            return await _process_image(data)
+
+    return (await asyncio.shield(decode()))[0]
+
+
 # Seconds poppler may take for one step (reading the page count, rendering one page range).
 _PDF_TIMEOUT_SECONDS = 30
+# Longest side of an A4 page. Every page is rendered as if it had this size: the page size is
+# written in the file, and a tiny file can ask for a page of many square metres.
+_PDF_PAGE_INCHES = 11.7
 
 
 def _render_pdf(data: bytes, cfg: object) -> tuple[list, bool, int, int]:
@@ -235,7 +250,8 @@ def _render_pdf(data: bytes, cfg: object) -> tuple[list, bool, int, int]:
 
     def render(first: int, last: int) -> list:
         return convert_from_bytes(
-            data, dpi=dpi, fmt="jpeg", first_page=first, last_page=last, timeout=_PDF_TIMEOUT_SECONDS
+            data, dpi=dpi, fmt="jpeg", first_page=first, last_page=last, timeout=_PDF_TIMEOUT_SECONDS,
+            size=round(dpi * _PDF_PAGE_INCHES),
         )
 
     if total_pages <= max_p:
@@ -450,9 +466,15 @@ def shorten_middle(text: str, limit: int) -> str:
     return f"{text[:head]}\n[... {len(text) - limit} characters left out ...]\n{text[-tail:] if tail else ''}"
 
 
+_TURN_MARKER = re.compile(r"</?(?:som|eom)>", re.IGNORECASE)
+
+
 def strip_turn_markers(text: str) -> str:
-    """Removes the markers that frame a message in the history, so quoted text cannot fake a turn."""
-    return text.replace("<som>", "").replace("<eom>", "")
+    """Removes the markers that frame a message in the history, so quoted text cannot fake a turn.
+
+    A space takes their place: without it, the text around a removed marker could form a new one.
+    """
+    return _TURN_MARKER.sub(" ", text)
 
 
 async def _process_text(data: bytes, filename: str) -> list[dict]:
@@ -570,9 +592,14 @@ async def process_attachment(attachment: "discord.Attachment", hint: str | None 
     """
     if not attachment_config.enabled:
         return []
+    # Shielded: when the reply is cancelled the worker thread keeps running, so the slot must stay taken.
+    return await asyncio.shield(_process_attachment(attachment, hint))
 
+
+async def _process_attachment(attachment: "discord.Attachment", hint: str | None) -> list[dict]:
+    """The work of :func:`process_attachment`; only a few files are held in memory at a time."""
     content_type = attachment.content_type or ""
-    filename = attachment.filename
+    filename = strip_turn_markers(attachment.filename)
 
     max_bytes: int = attachment_config.max_download_bytes
     attachment_size = getattr(attachment, "size", None)
@@ -590,13 +617,19 @@ async def process_attachment(attachment: "discord.Attachment", hint: str | None 
             content_type = "text/plain"
         for kind in ATTACHMENT_KINDS:
             if kind.matches(content_type, filename) and kind.settings().enabled:
-                data = await _download(attachment.url)
-                if kind.name == "video":
-                    return await kind.process(data, filename, hint)
-                return await kind.process(data, filename)
+                # PDF files and videos can take long; pictures do not wait for them.
+                async with media_slots("slow" if kind.name in ("pdf", "video") else "fast"):
+                    data = await _download(attachment.url)
+                    if kind.name == "video":
+                        return await kind.process(data, filename, hint)
+                    return await kind.process(data, filename)
 
         return [{"type": "text", "text": f"[Attachment: {filename} (unsupported type: {content_type})]"}]
 
+    except FileTooLargeError as e:
+        # Not marked as a processing failure: the result is cached, trying again cannot help.
+        log.warning(f"Attachment refused: {filename}: {e}")
+        return [{"type": "text", "text": f"[Attachment too large: {filename}]"}]
     except Exception as e:
         try:
             from function import func
@@ -613,10 +646,7 @@ _PICTURE_STICKER_FORMATS = (1, 2, 4)
 
 def _decode_sticker(data: bytes, max_dimension: int) -> Image.Image:
     """The first frame of a sticker on white (transparent areas would otherwise turn black)."""
-    img = Image.open(io.BytesIO(data)).convert("RGBA")
-    canvas = Image.new("RGB", img.size, (255, 255, 255))
-    canvas.paste(img, mask=img.getchannel("A"))
-    return _resize_if_needed(canvas, max_dimension)
+    return _resize_if_needed(flatten_picture(open_picture(data, max_dimension)), max_dimension)
 
 
 async def process_sticker(sticker: Any) -> list[dict]:
@@ -637,8 +667,12 @@ async def process_sticker(sticker: Any) -> list[dict]:
     if getattr(fmt, "value", fmt) not in _PICTURE_STICKER_FORMATS:
         return [label]
     try:
-        data = await _download(sticker.url)
-        img = await asyncio.to_thread(_decode_sticker, data, attachment_config.image.max_dimension)
+        async with media_slots("fast"):
+            data = await _download(sticker.url)
+            img = await asyncio.to_thread(_decode_sticker, data, attachment_config.image.max_dimension)
+    except FileTooLargeError as e:
+        log.warning(f"Sticker refused: {name}: {e}")
+        return [label]
     except Exception as e:
         log.warning(f"Sticker processing failed for {name}: {e}")
         return [{"type": "text", "text": f"{PROCESSING_FAILED_PREFIX}: sticker {name}]"}]

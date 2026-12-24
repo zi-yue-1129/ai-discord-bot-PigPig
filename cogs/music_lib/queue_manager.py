@@ -14,6 +14,8 @@ class PlayMode(Enum):
 
 class QueueManager:
     MAX_QUEUE_SIZE = 50
+    # Playlist songs waiting behind the queue.
+    MAX_BUFFERED_SONGS = 1000
     
     def __init__(self, bot=None):
         self.bot = bot
@@ -61,13 +63,20 @@ class QueueManager:
             self.guild_playlists[guild_id] = []
         self.guild_finished.pop(guild_id, None)
 
-    def set_playlist(self, guild_id: int, video_infos: List[Dict[str, Any]]):
-        """Set the server's playlist."""
-        self.guild_playlists[guild_id] = video_infos
+    def set_playlist(self, guild_id: int, video_infos: List[Dict[str, Any]]) -> None:
+        """Sets the buffered playlist, including when restoring an old session."""
+        self.guild_playlists[guild_id] = video_infos[:self.MAX_BUFFERED_SONGS]
 
-    def extend_playlist(self, guild_id: int, video_infos: List[Dict[str, Any]]) -> None:
-        """Appends songs to the buffered playlist instead of replacing what is still buffered."""
-        self.guild_playlists.setdefault(guild_id, []).extend(video_infos)
+    def extend_playlist(self, guild_id: int, video_infos: List[Dict[str, Any]]) -> int:
+        """Appends songs to the buffered playlist instead of replacing what is still buffered.
+
+        Returns:
+            How many songs fit (at most ``MAX_BUFFERED_SONGS`` are buffered).
+        """
+        buffered = self.guild_playlists.setdefault(guild_id, [])
+        accepted = video_infos[:max(0, self.MAX_BUFFERED_SONGS - len(buffered))]
+        buffered.extend(accepted)
+        return len(accepted)
 
     async def get_next_playlist_songs(self, guild_id: int, count: int = 1, youtube_manager=None, folder: Optional[str] = None, interaction=None) -> List[Dict[str, Any]]:
         """Get the next song from the playlist."""
@@ -352,11 +361,13 @@ class QueueManager:
         video_id = item.get('video_id')
         existing = next((song for song in q._queue if song.get('video_id') == video_id), None)
         if existing is not None:
-            # A request for a song that is already queued (for example one the bot recommended)
-            # makes it the requester's song and plays it next.
+            # A request for a song the bot recommended makes it the requester's song and plays it next.
             logger.info(f"Song '{item.get('title')}' already exists in the queue, moving it to the front.")
             if existing.get('file_path') and not item.get('file_path'):
                 item['file_path'] = existing['file_path']
+            if existing.get('added_by') != self.bot.user.id:
+                # Another person's request stays theirs, whoever moves it.
+                item.update({key: existing[key] for key in ('added_by', 'requester', 'user_avatar') if key in existing})
             q._queue.remove(existing)
             q._queue.appendleft(item)
             return True

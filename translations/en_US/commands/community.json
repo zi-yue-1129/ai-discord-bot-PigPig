@@ -10,7 +10,6 @@
         "on": "on",
         "off": "off",
         "not_set": "not set",
-        "host_timezone": "the bot's time zone",
         "status": "**Community settings**\nAnnouncement channel: {announce}\nTime zone: {timezone}\nWelcome: {welcome} (channel: {welcome_channel}, farewell: {farewell})\nBirthdays: {birthday} (at {hour}:00, role: {role})\nAnniversaries: {anniversary}\nAchievement announcements: {achievements}\nWeekly recap: {weekly} ({weekly_day} {weekly_hour}:00, channel: {weekly_channel})\nWhat everyone is playing: {playing} (at least {playing_min} players, channel: {playing_channel})\nList events in Discord's event list: {events}\nHall of fame: {quotes} ({quotes_threshold} ⭐, channel: {quotes_channel})",
         "channel_set": "Community announcements will be posted in {channel}.",
         "invalid_timezone": "`{name}` is not a time zone I know. Use a name like `Asia/Taipei` or `Europe/London`.",

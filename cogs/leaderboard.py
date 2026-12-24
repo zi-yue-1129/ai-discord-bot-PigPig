@@ -494,7 +494,7 @@ class LeaderboardCog(commands.Cog):
         for achievement in self.achievements:
             description = self.achievement_description(guild_id, achievement)
             if achievement.id in unlocked:
-                when = datetime.fromtimestamp(unlocked[achievement.id], timezone.utc).strftime("%Y-%m-%d")
+                when = datetime.fromtimestamp(unlocked[achievement.id], self._local_now(guild_id).tzinfo).strftime("%Y-%m-%d")
                 lines.append(f"✅ {self._label(guild_id, achievement)} — {description} ({when})")
             else:
                 lines.append(f"🔒 {self._label(guild_id, achievement)} — {description}")

@@ -176,7 +176,7 @@ class GuildSettings:
     Attributes:
         guild_id: The guild.
         announce_channel_id: Default channel for announcements (welcome, birthdays, recaps).
-        timezone: IANA time zone name for daily jobs; None uses the bot's default.
+        timezone: IANA zone for the guild clock; None uses the owner default (Asia/Taipei unless configured).
         welcome_enabled: Whether new members are welcomed.
         welcome_channel_id: Where welcomes go; None means the announcement channel.
         welcome_note: What the admin wants every welcome to point out (rules channel etc.).
@@ -823,10 +823,27 @@ class CommunityStore:
                 (message_id,),
             )
 
-    def delete_quote(self, message_id: int) -> None:
-        """Forgets a quote (its message is gone, or its author opted out)."""
+    def take_down_quote(self, message_id: int, forget: bool) -> None:
+        """Takes a quote down but remembers its hall post until ``finish_take_down``.
+
+        With ``forget`` (its message is gone, or its author opted out) the quote is then deleted;
+        otherwise it stays on record like after ``remove_quote``.
+        """
         with self._session() as connection:
-            connection.execute("DELETE FROM quotes WHERE message_id = ?", (message_id,))
+            connection.execute("UPDATE quotes SET removed = ? WHERE message_id = ?", (2 if forget else 1, message_id))
+
+    def finish_take_down(self, message_id: int) -> None:
+        """Lets go of the hall post of a quote that was taken down, once that post is deleted."""
+        with self._session() as connection:
+            connection.execute("DELETE FROM quotes WHERE message_id = ? AND removed = 2", (message_id,))
+            connection.execute(
+                "UPDATE quotes SET hall_channel_id = NULL, hall_message_id = NULL WHERE message_id = ? AND removed = 1",
+                (message_id,),
+            )
+
+    def read_unfinished_take_downs(self) -> List[Quote]:
+        """Quotes of every server that were taken down but whose hall post may still be up."""
+        return self._read_quotes("removed = 2 OR (removed = 1 AND hall_message_id IS NOT NULL)", ())
 
     def count_quotes_since(self, guild_id: int, since: float) -> int:
         with self._reader() as connection:

@@ -15,6 +15,8 @@ from pathlib import Path
 
 import discord
 from addons.logging import get_logger
+from dashboard.services.atomic_json import write_json_atomic
+from dashboard.services.guild_config import migrate_server_modules, validate_guild_config
 
 from .exceptions import (
     SystemPromptError,
@@ -1284,44 +1286,51 @@ class SystemPromptManager:
             return False
     
     def _load_guild_config(self, guild_id: str) -> Dict[str, Any]:
-        """載入伺服器配置"""
+        """Load the guild configuration, preserving damaged files for repair."""
         config_file = self.data_dir / f"{guild_id}.json"
-        
-        if config_file.exists():
-            try:
-                with open(config_file, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except Exception as e:
-                asyncio.create_task(func.report_error(e, f"Error loading guild config {guild_id}"))
-                self.logger.error(f"載入伺服器配置失敗 {guild_id}: {e}")
-                return self._get_default_config()
-        else:
+        try:
+            with config_file.open(encoding="utf-8") as f:
+                config = json.load(f)
+            validate_guild_config(config)
+            migrate_server_modules(config)
+            return config
+        except FileNotFoundError:
             return self._get_default_config()
+        except (OSError, ValueError) as exc:
+            self.logger.error(f"Failed to load guild configuration {guild_id}", exc_info=True)
+            raise ConfigurationError("The guild configuration is unreadable", str(config_file)) from exc
     
     def _save_guild_config(self, guild_id: str, config: Dict[str, Any]) -> None:
-        """保存伺服器配置"""
+        """Save the guild configuration atomically."""
         config_file = self.data_dir / f"{guild_id}.json"
         
         try:
-            with open(config_file, 'w', encoding='utf-8') as f:
-                json.dump(config, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            lang_manager = self.bot.get_cog("LanguageManager") if hasattr(self.bot, 'get_cog') else None
-            asyncio.create_task(func.report_error(e, f"Error saving guild config {guild_id}"))
-            self.logger.error(f"保存伺服器配置失敗 {guild_id}: {e}")
-            
-            error_message = f"無法保存配置: {str(e)}"
+            validate_guild_config(config)
+            write_json_atomic(config_file, config)
+        except Exception as exc:
+            self.logger.error(f"Failed to save guild configuration {guild_id}", exc_info=True)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                # Synchronous callers still receive the configuration error and the local log.
+                self.logger.debug("No event loop for reporting a guild configuration error")
+            else:
+                loop.create_task(func.report_error(exc, f"Error saving guild config {guild_id}"))
+
+            lang_manager = self.bot.get_cog("LanguageManager") if hasattr(self.bot, "get_cog") else None
+            error_message = f"Unable to save configuration: {exc}"
             if lang_manager and guild_id:
                 try:
                     error_message = lang_manager.translate(
                         guild_id,
                         "commands", "system_prompt",
                         "errors", "operation_failed"
-                    ).format(error=str(e))
+                    ).format(error=str(exc))
                 except Exception:
-                    pass
-        
-            raise ConfigurationError(error_message, str(config_file))
+                    # Retain the original error message if translation itself fails.
+                    self.logger.error("Failed to translate guild configuration error", exc_info=True)
+
+            raise ConfigurationError(error_message, str(config_file)) from exc
     
     def _get_default_config(self) -> Dict[str, Any]:
         """取得預設配置"""

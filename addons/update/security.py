@@ -7,9 +7,11 @@
 import os
 import json
 import shutil
+import tempfile
 from addons.logging import get_logger
 import discord
 from datetime import datetime
+from pathlib import Path
 from typing import List, Optional
 from dotenv import load_dotenv
 from function import func
@@ -18,6 +20,59 @@ import asyncio
 # module-level logger
 log = get_logger(server_id="Bot", source=__name__)
 logger = log
+
+# Top-level items that updates and rollbacks must preserve.
+USER_DATA_ITEMS = ("data", "logs", "configs", ".git", ".env")
+
+
+def _remove_path(path: str) -> None:
+    """Remove an existing file, symlink or directory."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def _replace_path(source: str, target: str) -> None:
+    """Replace a path after copying its replacement into a unique sibling directory.
+
+    Args:
+        source: File or directory to copy.
+        target: Destination to replace.
+
+    Raises:
+        OSError: Copying or swapping the item failed.
+    """
+    target = os.path.normpath(target)
+    parent = os.path.dirname(target) or "."
+    os.makedirs(parent, exist_ok=True)
+    work = tempfile.mkdtemp(prefix=f".{os.path.basename(target)}.restore_", dir=parent)
+    staged, previous = os.path.join(work, "new"), os.path.join(work, "old")
+    swapped = False
+    try:
+        if os.path.isdir(source) and not os.path.islink(source):
+            shutil.copytree(source, staged, symlinks=True)
+        else:
+            shutil.copy2(source, staged, follow_symlinks=False)
+
+        if os.path.lexists(target):
+            os.rename(target, previous)
+            try:
+                os.rename(staged, target)
+            except OSError:
+                os.rename(previous, target)
+                raise
+        else:
+            os.rename(staged, target)
+        swapped = True
+    finally:
+        if not swapped and os.path.lexists(previous):
+            log.error("Could not restore the previous item; recovery copy remains at %s", previous)
+        else:
+            try:
+                shutil.rmtree(work)
+            except OSError as error:
+                log.error("Could not clean up replacement directory %s", work, exception=error, exc_info=True)
 
 
 class UpdatePermissionChecker:
@@ -242,15 +297,87 @@ class BackupManager:
             asyncio.create_task(func.report_error(e, f"addons/update/security.py/_backup_directory_safely/{source_dir}"))
             raise
     
-    def rollback_to_backup(self, backup_id: str) -> bool:
-        """
-        回滾到指定備份
-        
+    def add_items_to_backup(
+        self, backup_id: str, items: List[str], new_items: Optional[List[str]] = None
+    ) -> None:
+        """Record all release items before any installation changes.
+
         Args:
-            backup_id: 備份 ID
-            
+            backup_id: Identifier of the existing backup.
+            items: Existing top-level items that will be replaced.
+            new_items: Top-level items absent from the previous installation.
+
+        Raises:
+            OSError: A copy or writing the backup manifest failed.
+            ValueError: An item is unsafe to replace.
+        """
+        backup_path = os.path.join(self.backup_dir, backup_id)
+        info_path = os.path.join(backup_path, "backup_info.json")
+        with open(info_path, 'r', encoding='utf-8') as f:
+            backup_info = json.load(f)
+        
+        for item in items + (new_items or []):
+            if item != os.path.basename(item) or self.is_protected_path(item):
+                raise ValueError(f"Unsafe update item: {item}")
+
+        added = []
+        for item in items:
+            dest_path = os.path.join(backup_path, item)
+            _replace_path(item, dest_path)
+            item_type = "dir" if os.path.isdir(item) and not os.path.islink(item) else "file"
+            added.append(f"{item_type}:{item}")
+
+        backup_info["backed_up_items"] = backup_info.get("backed_up_items", []) + added
+        backup_info["new_items"] = new_items or []
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=backup_path, delete=False
+        ) as manifest:
+            staged_manifest = manifest.name
+            try:
+                json.dump(backup_info, manifest, indent=2, ensure_ascii=False)
+                manifest.flush()
+                os.replace(staged_manifest, info_path)
+            finally:
+                if os.path.exists(staged_manifest):
+                    os.unlink(staged_manifest)
+
+    def is_protected_path(self, item_path: str) -> bool:
+        """Check whether a path may be replaced during an update or rollback.
+
+        Args:
+            item_path: Path relative to the installation.
+
         Returns:
-            回滾是否成功
+            True for user data, backup ancestors or descendants, and paths outside
+            the installation. Both lexical and symlink-resolved paths are checked.
+        """
+        root = Path.cwd()
+        lexical = Path(os.path.abspath(item_path))
+        resolved = lexical.resolve()
+        protected = [root / item for item in USER_DATA_ITEMS]
+        protected.append(Path(os.path.abspath(self.backup_dir)))
+        protected += [path.resolve() for path in protected]
+        for candidate in (lexical, resolved):
+            if not candidate.is_relative_to(root) or candidate == root:
+                return True
+            top = candidate.relative_to(root).parts[0]
+            if top.startswith((".git", ".env")):
+                return True
+            if any(
+                candidate.is_relative_to(path) or path.is_relative_to(candidate)
+                for path in protected
+            ):
+                return True
+        return False
+    
+    def rollback_to_backup(self, backup_id: str) -> bool:
+        """Restore a previous release while preserving protected paths.
+
+        Args:
+            backup_id: Identifier of the backup to restore.
+
+        Returns:
+            True if every eligible release item was restored.
         """
         backup_path = os.path.join(self.backup_dir, backup_id)
         info_path = os.path.join(backup_path, "backup_info.json")
@@ -269,68 +396,46 @@ class BackupManager:
                 backup_info = json.load(f)
             
             backed_up_items = backup_info.get("backed_up_items", [])
+            failed_items = []
             
-            # 執行回滾
             for item in backed_up_items:
-                try:
-                    parts = item.split(":", 1)
-                    if len(parts) != 2:
-                        self.logger.warning(f"備份項目格式錯誤，跳過: {item}")
-                        continue
-                    
-                    item_type, item_path = parts
-                    
-                    # 驗證路徑不為空
-                    if not item_path or not item_path.strip():
-                        self.logger.warning(f"備份項目路徑為空，跳過: {item}")
-                        continue
-                    
-                    source_path = os.path.join(backup_path, item_path)
-                    
-                    if not os.path.exists(source_path):
-                        self.logger.warning(f"備份中的項目不存在，跳過: {item_path}")
-                        continue
-                        
-                except ValueError as e:
-                    self.logger.error(f"解析備份項目時發生錯誤，跳過: {item} - {e}")
-                    asyncio.create_task(func.report_error(e, f"addons/update/security.py/rollback_to_backup/parse/{item}"))
-                    continue
-                
-                # 驗證目標路徑的安全性
+                item_type, separator, item_path = item.partition(":")
                 normalized_item_path = os.path.normpath(item_path)
-                if os.path.isabs(normalized_item_path) or '..' in normalized_item_path:
-                    self.logger.warning(f"不安全的路徑，跳過: {item_path}")
+                if (not separator or item_type not in ("dir", "file") or not item_path.strip()
+                        or os.path.isabs(normalized_item_path) or ".." in Path(normalized_item_path).parts):
+                    failed_items.append(item)
+                    self.logger.error("Invalid backup entry: %s", item)
                     continue
-                
-                # 刪除現有項目
-                if os.path.exists(item_path):
-                    try:
-                        if os.path.isdir(item_path):
-                            shutil.rmtree(item_path)
-                        else:
-                            os.remove(item_path)
-                        self.logger.debug(f"已刪除現有項目: {item_path}")
-                    except Exception as e:
-                        self.logger.error(f"刪除現有項目失敗 {item_path}: {e}")
-                        asyncio.create_task(func.report_error(e, f"addons/update/security.py/rollback_to_backup/delete/{item_path}"))
-                        continue
-                
-                # 恢復備份項目
+
+                if self.is_protected_path(normalized_item_path):
+                    self.logger.debug("Preserving protected path during rollback: %s", item_path)
+                    continue
+
                 try:
-                    if item_type == "dir":
-                        shutil.copytree(source_path, item_path)
-                        self.logger.debug(f"已恢復目錄: {item_path}")
-                    else:
-                        # 確保父目錄存在
-                        parent_dir = os.path.dirname(item_path)
-                        if parent_dir:
-                            os.makedirs(parent_dir, exist_ok=True)
-                        shutil.copy2(source_path, item_path)
-                        self.logger.debug(f"已恢復檔案: {item_path}")
+                    source_path = os.path.join(backup_path, normalized_item_path)
+                    if not os.path.lexists(source_path):
+                        raise FileNotFoundError(f"Missing backup item: {item_path}")
+                    _replace_path(source_path, normalized_item_path)
+                    self.logger.debug("Restored backup item: %s", item_path)
                 except Exception as e:
-                    self.logger.error(f"恢復備份項目失敗 {item_path}: {e}")
-                    asyncio.create_task(func.report_error(e, f"addons/update/security.py/rollback_to_backup/restore/{item_path}"))
+                    # Restoring independent entries is still possible; the overall rollback fails.
+                    failed_items.append(item_path)
+                    self.logger.error("Failed to restore backup item %s", item_path, exception=e, exc_info=True)
+
+            for item_path in backup_info.get("new_items", []):
+                if item_path != os.path.basename(item_path) or self.is_protected_path(item_path):
+                    self.logger.error("Unsafe new release item in backup: %s", item_path)
+                    failed_items.append(item_path)
                     continue
+                try:
+                    _remove_path(item_path)
+                except OSError as error:
+                    failed_items.append(item_path)
+                    self.logger.error("Failed to remove new release item %s", item_path, exception=error, exc_info=True)
+
+            if failed_items:
+                self.logger.error("Incomplete rollback %s: %s", backup_id, failed_items)
+                return False
             
             self.logger.info(f"回滾到備份成功: {backup_id}")
             return True
@@ -487,13 +592,7 @@ class ConfigProtector:
                 source_path = os.path.join(backup_path, config_file)
                 
                 if os.path.exists(source_path):
-                    if os.path.isdir(source_path):
-                        if os.path.exists(config_file):
-                            shutil.rmtree(config_file)
-                        shutil.copytree(source_path, config_file)
-                    else:
-                        os.makedirs(os.path.dirname(config_file), exist_ok=True)
-                        shutil.copy2(source_path, config_file)
+                    _replace_path(source_path, config_file)
             
             return True
             
@@ -510,15 +609,8 @@ class ConfigProtector:
             驗證是否通過
         """
         try:
-            # 檢查關鍵配置檔案是否存在
-            critical_files = ["settings.json", ".env"]
-            
-            for file_path in critical_files:
-                if not os.path.exists(file_path):
-                    self.logger.error(f"關鍵配置檔案不存在: {file_path}")
-                    return False
-            
-            # 驗證 JSON 檔案格式
+            # settings.json 已不再使用，Docker 也沒有 .env（改用環境變數），
+            # 因此不檢查檔案是否存在，只驗證存在的 JSON 檔案格式
             json_files = ["settings.json", "data/update_config.json"]
             
             for file_path in json_files:

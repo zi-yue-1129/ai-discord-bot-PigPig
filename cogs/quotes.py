@@ -19,6 +19,7 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -32,6 +33,7 @@ from function import func
 from .community import COMMUNITY_DB_PATH
 from .community_lib.limits import CommunityLimits
 from .community_lib.store import CommunityStore, GuildSettings, Quote
+from .community_lib.text import cut
 from .language_manager import LanguageManager
 
 STAR = "⭐"
@@ -50,6 +52,10 @@ RANDOM_COOLDOWN_SECONDS = 10
 MAX_PENDING_GUESS_ASKS = 5
 # Quotes tried before giving up, when some turn out to be deleted or no longer public.
 LOAD_ATTEMPTS = 5
+# How often hall posts that could not be deleted are tried again.
+TAKE_DOWN_RETRY_SECONDS = 600
+# What a Discord call raises when it is refused, or when the network drops.
+_DISCORD_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
 _USER_OR_ROLE_MENTION = re.compile(r"<@[!&]?\d+>")
 
 
@@ -110,14 +116,22 @@ class QuotesCog(commands.Cog):
         self._rounds: Set[asyncio.Task] = set()
         # Stops running rounds when the cog is unloaded.
         self._closing = asyncio.Event()
+        self._retrying: Optional[asyncio.Task] = None
 
     async def cog_load(self) -> None:
         self.lang_manager = LanguageManager.get_instance(self.bot)
+        self._retrying = asyncio.create_task(self._run_retries())
 
     async def cog_unload(self) -> None:
         self._closing.set()
         for view in list(self._guess_asks.values()):
             view.stop()
+        if self._retrying is not None:
+            self._retrying.cancel()
+            self._retrying = None
+
+    def _lock(self, guild_id: int) -> asyncio.Lock:
+        return self._locks.setdefault(guild_id, asyncio.Lock())
 
     def _t(self, guild_id: Any, key: str, **kwargs: Any) -> str:
         if self.lang_manager is None:
@@ -154,7 +168,7 @@ class QuotesCog(commands.Cog):
         try:
             return await channel.fetch_message(quote.message_id)
         except discord.NotFound:
-            await self._forget(guild, quote)
+            await self._on_deleted(guild.id, [quote.message_id])
         except discord.HTTPException:
             self.logger.warning(f"quotes: could not read message {quote.message_id}", exc_info=True)
         return None
@@ -167,7 +181,7 @@ class QuotesCog(commands.Cog):
         if payload.member is not None and payload.member.bot:
             return
         try:
-            async with self._locks.setdefault(payload.guild_id, asyncio.Lock()):
+            async with self._lock(payload.guild_id):
                 await self._consider(payload.guild_id, payload.channel_id, payload.message_id)
         except Exception as error:
             self.logger.error("quotes: handling a star failed", exc_info=True)
@@ -180,7 +194,11 @@ class QuotesCog(commands.Cog):
         if settings is None or guild is None or channel_id == settings.quotes_channel_id:
             return
         channel = guild.get_channel_or_thread(channel_id)
-        if not is_public(channel) or await self._find(message_id) is not None:
+        if not is_public(channel):
+            return
+        known = await self._find(message_id)
+        # A quote that never reached the hall (posting failed) is posted with a later star.
+        if known is not None and (known.removed or known.hall_message_id is not None or settings.quotes_channel_id is None):
             return
         try:
             message = await channel.fetch_message(message_id)
@@ -199,13 +217,13 @@ class QuotesCog(commands.Cog):
         if fans < settings.quotes_threshold:
             return
         now = self._now()
-        if self.store.count_quotes_since(guild_id, now - 86400) >= self.limits.quotes_max_per_day:
+        if known is None and self.store.count_quotes_since(guild_id, now - 86400) >= self.limits.quotes_max_per_day:
             return
         hidden = await self._hidden(guild_id)
         settings = await self._settings(guild_id)
         if hidden is None or author.id in hidden or settings is None or not is_public(channel):
             return
-        if not self.store.add_quote(guild_id, message_id, channel_id, author.id, now):
+        if known is None and not self.store.add_quote(guild_id, message_id, channel_id, author.id, now):
             return
         await self._post_to_hall(guild, settings, message)
 
@@ -215,7 +233,7 @@ class QuotesCog(commands.Cog):
             return
         try:
             posted = await hall.send(embed=self.embed(guild.id, message), allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException:
+        except _DISCORD_ERRORS:
             self.logger.warning(f"quotes: could not post in channel {hall.id}", exc_info=True)
             return
         self.store.set_quote_hall(message.id, hall.id, posted.id)
@@ -228,7 +246,7 @@ class QuotesCog(commands.Cog):
         return None
 
     def embed(self, guild_id: int, message: Any) -> discord.Embed:
-        text = message.content[:QUOTE_CHARS]
+        text = cut(message.content, QUOTE_CHARS)
         embed = discord.Embed(description=text or None, colour=discord.Colour.gold(), timestamp=message.created_at)
         avatar = getattr(message.author, "display_avatar", None)
         embed.set_author(name=message.author.display_name[:256], icon_url=getattr(avatar, "url", None))
@@ -239,35 +257,70 @@ class QuotesCog(commands.Cog):
         return embed
 
     # ------------------------------------------------------------ keeping in step
-    async def _delete_hall_post(self, guild: Any, quote: Quote) -> None:
+    async def _delete_hall_post(self, guild: Any, quote: Quote) -> bool:
+        """Deletes the quote's post in the hall; False when it may still be up."""
+        if getattr(guild, "unavailable", False):
+            return False  # its channels are not known during an outage
         hall = guild.get_channel(quote.hall_channel_id) if quote.hall_channel_id else None
         if hall is None or quote.hall_message_id is None:
-            return
+            return True
         try:
             await hall.get_partial_message(quote.hall_message_id).delete()
         except discord.NotFound:
             pass
-        except discord.HTTPException:
+        except _DISCORD_ERRORS:
             self.logger.warning(f"quotes: could not delete hall post {quote.hall_message_id}", exc_info=True)
+            return False
+        return True
 
-    async def _forget(self, guild: Any, quote: Quote) -> None:
-        self.store.delete_quote(quote.message_id)
-        await self._delete_hall_post(guild, quote)
+    async def _finish_take_down(self, guild: Any, quote: Quote) -> None:
+        """Deletes the hall post of a quote already taken down; if that fails it is tried again later."""
+        if await self._delete_hall_post(guild, quote):
+            self.store.finish_take_down(quote.message_id)
+
+    async def _retry_take_downs(self) -> None:
+        try:
+            quotes = await asyncio.to_thread(self.store.read_unfinished_take_downs)
+        except sqlite3.Error:
+            return
+        for quote in quotes:
+            guild = self.bot.get_guild(quote.guild_id)
+            if guild is not None:
+                await self._finish_take_down(guild, quote)
+
+    async def _run_retries(self) -> None:
+        # Before the bot is ready every hall channel would look deleted.
+        await self.bot.wait_until_ready()
+        while not self._closing.is_set():
+            try:
+                await self._retry_take_downs()
+            except Exception as error:
+                self.logger.error("quotes: retrying take-downs failed", exc_info=True)
+                await func.report_error(error, "quotes: retrying take-downs")
+            try:
+                await asyncio.wait_for(self._closing.wait(), timeout=TAKE_DOWN_RETRY_SECONDS)
+            except asyncio.TimeoutError:
+                pass
 
     async def _on_deleted(self, guild_id: Optional[int], message_ids: List[int]) -> None:
         guild = self.bot.get_guild(guild_id) if guild_id is not None else None
         if guild is None:
             return
-        try:
-            quotes = await asyncio.to_thread(self.store.read_quotes_of_messages, guild_id, message_ids)
-        except sqlite3.Error:
-            return
-        for quote in quotes:
-            if quote.message_id in message_ids:
-                await self._forget(guild, quote)
-            else:
-                # A moderator deleted the hall post: the quote is taken down and stays down.
-                self.store.remove_quote(quote.message_id)
+        # Behind the lock: a quote being posted right now is only found once its hall post is known.
+        async with self._lock(guild_id):
+            try:
+                quotes = await asyncio.to_thread(self.store.read_quotes_of_messages, guild_id, message_ids)
+            except sqlite3.Error:
+                return
+            gone = [quote for quote in quotes if quote.message_id in message_ids]
+            for quote in quotes:
+                if quote in gone:
+                    self.store.take_down_quote(quote.message_id, forget=True)
+                else:
+                    # A moderator deleted the hall post: the quote is taken down and stays down.
+                    self.store.remove_quote(quote.message_id)
+        for quote in gone:
+            await self._finish_take_down(guild, quote)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
@@ -300,13 +353,16 @@ class QuotesCog(commands.Cog):
         guild = self.bot.get_guild(guild_id)
         if guild is None:
             return
-        try:
-            quotes = await asyncio.to_thread(self.store.read_quotes, guild_id)
-        except sqlite3.Error:
-            return
+        async with self._lock(guild_id):
+            try:
+                quotes = await asyncio.to_thread(self.store.read_quotes, guild_id)
+            except sqlite3.Error:
+                return
+            quotes = [quote for quote in quotes if quote.author_id == user_id]
+            for quote in quotes:
+                self.store.take_down_quote(quote.message_id, forget=True)
         for quote in quotes:
-            if quote.author_id == user_id:
-                await self._forget(guild, quote)
+            await self._finish_take_down(guild, quote)
 
     # ------------------------------------------------------------ commands
     async def _pick(
@@ -484,7 +540,7 @@ class QuotesCog(commands.Cog):
         quote, message = picked
         self._last_round[channel.id] = self._now()
         # A mention in the text could give the author away (or name someone as a hint).
-        text = _USER_OR_ROLE_MENTION.sub("@…", message.content)[:GUESS_CHARS]
+        text = cut(_USER_OR_ROLE_MENTION.sub("@…", message.content), GUESS_CHARS)
         embed = discord.Embed(
             title=self._t(guild_id, "guess_title"), description=f">>> {text}", colour=discord.Colour.blurple()
         )
@@ -532,8 +588,9 @@ class QuotesCog(commands.Cog):
         quote = None
         if ids:
             try:
-                found = await asyncio.to_thread(self.store.read_quotes_of_messages, guild_id, [int(ids[-1])])
-            except sqlite3.Error:
+                async with self._lock(guild_id):
+                    found = await asyncio.to_thread(self.store.read_quotes_of_messages, guild_id, [int(ids[-1])])
+            except (sqlite3.Error, OverflowError):  # OverflowError: a number too large to be an id
                 found = []
             quote = found[0] if found else None
         if quote is None:
@@ -545,8 +602,8 @@ class QuotesCog(commands.Cog):
             if not getattr(permissions, "manage_messages", False):
                 await interaction.followup.send(self._t(guild_id, "not_yours"), ephemeral=True)
                 return
-        self.store.remove_quote(quote.message_id)
-        await self._delete_hall_post(interaction.guild, quote)
+        self.store.take_down_quote(quote.message_id, forget=False)
+        await self._finish_take_down(interaction.guild, quote)
         await interaction.followup.send(self._t(guild_id, "removed"), ephemeral=True)
 
 

@@ -432,8 +432,9 @@ class StoryDB:
     def get_story_instance(self, channel_id: int) -> Optional[StoryInstance]:
         """Retrieves a story instance by channel ID."""
         with self._get_connection() as db:
+            # Unquoted, current_date and current_time are SQLite keywords: today's real date and time.
             cursor = db.execute(
-                "SELECT channel_id, guild_id, world_name, is_active, current_date, current_time, current_location, active_character_ids, current_state, event_log, narration_enabled, message_counter, summaries, outlines FROM instances WHERE channel_id = ?",
+                'SELECT channel_id, guild_id, world_name, is_active, "current_date", "current_time", current_location, active_character_ids, current_state, event_log, narration_enabled, message_counter, summaries, outlines FROM instances WHERE channel_id = ?',
                 (channel_id,),
             )
             row = cursor.fetchone()
@@ -493,6 +494,12 @@ class StoryDB:
                     description=row['description'],
                 )
             return None
+
+    def delete_relationships_for_story(self, story_id: int) -> None:
+        """Forgets the relationships of a channel's story, before another one starts there."""
+        with self._get_connection() as db:
+            db.execute("DELETE FROM player_relationships WHERE story_id = ?", (story_id,))
+            db.commit()
 
     def get_relationships_for_story(self, story_id: int) -> List[PlayerRelationship]:
         """Retrieves all relationships for a given story instance."""

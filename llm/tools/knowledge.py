@@ -11,9 +11,43 @@ from langchain_core.tools import BaseTool
 
 import discord
 from function import func
+from addons.confirm import ask_member, member_text
 from addons.logging import get_logger
+from addons.visibility import current_member
 
 logger = get_logger(server_id="Bot", source="llm.tools.knowledge")
+
+# The same permission /knowledge save and /knowledge clear need.
+_NOT_ADMIN = (
+    "Refused: only a server administrator can change shared knowledge. "
+    "Mention this only if the user asked for the change."
+)
+_ASKED = (
+    "Posted the change with a Confirm button. Nothing changes until the administrator who asked presses it; "
+    "tell them so."
+)
+
+
+def _is_admin(member: Any) -> bool:
+    return bool(getattr(getattr(member, "guild_permissions", None), "administrator", False))
+
+
+async def _ask_admin(runtime: Any, question: str, change: Any, details: str = "") -> str:
+    """Posts a Confirm button for ``change`` when the asker is an administrator; it runs when they press it."""
+    message = runtime.message
+    guild = getattr(message, "guild", None)
+    if guild is None or not _is_admin(message.author):
+        return _NOT_ADMIN
+
+    async def on_confirm() -> str:
+        # Checked again: they may have lost the permission while the question was open.
+        if not _is_admin(await current_member(guild, message.author.id)):
+            return member_text(runtime.bot, str(guild.id), "no_permission")
+        return await change()
+
+    await ask_member(runtime.bot, message, question, on_confirm, details)
+    return _ASKED
+
 
 class UpdateKnowledgeInput(BaseModel):
     """Input for updating knowledge."""
@@ -26,7 +60,7 @@ class UpdateKnowledgeInput(BaseModel):
 class UpdateGuildKnowledgeTool(BaseTool):
     """Tool to update knowledge shared across the entire server."""
     name: str = "update_guild_knowledge"
-    description: str = "Record or update facts, memes, or culture for the ENTIRE SERVER. Use when information affects everyone in the guild."
+    description: str = "Record or update facts, memes, or culture for the ENTIRE SERVER. Use when information affects everyone in the guild. Server administrators only: they are asked to confirm with a button first."
     args_schema: Type[BaseModel] = UpdateKnowledgeInput
     runtime: Optional[Any] = None
 
@@ -49,14 +83,13 @@ class UpdateGuildKnowledgeTool(BaseTool):
             return "Error: UserDataCog not loaded."
 
         try:
-            result = await cog._save_knowledge_data(
+            return await _ask_admin(self.runtime, "update_guild", lambda: cog._save_knowledge_data(
                 target_type="guild",
                 target_id=str(guild.id),
                 content=new_information,
                 category=category,
                 context=self.runtime.message
-            )
-            return result
+            ), new_information)
         except Exception as e:
             logger.error(f"update_guild_knowledge tool failed: {e}")
             return f"Error updating guild knowledge: {str(e)}"
@@ -64,7 +97,7 @@ class UpdateGuildKnowledgeTool(BaseTool):
 class UpdateChannelKnowledgeTool(BaseTool):
     """Tool to update knowledge specific to the current channel."""
     name: str = "update_channel_knowledge"
-    description: str = "Record or update facts, rules, or culture for the CURRENT CHANNEL only. Use for channel-specific nicknames or local context."
+    description: str = "Record or update facts, rules, or culture for the CURRENT CHANNEL only. Use for channel-specific nicknames or local context. Server administrators only: they are asked to confirm with a button first."
     args_schema: Type[BaseModel] = UpdateKnowledgeInput
     runtime: Optional[Any] = None
 
@@ -84,14 +117,13 @@ class UpdateChannelKnowledgeTool(BaseTool):
             return "Error: UserDataCog not loaded."
 
         try:
-            result = await cog._save_knowledge_data(
+            return await _ask_admin(self.runtime, "update_channel", lambda: cog._save_knowledge_data(
                 target_type="channel",
                 target_id=str(channel.id),
                 content=new_information,
                 category=category,
                 context=self.runtime.message
-            )
-            return result
+            ), new_information)
         except Exception as e:
             logger.error(f"update_channel_knowledge tool failed: {e}")
             return f"Error updating channel knowledge: {str(e)}"
@@ -103,7 +135,7 @@ class ClearKnowledgeInput(BaseModel):
 class ClearGuildKnowledgeTool(BaseTool):
     """Tool to clear all knowledge shared across the entire server."""
     name: str = "clear_guild_knowledge"
-    description: str = "Clear all recorded facts, memes, or culture for the ENTIRE SERVER. Use only when explicitly asked to forget server knowledge."
+    description: str = "Clear all recorded facts, memes, or culture for the ENTIRE SERVER. Use only when explicitly asked to forget server knowledge. Server administrators only: they are asked to confirm with a button first."
     args_schema: Type[BaseModel] = ClearKnowledgeInput
     runtime: Optional[Any] = None
 
@@ -126,11 +158,10 @@ class ClearGuildKnowledgeTool(BaseTool):
             return "Error: UserDataCog not loaded."
 
         try:
-            result = await cog._clear_knowledge_data(
+            return await _ask_admin(self.runtime, "clear_guild", lambda: cog._clear_knowledge_data(
                 target_type="guild",
                 target_id=str(guild.id),
-            )
-            return result
+            ))
         except Exception as e:
             from addons.logging import get_logger
             local_logger = get_logger(server_id=str(guild.id), source="llm.tools.knowledge")
@@ -140,7 +171,7 @@ class ClearGuildKnowledgeTool(BaseTool):
 class ClearChannelKnowledgeTool(BaseTool):
     """Tool to clear knowledge specific to the current channel."""
     name: str = "clear_channel_knowledge"
-    description: str = "Clear all recorded facts, rules, or culture for the CURRENT CHANNEL only. Use only when explicitly asked to forget channel knowledge."
+    description: str = "Clear all recorded facts, rules, or culture for the CURRENT CHANNEL only. Use only when explicitly asked to forget channel knowledge. Server administrators only: they are asked to confirm with a button first."
     args_schema: Type[BaseModel] = ClearKnowledgeInput
     runtime: Optional[Any] = None
 
@@ -161,11 +192,10 @@ class ClearChannelKnowledgeTool(BaseTool):
             return "Error: UserDataCog not loaded."
 
         try:
-            result = await cog._clear_knowledge_data(
+            return await _ask_admin(self.runtime, "clear_channel", lambda: cog._clear_knowledge_data(
                 target_type="channel",
                 target_id=str(channel.id),
-            )
-            return result
+            ))
         except Exception as e:
             from addons.logging import get_logger
             guild_id = str(guild.id) if guild else "Bot"

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from addons.logging import get_logger
+from dashboard.services.atomic_json import write_json_atomic
 
 log = get_logger(source=__name__, server_id="system")
 
@@ -118,16 +119,16 @@ class SystemPromptDataValidator:
                         log.info("修復：添加缺少的 updated_at 時間戳")
                     
                     # 保存修復後的配置
-                    with open(config_file, 'w', encoding='utf-8') as f:
-                        json.dump(config, f, ensure_ascii=False, indent=2)
+                    write_json_atomic(config_file, config)
                     
                     log.info("數據修復完成")
                     return True
             
             return False
             
-        except Exception as e:
-            log.error(f"修復數據時發生錯誤: {e}")
+        except Exception:
+            # Return an explicit failure to the repair caller; the atomic writer preserves the old file.
+            log.error("Failed to repair system prompt configuration", exc_info=True)
             return False
     
     def get_module_comparison(self, guild_id: str, channel_id: str, 

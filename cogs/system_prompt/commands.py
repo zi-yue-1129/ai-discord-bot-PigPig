@@ -7,7 +7,7 @@
 import discord
 from discord.ext import commands
 from discord import app_commands
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Awaitable, Callable
 import asyncio
 import functools
 from addons.logging import get_logger
@@ -23,17 +23,17 @@ from function import func
 import asyncio
 
 
-def handle_system_prompt_error(func):
-    """系統提示錯誤處理裝飾器"""
-    @functools.wraps(func)
-    async def wrapper(*args: Any, **kwargs: Any):
+def handle_system_prompt_error(command: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    """Wrap a system prompt command with localized error reporting."""
+    @functools.wraps(command)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
         interaction = args[1] if len(args) > 1 else kwargs.get('interaction')
         # 取得語言管理器
         lang_manager = interaction.client.get_cog("LanguageManager")
         guild_id = str(interaction.guild.id) if interaction.guild else "system"
         
         try:
-            return await func(*args, **kwargs)
+            return await command(*args, **kwargs)
         except PermissionError as e:
             error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "permission_denied") if lang_manager else "權限不足"
             full_message = f"❌ {error_msg}" if not str(e) else f"❌ {error_msg}: {str(e)}"
@@ -43,16 +43,16 @@ def handle_system_prompt_error(func):
             else:
                 await interaction.followup.send(full_message, ephemeral=True)
         except ValidationError as e:
-            error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "validation_failed") if lang_manager else "驗證失敗"
-            full_message = f"❌ {error_msg}: {str(e)}"
+            error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "validation_failed", error=str(e)) if lang_manager else f"驗證失敗: {e}"
+            full_message = f"❌ {error_msg}"
             
             if not interaction.response.is_done():
                 await interaction.response.send_message(full_message, ephemeral=True)
             else:
                 await interaction.followup.send(full_message, ephemeral=True)
         except SystemPromptError as e:
-            error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "operation_failed") if lang_manager else "操作失敗"
-            full_message = f"❌ {error_msg}: {str(e)}"
+            error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "operation_failed", error=str(e)) if lang_manager else f"操作失敗: {e}"
+            full_message = f"❌ {error_msg}"
             
             if not interaction.response.is_done():
                 await interaction.response.send_message(full_message, ephemeral=True)

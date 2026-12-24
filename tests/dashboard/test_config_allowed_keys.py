@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import AsyncIterator
 
 import pytest
 import yaml
@@ -46,6 +48,10 @@ class _JsonRequest:
     async def json(self) -> dict:
         """Returns the body the dashboard page would have sent."""
         return self._body
+
+    async def stream(self) -> AsyncIterator[bytes]:
+        """Yield the JSON body through the same interface as a FastAPI request."""
+        yield json.dumps(self._body).encode("utf-8")
 
 
 @pytest.mark.asyncio

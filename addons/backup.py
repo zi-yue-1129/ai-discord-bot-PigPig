@@ -8,11 +8,12 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 import httpx
 
 from addons.logging import get_logger
+from cogs.community_lib.dates import configured_timezone
 
 log = get_logger(server_id="Bot", source=__name__)
 
@@ -97,13 +98,21 @@ def _backup_name(path: Path) -> str:
 
 
 def _copy_database(source: Path, destination: Path) -> None:
-    """Takes a consistent copy of a database that may be in use."""
+    """Takes a consistent copy of a database that may be in use and checks that it is readable.
+
+    Raises:
+        sqlite3.Error: The copy failed, or the database is damaged.
+    """
     destination.parent.mkdir(parents=True, exist_ok=True)
     src = sqlite3.connect(f"{source.resolve().as_uri()}?mode=rw", uri=True, timeout=30.0)
     try:
         dst = sqlite3.connect(str(destination))
         try:
             src.backup(dst)
+            # Damaged pages are copied without an error.
+            problem = dst.execute("PRAGMA quick_check(1)").fetchone()[0]
+            if problem != "ok":
+                raise sqlite3.DatabaseError(f"the database is damaged: {problem}")
         finally:
             dst.close()
     finally:
@@ -149,29 +158,38 @@ def _finished_backups(root: Path) -> List[Path]:
     return sorted(p for p in root.iterdir() if p.is_dir() and _STAMP.match(p.name) and (p / _MANIFEST).is_file())
 
 
-def _has_snapshot(backup: Path) -> bool:
-    try:
-        return bool(json.loads((backup / _MANIFEST).read_text(encoding="utf-8")).get("qdrant"))
-    except (OSError, ValueError):
-        return False
+def _contents(backup: Path) -> Set[str]:
+    """Read a backup's inventory, raising if it cannot be trusted."""
+    manifest = json.loads((backup / _MANIFEST).read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("databases"), list):
+        raise ValueError(f"Invalid backup manifest: {backup}")
+    databases = manifest["databases"]
+    if any(not isinstance(database, str) for database in databases):
+        raise ValueError(f"Invalid database inventory: {backup}")
+    return set(databases) | ({"qdrant"} if manifest.get("qdrant") else set())
 
 
 def rotate(root: Path, keep: int) -> List[str]:
     """Deletes backups beyond the newest ``keep``.
 
-    The newest backup holding a Qdrant snapshot is kept even when older than that, so a
-    Qdrant that stays down cannot rotate away the last good copy of the memories.
+    The newest backup holding a given database or the Qdrant snapshot is kept even when older
+    than that, so a database that stays damaged or missing, or a Qdrant that stays down,
+    cannot rotate away the last good copy.
 
     Returns:
         The names of the deleted backups.
     """
     backups = _finished_backups(root)
-    last_snapshot = next((b for b in reversed(backups) if _has_snapshot(b)), None)
+    # Validate every inventory before deleting any backup.
+    inventory = {backup: _contents(backup) for backup in backups}
     removed = []
-    for backup in backups[:-keep]:
-        if backup != last_snapshot:
+    seen: Set[str] = set()
+    for age, backup in enumerate(reversed(backups)):
+        contents = inventory[backup]
+        if age >= keep and contents <= seen:
             shutil.rmtree(backup)
             removed.append(backup.name)
+        seen |= contents
     return removed
 
 
@@ -195,7 +213,7 @@ def create_backup(
         data_dir: Where the databases live.
         extra_databases: Configured database paths that may be outside ``data_dir``.
         qdrant: The collection to snapshot, or None to skip it.
-        now: Name of the backup; only tests pass it.
+        now: Time to use for the backup name, in the owner time zone.
         client: HTTP client for Qdrant; only tests pass it.
 
     Returns:
@@ -220,10 +238,22 @@ def create_backup(
     if free < needed * 1.1:
         raise OSError(f"Not enough space for a backup: {needed} bytes needed, {free} free")
 
-    name = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    name = (now or datetime.now(configured_timezone())).strftime("%Y%m%d_%H%M%S")
+    expected = {_backup_name(Path(path)) for path in extra_databases if path}
+    inventory_errors = []
+    for backup in previous:
+        try:
+            expected.update(_contents(backup) - {"qdrant"})
+        except (OSError, ValueError) as error:
+            # New copies can still be made, but rotation must wait until the inventory is repaired.
+            inventory_errors.append(f"{backup.name}: could not read backup manifest: {error}")
+    missing = expected - {_backup_name(database) for database in databases}
     work = root / f"{name}.partial"
     work.mkdir()
-    manifest: Dict[str, Any] = {"name": name, "databases": [], "qdrant": None, "errors": []}
+    manifest: Dict[str, Any] = {"name": name, "databases": [], "qdrant": None, "errors": list(inventory_errors)}
+    manifest["errors"].extend(
+        f"{database}: expected database is missing, empty or invalid" for database in sorted(missing)
+    )
     try:
         for database in databases:
             inside = _backup_name(database)
@@ -247,5 +277,6 @@ def create_backup(
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    rotate(root, config.keep)
+    if not inventory_errors:
+        rotate(root, config.keep)
     return manifest
