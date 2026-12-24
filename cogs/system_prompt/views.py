@@ -406,39 +406,11 @@ class EditModeSelectionView(LocalizedView):
                 await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
 
-    async def _handle_direct_edit(self, interaction: discord.Interaction):
-        """處理直接編輯提示"""
-        existing_content = ""
-        guild_id_str = str(self.guild.id)
-
-        config = self.manager._load_guild_config(guild_id_str)
-        system_prompts = config.get('system_prompts', {})
-
-        if self.scope == "channel" and self.target_channel:
-            channels = system_prompts.get('channels', {})
-            channel_id_str = str(self.target_channel.id)
-            if channel_id_str in channels:
-                existing_content = channels[channel_id_str].get('prompt', '')
-        else: # server scope
-            server_level = system_prompts.get('server_level', {})
-            existing_content = server_level.get('prompt', '')
-
-        # 如果沒有現有內容，取得當前有效提示作為預設值（但保留變數占位符）
-        if not existing_content:
-            try:
-                # 從有效提示中取得內容，但需要保留變數占位符
-                effective_prompt_data = self.manager.get_effective_prompt(
-                    str(self.target_channel.id) if self.scope == "channel" and self.target_channel else "",
-                    guild_id_str
-                )
-                if effective_prompt_data and effective_prompt_data.get('source') in ['yaml']:
-                    # 只有當來源是 YAML 時才顯示，因為這樣可以保留變數格式
-                    existing_content = effective_prompt_data.get('prompt', '')
-                    # 將已替換的變數還原為占位符格式（反向替換）
-                    existing_content = self._restore_variable_placeholders(existing_content, guild_id_str)
-            except Exception as e:
-                self.logger.warning(f"無法取得有效提示作為預設值: {e}")
-
+    async def _handle_direct_edit(self, interaction: discord.Interaction) -> None:
+        """Open the direct editor with the effective editable personality."""
+        guild_id = str(self.guild.id)
+        channel_id = str(self.target_channel.id) if self.scope == "channel" and self.target_channel else None
+        existing_content = self.manager.get_personality_prompt(guild_id, channel_id)
         modal_title = _ti(
             interaction,
             "commands", "system_prompt", "ui", "modals", "system_prompt", "title_edit",
@@ -447,48 +419,13 @@ class EditModeSelectionView(LocalizedView):
         modal = SystemPromptModal(
             title=modal_title,
             initial_value=existing_content,
-            callback_func=lambda i, prompt_content: self._handle_direct_set_callback(i, prompt_content),
-            manager=self.manager, # Pass manager if modal needs it
-            channel_id=str(self.target_channel.id) if self.scope == "channel" and self.target_channel else "",
-            guild_id=guild_id_str,
-            show_default_content=not existing_content
+            callback_func=self._handle_direct_set_callback,
+            manager=self.manager,
+            channel_id=channel_id or "",
+            guild_id=guild_id,
+            show_default_content=False,
         )
         await interaction.response.send_modal(modal)
-    
-    def _restore_variable_placeholders(self, prompt: str, guild_id: str) -> str:
-        """
-        將已替換的變數還原為占位符格式，以便編輯時顯示原始模板
-        
-        Args:
-            prompt: 已替換變數的提示
-            guild_id: 伺服器 ID
-            
-        Returns:
-            還原變數占位符的提示
-        """
-        try:
-            # 獲取當前的變數值
-            variables = self.manager._get_system_variables()
-            
-            # 反向替換：將實際值替換回占位符
-            restored_prompt = prompt
-            for var_name, var_value in variables.items():
-                if str(var_value) in prompt:
-                    # 使用更精確的替換，避免誤替換
-                    if var_name == 'bot_id' and f"<@{var_value}>" in prompt:
-                        restored_prompt = restored_prompt.replace(f"<@{var_value}>", f"<@{{bot_id}}>")
-                    elif var_name == 'bot_owner_id' and f"<@{var_value}>" in prompt:
-                        restored_prompt = restored_prompt.replace(f"<@{var_value}>", f"<@{{bot_owner_id}}>")
-                    else:
-                        # 對於其他變數，使用一般替換
-                        restored_prompt = restored_prompt.replace(str(var_value), f"{{{var_name}}}")
-            
-            self.logger.debug(f"🔄 變數占位符還原完成 - 原長度: {len(prompt)}, 新長度: {len(restored_prompt)}")
-            return restored_prompt
-            
-        except Exception as e:
-            self.logger.warning(f"還原變數占位符時發生錯誤: {e}，返回原始提示")
-            return prompt
 
     async def _handle_module_edit(self, interaction: discord.Interaction):
         """處理模組化編輯"""
@@ -998,21 +935,10 @@ class ModuleSelect(discord.ui.Select):
             selected_module = self.values[0]
             guild_id_str = str(self.guild.id)
 
-            existing_content = ""
-            config = self.manager._load_guild_config(guild_id_str)
-            system_prompts = config.get('system_prompts', {})
+            channel_id = str(self.channel.id) if self.scope == "channel" and self.channel else None
+            overrides = self.manager.get_custom_module_contents(guild_id_str, channel_id)
+            existing_content = overrides.get(selected_module, "")
 
-            if self.scope == "channel" and self.channel:
-                channel_id_str = str(self.channel.id)
-                channels_config = system_prompts.get('channels', {})
-                if channel_id_str in channels_config:
-                    modules_config = channels_config[channel_id_str].get('modules', {})
-                    existing_content = modules_config.get(selected_module, '')
-            else: # server scope
-                server_level_config = system_prompts.get('server_level', {})
-                modules_config = server_level_config.get('modules', {})
-                existing_content = modules_config.get(selected_module, '')
-            
             lang = "zh_TW" # Default
             try:
                 # Simplified language fetching, assuming bot is on interaction.client
@@ -1074,6 +1000,8 @@ class ModuleSelect(discord.ui.Select):
                 existing_modules = server_level_config.get('modules', {})
                 self.logger.info(f"伺服器現有模組: {list(existing_modules.keys())}")
 
+            existing_modules = {name: value for name, value in existing_modules.items()
+                                if name in self.manager.get_available_modules()}
             existing_modules[module_name] = content
             prompt_data = {'modules': existing_modules}
             self.logger.info(f"準備保存的模組數據 (更新模組: {module_name})")

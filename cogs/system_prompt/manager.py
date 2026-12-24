@@ -159,7 +159,11 @@ class PromptValidator:
                 guild_id
             )
         
+        from llm.prompting.protected_prompt_manager import ProtectedPromptManager
+
         for module_name, module_content in modules.items():
+            if module_name not in ProtectedPromptManager.CUSTOMIZABLE_MODULES:
+                raise ValidationError("This module is not customizable", module_name)
             if not isinstance(module_content, str):
                 lang_manager = self.bot.get_cog("LanguageManager") if hasattr(self.bot, 'get_cog') else None
                 raise ValidationError(
@@ -240,7 +244,7 @@ class SystemPromptManager:
             config = self._load_guild_config(guild_id)
             system_prompts = config.get('system_prompts', {})
             
-            if not system_prompts.get('enabled', False):
+            if not system_prompts.get('enabled', True):
                 # System prompt functionality disabled, use YAML default
                 return self._get_yaml_prompt(guild_id, message)
             
@@ -248,23 +252,18 @@ class SystemPromptManager:
             base_prompt_data = self._get_yaml_prompt(guild_id, message)
             base_prompt = base_prompt_data.get('prompt', '')
             
-            # Level 2: Apply server-level prompt
-            server_level = system_prompts.get('server_level', {})
-            if server_level:
-                prompt = self._apply_server_overrides(base_prompt, server_level, guild_id)
-                source = 'server'
+            from llm.prompting.protected_prompt_manager import get_protected_prompt_manager
+            protected_manager = get_protected_prompt_manager()
+            custom_modules = protected_manager.resolve_custom_modules(system_prompts, channel_id)
+            if custom_modules:
+                prompt = protected_manager.compose_system_prompt(custom_module_contents=custom_modules)
+                channel_level = system_prompts.get("channels", {}).get(channel_id, {})
+                channel_overrides = protected_manager.resolve_custom_modules({"server_level": channel_level})
+                source = "channel" if channel_overrides else "server"
             else:
                 prompt = base_prompt
-                source = 'yaml'
-            
-            # Level 3: Apply channel-level prompt
-            channels = system_prompts.get('channels', {})
-            channel_config = channels.get(channel_id)
-            
-            if channel_config and channel_config.get('enabled', True):
-                prompt = self._apply_channel_overrides(prompt, channel_config, guild_id)
-                source = 'channel'
-            
+                source = "yaml"
+
             # Apply language localization
             prompt = self._apply_language_localization(prompt, lang, guild_id)
             
@@ -312,191 +311,78 @@ class SystemPromptManager:
             self.logger.error(f"取得頻道 {channel_id} 的原始設定時發生錯誤: {e}")
             return None
     
-    def set_channel_prompt(self, guild_id: str, channel_id: str, 
-                          prompt_data: Dict[str, Any], user_id: str) -> bool:
+    def get_custom_module_contents(
+        self, guild_id: str, channel_id: Optional[str] = None
+    ) -> Dict[str, str]:
+        """Read the latest stored personality overrides for the requested scope.
+
+        The chat path reads the small guild configuration on each reply, so
+        settings saved by either the bot or dashboard take effect immediately.
         """
-        設定頻道系統提示
-        
-        Args:
-            guild_id: 伺服器 ID
-            channel_id: 頻道 ID
-            prompt_data: 提示資料
-            user_id: 操作用戶 ID
-            
-        Returns:
-            是否設定成功
-        """
-        try:
-            self.logger.info(f"🔧 開始設定頻道系統提示 - 伺服器: {guild_id}, 頻道: {channel_id}")
-            self.logger.debug(f"提示數據: {prompt_data}")
-            
-            # 驗證提示內容
-            if 'prompt' in prompt_data:
-                self.validator.validate_prompt_content(prompt_data['prompt'])
-                self.logger.debug("✅ 提示內容驗證通過")
-            
-            if 'modules' in prompt_data:
-                self.validator.validate_modules(prompt_data['modules'])
-                self.logger.debug(f"✅ 模組驗證通過，模組數量: {len(prompt_data['modules'])}")
-            
-            # 載入配置
-            config = self._load_guild_config(guild_id)
-            self.logger.debug(f"✅ 載入配置完成，現有結構: {bool(config.get('system_prompts'))}")
-            
-            # 確保系統提示結構存在
-            if 'system_prompts' not in config:
-                config['system_prompts'] = {
-                    'enabled': True,
-                    'server_level': {},
-                    'channels': {},
-                    'permissions': {}
-                }
-                self.logger.debug("✅ 創建新的 system_prompts 結構")
-            
-            # 設定頻道提示
-            channels = config['system_prompts']['channels']
-            if channel_id not in channels:
-                channels[channel_id] = {}
-                self.logger.debug(f"✅ 創建新的頻道配置: {channel_id}")
-            else:
-                self.logger.debug(f"✅ 使用現有頻道配置: {channel_id}")
-            
-            # 記錄更新前的狀態
-            old_channel_config = channels[channel_id].copy()
-            self.logger.debug(f"更新前頻道配置: {old_channel_config}")
-            
-            # 更新頻道配置
-            channel_config = channels[channel_id]
-            channel_config.update({
-                'enabled': prompt_data.get('enabled', True),
-                'created_by': user_id,
-                'created_at': datetime.now().isoformat(),
-                'updated_by': user_id,
-                'updated_at': datetime.now().isoformat()
-            })
-            
-            # 設定提示內容
-            if 'prompt' in prompt_data:
-                channel_config['prompt'] = prompt_data['prompt']
-                self.logger.debug(f"✅ 設定提示內容，長度: {len(prompt_data['prompt'])}")
-            
-            if 'modules' in prompt_data:
-                channel_config['modules'] = prompt_data['modules']
-                self.logger.info(f"✅ 設定模組: {list(prompt_data['modules'].keys())}")
-                for module_name, module_content in prompt_data['modules'].items():
-                    content_preview = module_content[:50] + "..." if len(module_content) > 50 else module_content
-                    self.logger.debug(f"  - {module_name}: {content_preview}")
-            
-            if 'override_modules' in prompt_data:
-                channel_config['override_modules'] = prompt_data['override_modules']
-                self.logger.debug("✅ 設定覆蓋模組")
-            
-            if 'append_content' in prompt_data:
-                channel_config['append_content'] = prompt_data['append_content']
-                self.logger.debug("✅ 設定追加內容")
-            
-            # 記錄更新後的狀態
-            self.logger.debug(f"更新後頻道配置: {channel_config}")
-            
-            # 保存配置
-            self.logger.info(f"💾 開始保存配置到檔案...")
-            self._save_guild_config(guild_id, config)
-            self.logger.info(f"✅ 配置保存完成")
-            
-            # 立即驗證保存結果
-            verification_config = self._load_guild_config(guild_id)
-            verification_channels = verification_config.get('system_prompts', {}).get('channels', {})
-            if channel_id in verification_channels:
-                verification_channel_config = verification_channels[channel_id]
-                verification_modules = verification_channel_config.get('modules', {})
-                self.logger.info(f"🔍 保存驗證 - 檔案中的模組: {verification_modules}")
-                
-                # 比較模組
-                if 'modules' in prompt_data:
-                    expected_modules = prompt_data['modules']
-                    if verification_modules == expected_modules:
-                        self.logger.info("✅ 保存驗證通過：模組數據一致")
-                    else:
-                        self.logger.warning(f"⚠️ 保存驗證失敗：模組數據不一致")
-                        self.logger.warning(f"期望: {expected_modules}")
-                        self.logger.warning(f"實際: {verification_modules}")
-            else:
-                self.logger.warning(f"⚠️ 保存驗證失敗：找不到頻道 {channel_id} 的配置")
-            
-            # 強制清除所有相關快取（確保即時生效）
-            self.logger.debug(f"🗑️ 強制清除所有快取: {guild_id}:{channel_id}")
-            # 使用同步版本的清除方法，避免異步問題
-            self._legacy_force_clear_all_caches(guild_id, channel_id)
-            
-            self.logger.info(f"✅ 頻道 {channel_id} 系統提示設定成功，操作者: {user_id}")
-            return True
-            
-        except Exception as e:
-            asyncio.create_task(func.report_error(e, "Error setting channel system prompt"))
-            self.logger.error(f"設定頻道系統提示時發生錯誤: {e}")
-            raise SystemPromptError(f"設定失敗: {str(e)}")
-    
-    def set_server_prompt(self, guild_id: str, prompt_data: Dict[str, Any], 
-                         user_id: str) -> bool:
-        """
-        設定伺服器級別系統提示
-        
-        Args:
-            guild_id: 伺服器 ID
-            prompt_data: 提示資料
-            user_id: 操作用戶 ID
-            
-        Returns:
-            是否設定成功
-        """
-        try:
-            # 驗證提示內容
-            if 'prompt' in prompt_data:
-                self.validator.validate_prompt_content(prompt_data['prompt'])
-            
-            if 'modules' in prompt_data:
-                self.validator.validate_modules(prompt_data['modules'])
-            
-            # 載入配置
-            config = self._load_guild_config(guild_id)
-            
-            # 確保系統提示結構存在
-            if 'system_prompts' not in config:
-                config['system_prompts'] = {
-                    'enabled': True,
-                    'server_level': {},
-                    'channels': {},
-                    'permissions': {}
-                }
-            
-            # 設定伺服器級別提示
-            server_level = config['system_prompts']['server_level']
-            server_level.update({
-                'created_by': user_id,
-                'created_at': datetime.now().isoformat(),
-                'updated_by': user_id,
-                'updated_at': datetime.now().isoformat()
-            })
-            
-            # 設定提示內容
-            for key in ['prompt', 'modules', 'language_preference', 'custom_modules']:
-                if key in prompt_data:
-                    server_level[key] = prompt_data[key]
-            
-            # 保存配置
-            self._save_guild_config(guild_id, config)
-            
-            # 清除快取（全面同步）
-            self.clear_cache(guild_id)
-            
-            self.logger.info(f"伺服器 {guild_id} 系統提示設定成功，操作者: {user_id}")
-            return True
-            
-        except Exception as e:
-            asyncio.create_task(func.report_error(e, "Error setting server system prompt"))
-            self.logger.error(f"設定伺服器系統提示時發生錯誤: {e}")
-            raise SystemPromptError(f"設定失敗: {str(e)}")
-    
+        from llm.prompting.protected_prompt_manager import get_protected_prompt_manager
+
+        settings = self._load_guild_config(guild_id).get("system_prompts", {})
+        return get_protected_prompt_manager().resolve_custom_modules(settings, channel_id)
+
+    def get_personality_prompt(self, guild_id: str, channel_id: Optional[str] = None) -> str:
+        """Return only the editable personality at the requested scope."""
+        from llm.prompting.protected_prompt_manager import get_protected_prompt_manager
+
+        return get_protected_prompt_manager().compose_personality(
+            self.get_custom_module_contents(guild_id, channel_id)
+        )
+
+    def _invalidate_saved_prompt_caches(self, guild_id: str) -> None:
+        """Invalidate both cogs' prompt caches after a successful guild save."""
+        self.clear_cache(guild_id)
+        for name in ("SystemPromptManagerCog", "SystemPromptCommands"):
+            manager = getattr(self.bot.get_cog(name), "manager", None)
+            if manager is not None and manager is not self:
+                manager.clear_cache(guild_id)
+
+    def _update_prompt_level(
+        self, level: Dict[str, Any], prompt_data: Dict[str, Any], user_id: str
+    ) -> None:
+        """Validate and apply a direct or modular edit to a stored prompt level."""
+        from dashboard.services.guild_config import replace_direct_prompt
+
+        if "prompt" in prompt_data:
+            self.validator.validate_prompt_content(prompt_data["prompt"])
+            replace_direct_prompt(level, prompt_data["prompt"])
+        if "modules" in prompt_data:
+            self.validator.validate_modules(prompt_data["modules"])
+        timestamp = datetime.now().isoformat()
+        level.setdefault("created_by", user_id)
+        level.setdefault("created_at", timestamp)
+        level.update(updated_by=user_id, updated_at=timestamp)
+        for key in ("modules", "enabled", "override_modules", "append_content", "language_preference", "custom_modules"):
+            if key in prompt_data:
+                level[key] = prompt_data[key]
+
+    def set_channel_prompt(self, guild_id: str, channel_id: str,
+                           prompt_data: Dict[str, Any], user_id: str) -> bool:
+        """Persist a channel personality edit and invalidate affected caches."""
+        config = self._load_guild_config(guild_id)
+        settings = config.setdefault("system_prompts", {"enabled": True})
+        channel = settings.setdefault("channels", {}).setdefault(channel_id, {})
+        self._update_prompt_level(channel, {"enabled": True, **prompt_data}, user_id)
+        self._save_guild_config(guild_id, config)
+        self._invalidate_saved_prompt_caches(guild_id)
+        self.logger.info(f"Saved channel personality for guild {guild_id}, channel {channel_id}")
+        return True
+
+    def set_server_prompt(self, guild_id: str, prompt_data: Dict[str, Any],
+                          user_id: str) -> bool:
+        """Persist a server personality edit and invalidate affected caches."""
+        config = self._load_guild_config(guild_id)
+        settings = config.setdefault("system_prompts", {"enabled": True})
+        level = settings.setdefault("server_level", {})
+        self._update_prompt_level(level, prompt_data, user_id)
+        self._save_guild_config(guild_id, config)
+        self._invalidate_saved_prompt_caches(guild_id)
+        self.logger.info(f"Saved server personality for guild {guild_id}")
+        return True
+
     def remove_channel_prompt(self, guild_id: str, channel_id: str) -> bool:
         """
         移除頻道系統提示
@@ -670,28 +556,12 @@ class SystemPromptManager:
             raise SystemPromptError(f"複製失敗: {str(e)}")
     
     def get_available_modules(self) -> List[str]:
-        """取得可覆蓋的 YAML 模組列表"""
-        try:
-            if self._prompt_manager:
-                # 從 YAML 提示管理器取得模組列表
-                return self._prompt_manager.get_available_modules()
-            else:
-                # 預設模組列表（基於 YAML 配置）
-                return [
-                    'base',
-                    'personality',
-                    'answering_principles',
-                    'language',
-                    'professionalism',
-                    'interaction',
-                    'formatting',
-                    'professional_personality'
-                ]
-        except Exception as e:
-            asyncio.create_task(func.report_error(e, "Error getting available modules"))
-            self.logger.error(f"取得可用模組列表時發生錯誤: {e}")
-            return []
-    
+        """Return the editable base personality module names."""
+        from llm.prompting.protected_prompt_manager import get_protected_prompt_manager
+
+        manager = get_protected_prompt_manager()
+        return [name for name in manager.base_config if name in manager.CUSTOMIZABLE_MODULES]
+
     def get_default_module_content(self, module_name: str) -> str:
         """
         獲取指定模組的預設內容
@@ -798,31 +668,7 @@ class SystemPromptManager:
         """
         try:
             if for_editing:
-                # 編輯模式：返回原始配置中的提示（保留變數占位符）
-                config = self._load_guild_config(guild_id)
-                system_prompts = config.get('system_prompts', {})
-                
-                # 優先檢查頻道特定提示
-                if channel_id:
-                    channels = system_prompts.get('channels', {})
-                    if channel_id in channels and 'prompt' in channels[channel_id]:
-                        return channels[channel_id]['prompt']
-                
-                # 檢查伺服器級別提示
-                server_level = system_prompts.get('server_level', {})
-                if 'prompt' in server_level:
-                    return server_level['prompt']
-                
-                # 如果沒有自定義提示，從 YAML 提示取得原始內容
-                if self._prompt_manager:
-                    try:
-                        config = self._prompt_manager.loader.load_yaml_config()
-                        default_modules = config.get('composition', {}).get('default_modules', [])
-                        return self._prompt_manager.builder.build_system_prompt(config, default_modules)
-                    except Exception as yaml_error:
-                        self.logger.warning(f"無法取得 YAML 原始提示: {yaml_error}")
-                
-                return ""
+                return self.get_personality_prompt(guild_id, channel_id or None)
             else:
                 # 非編輯模式：返回完全處理後的提示（包含變數替換）
                 prompt_data = self.get_effective_prompt(channel_id, guild_id)
