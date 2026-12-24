@@ -2,9 +2,11 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 import platform
+from collections import Counter
 from datetime import datetime
 from typing import Optional
 from addons.logging import get_logger
+from llm.self_knowledge import collect_commands
 
 # Module-level logger. Use "Bot" as default server_id for module-level events.
 log = get_logger(server_id="Bot", source=__name__)
@@ -171,8 +173,10 @@ class BotInfo(commands.Cog):
 
             # Feature Modules
             cog_list = []
+            # Counts each subcommand, also those of a GroupCog, which get_app_commands() leaves out.
+            slash_counts = Counter(command.cog for command in collect_commands(bot))
             for cog_name, cog in getattr(bot, 'cogs', {}).items():
-                command_count = len([c for c in cog.get_commands()] + [c for c in cog.get_app_commands()])
+                command_count = len(cog.get_commands()) + slash_counts[cog.qualified_name]
                 if command_count > 0:
                     cog_list.append(f"{cog_name}: {command_count} {commands_label}")
 

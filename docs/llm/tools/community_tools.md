@@ -38,7 +38,7 @@ The model never starts a game by itself: `start_server_game` posts an offer that
 
 ### Popular songs
 
-The play log records the player's text channel and the voice channel of each play. A play is counted only when the voice channel is shareable and `@everyone` may connect to it (no overwrite denying Connect), and the text channel is shareable or is the channel the answer goes to, and not when a hidden member asked for it. Plays logged before the channels were recorded are not counted. The opt-out list, the play log and the server settings are read on worker threads without the stores' locks (`CommunityStore.read_settings`, `TasteStore._reader`), so a locked or slow database cannot stall the bot; the opt-out list is read last, so someone who hides while the tool reads is left out. The play log is in WAL mode and chart reads do not take its lock, so a slow read never holds up the player's writes. `/game guess_song` still picks its songs from the whole log.
+The play log records the player's text channel and the voice channel of each play. A play is counted only when the voice channel is shareable and `@everyone` may connect to it (no overwrite denying Connect), and the text channel is shareable or is the channel the answer goes to, and not when a hidden member asked for it. Plays logged before the channels were recorded are not counted. The opt-out list, the play log and the server settings are read on worker threads without the stores' locks (`CommunityStore.read_settings`, `TasteStore._reader`), so a locked or slow database cannot stall the bot; the opt-out list is read last, so someone who hides while the tool reads is left out. The play log is in WAL mode and chart reads do not take its lock, so a slow read never holds up the player's writes. `/game guess_song` picks its songs by the same rule (see [games](../../cogs/games.md)).
 
 ### The recap
 
@@ -46,7 +46,7 @@ Everything in the AI's recap is counted only in shareable channels (everyone can
 
 - Message totals (this week and last week), the most talkative members and the talker, night owl and funniest titles count only shareable channels. Activity in private or NSFW channels is neither counted nor rewarded.
 - Busiest channels leave out hidden members' messages.
-- Nothing about music (song of the week, DJ title): the play log does not record where a song was requested, so plays started from a private channel could not be told apart.
+- Nothing about music (song of the week, DJ title): only the weekly post has them.
 - Words and emojis are only kept per channel, not per member, so they are shown only while nobody on the server is hidden.
 - The quote of the week is the only part that is reused (for 10 minutes per server and period, since finding it fetches messages); its author and channel are checked again on every answer.
 
@@ -56,5 +56,5 @@ Groups are explained in [the tools factory](../tools_factory.md#tool-groups).
 
 ### Known limits (accepted)
 
-- The community database uses SQLite's default rollback journal, so while a worker thread runs the settings or opt-out `SELECT`, a write on the event loop waits for that read to finish. These reads are single small-table lookups (milliseconds), so this is accepted; moving `CommunityStore` to WAL is a store-wide change (backups, `mode=ro` reads) left for its own PR.
+- The community database is in WAL mode, so reads and writes do not wait for each other in SQLite, and reads do not take `CommunityStore`'s lock. Writes still run one at a time: a write on the event loop waits while another write holds the database (up to 10 seconds for each write ahead of it, plus its own 10). Where the file cannot be switched to WAL (some network file systems) the store logs a warning and keeps the rollback journal, where a read can wait for a write for up to 5 seconds; an opt-out list that cannot be read by then counts as unreadable.
 - The opt-out list is read last, but on a worker thread: someone who hides in the moment between that read and the answer going out can still be named once. Closing that gap would mean reading the list on the event loop (blocking), the same trade-off as the last check before posting in #379.

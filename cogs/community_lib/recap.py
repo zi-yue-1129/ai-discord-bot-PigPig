@@ -7,6 +7,8 @@ opted out of rankings are never named, quoted or given a title.
 
 from __future__ import annotations
 
+import asyncio
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -145,8 +147,13 @@ class RecapBuilder:
         cog = self.bot.get_cog("YTMusic") if hasattr(self.bot, "get_cog") else None
         return getattr(cog, "_taste_store", None)
 
-    async def build(self, guild: Any, start: datetime, end: datetime, hidden: Set[int]) -> Optional[Recap]:
-        """Gathers the recap of ``[start, end)``; None when the message stats are unavailable."""
+    async def build(
+        self, guild: Any, start: datetime, end: datetime, hidden: Set[int], here_id: Optional[int] = None
+    ) -> Optional[Recap]:
+        """Gathers the recap of ``[start, end)``; None when the message stats are unavailable.
+
+        ``here_id`` is the channel the recap is read in: songs shown in it count for its readers.
+        """
         collector = getattr(self.bot, "stats_collector", None)
         if collector is None:
             return None
@@ -189,16 +196,35 @@ class RecapBuilder:
             recap.quote = await self._quote(guild, storage, since, until, hidden)
             recap.missing = await self._missing(guild, storage, end, hidden)
 
-        taste = self._taste_store()
-        if taste is not None:
-            for video_id, title, plays, skips in taste.top_played(guild.id, since, until, 5):
-                if plays >= MIN_SONG_PLAYS and (skips or 0) * 2 < plays:
-                    recap.song = (video_id, title, plays)
-                    break
-            dj = _visible(guild, taste.top_requesters(guild.id, since, until, 10), hidden, 1)
-            if dj:
-                recap.titles["dj"] = dj[0]
+        await self._music(guild, recap, hidden, here_id)
         return recap
+
+    async def _music(self, guild: Any, recap: Recap, hidden: Set[int], here_id: Optional[int]) -> None:
+        """Adds the song of the week and the DJ title, counting only plays everyone could hear.
+
+        The rule of the popular songs chart (``public_plays``); neither is given when the play
+        log cannot be read.
+        """
+        taste = self._taste_store()
+        if taste is None:
+            return
+        # Imported here: the AI tools package loads much more than the recap needs.
+        from llm.tools.activity_tools import public_plays, rank_public_plays
+
+        try:
+            rows = await asyncio.to_thread(taste.plays_with_places, guild.id, recap.start.timestamp(), recap.end.timestamp())
+        except Exception:
+            logger.error("recap: could not read the play log", exc_info=True)
+            return
+        for video_id, title, plays, skips in rank_public_plays(rows, guild, hidden, here_id, 5):
+            if plays >= MIN_SONG_PLAYS and skips * 2 < plays:
+                recap.song = (video_id, title, plays)
+                break
+        # Autoplayed songs have no requester.
+        requests = Counter(int(row[2]) for row in public_plays(rows, guild, hidden, here_id) if row[2] is not None)
+        dj = _visible(guild, sorted(requests.items(), key=lambda item: (-item[1], item[0])), hidden, 1)
+        if dj:
+            recap.titles["dj"] = dj[0]
 
     async def _quote(self, guild: Any, storage: Any, since: float, until: float, hidden: Set[int]) -> Optional[Dict[str, Any]]:
         """The most reacted message of the week that is still there, in a channel everyone can read, by a visible member."""

@@ -238,12 +238,21 @@ class FakeStorage:
         ]
 
 
-class FakeTaste:
-    def top_played(self, guild_id: int, since: float, until: float, limit: int) -> list:
-        return [("skipme", "Skipped a lot", 4, 3), ("vid", "Theme Song", 3, 1)]
+def _plays(video_id: str, title: str, requester: Any, count: int, skips: int = 0, text: Any = 500, voice: Any = 500) -> list:
+    """``plays_with_places`` rows of one song."""
+    return [(video_id, title, requester, int(i < skips), text, voice) for i in range(count)]
 
-    def top_requesters(self, guild_id: int, since: float, until: float, limit: int) -> list:
-        return [(99, 8), (12, 3)]
+
+class FakeTaste:
+    def __init__(self) -> None:
+        self.rows = (
+            _plays("skipme", "Skipped a lot", 99, 4, skips=3)
+            + _plays("vid", "Theme Song", 12, 3, skips=1)
+            + _plays("auto", "Autoplayed", None, 1)
+        )
+
+    def plays_with_places(self, guild_id: int, since: float, until: float) -> list:
+        return self.rows
 
 
 @pytest.fixture
@@ -487,3 +496,58 @@ async def test_hidden_members_messages_are_left_out_of_the_channel_counts(cog: C
     recap = await RecapBuilder(cog.bot, cog.limits).build(guild, MONDAY, SUNDAY_EVENING, {13})
 
     assert [count for _channel, count in recap.channels] == [20]  # the 50 hidden messages would show as 70
+
+
+def _music_of(recap: Recap) -> tuple:
+    dj = recap.titles.get("dj")
+    return (recap.song[0] if recap.song else None, dj[0].id if dj else None)
+
+
+@pytest.mark.asyncio
+async def test_music_only_counts_plays_everyone_could_hear(cog: CommunityCog, guild: FakeGuild) -> None:
+    from cogs.community_lib.recap import RecapBuilder
+
+    guild.channels[502] = FakeChannel(502, public=False)
+    cog.bot.get_cog("YTMusic")._taste_store.rows = (
+        _plays("private-text", "A", 10, 9, text=502)
+        + _plays("private-voice", "B", 10, 9, voice=502)
+        + _plays("unrecorded", "C", 10, 9, text=None, voice=None)
+        + _plays("no-text", "D", 10, 9, text=None)
+        + _plays("hidden", "E", 13, 9)
+        + _plays("open", "F", 11, 2)
+    )
+    builder = RecapBuilder(cog.bot, cog.limits)
+
+    assert _music_of(await builder.build(guild, MONDAY, SUNDAY_EVENING, {13})) == ("open", 11)
+    # Posted in the private channel, its readers saw what was shown there.
+    assert _music_of(await builder.build(guild, MONDAY, SUNDAY_EVENING, {13}, 502)) == ("private-text", 10)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_play_log_gives_no_song_and_no_dj(cog: CommunityCog, guild: FakeGuild) -> None:
+    from cogs.community_lib.recap import RecapBuilder
+
+    def broken(*args: Any) -> list:
+        raise OSError("locked")
+
+    cog.bot.get_cog("YTMusic")._taste_store.plays_with_places = broken
+
+    recap = await RecapBuilder(cog.bot, cog.limits).build(guild, MONDAY, SUNDAY_EVENING, set())
+
+    assert _music_of(recap) == (None, None) and recap.total
+
+
+@pytest.mark.asyncio
+async def test_private_plays_count_only_where_the_recap_channel_reads_it(
+    cog: CommunityCog, guild: FakeGuild, store: CommunityStore
+) -> None:
+    guild.channels[502] = FakeChannel(502, public=False)
+    cog.bot.get_cog("YTMusic")._taste_store.rows = _plays("secret", "Secret Song", 11, 3, text=502)
+    settings = store.update_settings(GUILD_ID, weekly_enabled=True, weekly_channel_id=502)
+
+    elsewhere = await cog.post_weekly_recap(guild, settings, MONDAY, SUNDAY_EVENING, preview_channel=guild.channel)
+    there = await cog.post_weekly_recap(guild, settings, MONDAY, SUNDAY_EVENING, preview_channel=guild.channels[502])
+    posted = await cog.post_weekly_recap(guild, settings, MONDAY, SUNDAY_EVENING)
+
+    assert "Secret Song" not in str(elsewhere.to_dict())
+    assert "Secret Song" in str(there.to_dict()) and "Secret Song" in str(posted.to_dict())
