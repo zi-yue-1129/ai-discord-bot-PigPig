@@ -17,6 +17,7 @@ from addons.settings import memory_config, MemoryConfig
 from cogs.memory.interfaces.storage_interface import StorageInterface
 from cogs.memory.interfaces.vector_store_interface import MemoryFragment
 from cogs.memory.services.message_tracker import MessageTracker
+from llm.memory.fragment_time import fragment_time_range
 
 if TYPE_CHECKING:
     from bot import PigPig
@@ -94,8 +95,6 @@ class EpisodicMemoryService(commands.Cog):
         Returns:
             The results as text, followed by a count of the results that were left out.
         """
-        from datetime import datetime
-
         def label(key: str, **kwargs: Any) -> str:
             return self._translate_text(lang_manager, guild_id, "commands", "memory", "search", key, **kwargs)
 
@@ -105,9 +104,10 @@ class EpisodicMemoryService(commands.Cog):
             formatted += label("result_content", content=result.content) + "\n"
             if result.score is not None:
                 formatted += label("result_score", score=f"{result.score:.3f}") + "\n"
-            if result.metadata.get('timestamp'):
-                timestamp = datetime.fromtimestamp(result.metadata['timestamp'])
-                formatted += label("result_time", time=timestamp.strftime('%Y-%m-%d %H:%M:%S')) + "\n"
+            span = fragment_time_range(result.metadata)
+            if span is not None:
+                # A Discord timestamp: shown in the reader's own time zone and language
+                formatted += label("result_time", time=f"<t:{int(span[0])}:F>") + "\n"
             formatted_results.append(formatted)
 
         text = "\n\n".join(formatted_results)
@@ -117,7 +117,7 @@ class EpisodicMemoryService(commands.Cog):
 
     @app_commands.check(lambda interaction: interaction.user.id == tokens.bot_owner_id)
     @app_commands.default_permissions(administrator=True)
-    @app_commands.command(name="force_update_memory", description="Force update this channel's episodic memory.")
+    @app_commands.command(name="force_update_memory", description="Force update this channel's episodic memory.", extras={"restriction": "bot owner only"})
     async def force_update_memory(self, interaction: discord.Interaction):
         """Force update the memory for the current channel. Owner only."""
         try:
@@ -178,7 +178,7 @@ class EpisodicMemoryService(commands.Cog):
 
     @app_commands.check(lambda interaction: interaction.user.id == tokens.bot_owner_id)
     @app_commands.default_permissions(administrator=True)
-    @app_commands.command(name="search_episodic_memory", description="Search episodic memory with vector and keyword queries.")
+    @app_commands.command(name="search_episodic_memory", description="Search episodic memory with vector and keyword queries.", extras={"restriction": "bot owner only"})
     async def search_episodic_memory(
         self,
         interaction: discord.Interaction,

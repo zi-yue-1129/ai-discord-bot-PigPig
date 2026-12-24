@@ -12,7 +12,7 @@ class SafeTyping:
     
     This class ensures that only one typing heart-beat loop is running per channel,
     even if multiple tasks are processing messages for the same channel.
-    It also enforces a minimum interval between trigger_typing() calls and
+    It also enforces a minimum interval between typing indicator sends and
     handles 429 rate limits gracefully.
     """
 
@@ -46,7 +46,7 @@ class SafeTyping:
                         continue
 
                     try:
-                        await self._channel.trigger_typing()
+                        await self._channel.typing()
                         self._last_trigger[channel_id] = time.time()
                     except AttributeError:
                         logger.warning(
@@ -82,7 +82,7 @@ class SafeTyping:
             now = time.time()
             if now - self._last_trigger.get(self._channel_id, 0) >= self._MIN_CALL_DELAY:
                 try:
-                    await self._channel.trigger_typing()
+                    await self._channel.typing()
                     self._last_trigger[self._channel_id] = time.time()
                 except AttributeError:
                     logger.debug(f"Channel {self._channel_id} does not support typing indicator.")

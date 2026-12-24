@@ -286,14 +286,17 @@ class StoryStartModal(StoryTextMixin, discord.ui.Modal):
         self.initial_location.placeholder = self._t("story", "modals", "initial_location_placeholder")
 
     initial_date = discord.ui.TextInput(
+        max_length=100,
         required=False
     )
 
     initial_time = discord.ui.TextInput(
+        max_length=100,
         required=False
     )
 
     initial_location = discord.ui.TextInput(
+        max_length=200,
         required=True,
         style=discord.TextStyle.paragraph
     )

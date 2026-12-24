@@ -51,10 +51,6 @@ def __init__(self, runtime: "OrchestratorRequest"):
 - **Description**: Deletes the bot's most recent message in the channel.
 - **Purpose**: Self-correction, dramatic effects, or "retracting" statements.
 
-#### `dramatic_pause(seconds: int)`
-- **Description**: Pauses the response stream (max 10s) while maintaining the "typing..." indicator.
-- **Purpose**: Comedic timing, suspense, or simulating "thinking."
-
 ## Implementation Details
 
 - **Target Message Resolution**: Uses a smart helper `_get_target_message` to resolve message IDs from the channel history if provided.
@@ -66,9 +62,8 @@ def __init__(self, runtime: "OrchestratorRequest"):
 
 **Dynamic Persona:**
 ```python
-# Change name and pause for effect
+# Change name
 await change_own_nickname("PigPig Investigates")
-await dramatic_pause(3)
 ```
 
 **Reactions:**
@@ -86,4 +81,3 @@ await add_reaction(emoji="✅", message_id="123456789")
 ## Dependencies
 
 - `discord.py`: Core API interaction.
-- `asyncio`: For handling dramatic pauses.

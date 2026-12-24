@@ -45,7 +45,14 @@ A word chain in the channel. The bot posts the first word; each next word has to
 Short clips of songs this server listened to; the first player to type the song's name (or artist) in the text channel wins the round.
 
 - You have to be in a voice channel, and no music may be playing, paused or queued. The bot joins your channel (or moves there if it is idle elsewhere) and leaves afterwards if it joined for the game.
-- Songs come from the server's most played songs in `play_events` (needs at least 3). Each one is looked up again (`resolve_stream`); songs that can no longer be played are skipped.
+- Songs come from the server's most played songs in `play_events` (needs at least 3), counted by the same rule as `get_popular_songs` and `/music top` (`rank_public_plays`), for the readers of the channel the game is started in:
+  - the voice channel must be visible and readable to everyone, joinable by `@everyone` (no role or member overwrite denying Connect) and not NSFW;
+  - the text channel must be readable by everyone and not NSFW (itself or its parent; private threads never are), or be the channel the game is started in;
+  - songs asked for by a member who used `/leaderboard optout` are not counted; when the opt-out list or the play log cannot be read, there is no game;
+  - plays logged without their channels (before 2026-10-26) are not counted. The log keeps 180 days.
+
+  Each song is checked again before its clip is played (a song no longer allowed is left out) and before its answer is posted (the answer is then withheld; points still count).
+- Each one is looked up again (`resolve_stream`); songs that can no longer be played are skipped.
 - A clip plays for 15 seconds from a random point between 20% and 60% of the song (`-ss` seek). Guesses are taken for 30 seconds from the start of the clip.
 - A guess counts when it is close (≥ 0.8 similarity) to a part of the YouTube title: the text around `-`/`|`/`/`, text inside 「」『』《》 or non-tag brackets, and each Chinese or Latin run of those. Tags such as "Official Music Video", "MV", "4K", "Lyrics" are ignored, and Traditional and Simplified Chinese compare alike (OpenCC).
 - The winning guess gets ✅. Other messages in the channel during a round are not answered by the chat AI, except ones that mention the bot.

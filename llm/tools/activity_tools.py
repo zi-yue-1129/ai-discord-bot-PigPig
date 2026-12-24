@@ -10,6 +10,7 @@ list reads no database. Starting a game only posts a Start button that the asker
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
@@ -64,6 +65,20 @@ def _cog(runtime: Any, name: str) -> Any:
     return bot.get_cog(name) if bot is not None and hasattr(bot, "get_cog") else None
 
 
+def _find_member_id(guild: Any, text: str) -> Optional[int]:
+    """The one member a mention, ID or name points to; None when there is none or the name is ambiguous."""
+    text = text.strip()
+    match = re.fullmatch(r"<@!?(\d{1,25})>|(\d{5,25})", text)
+    if match:
+        return int(match.group(1) or match.group(2)) if guild.get_member(int(match.group(1) or match.group(2))) else None
+    folded = text.lstrip("@").casefold()
+    found = {
+        member.id for member in getattr(guild, "members", None) or []
+        if folded and folded in {str(label).casefold() for label in (member.display_name, member.name, getattr(member, "global_name", None)) if label}
+    }
+    return found.pop() if len(found) == 1 else None
+
+
 class GameTools:
     """Starts the server games (/game quiz, chain, guess_song) for the person asking."""
 
@@ -79,11 +94,12 @@ class GameTools:
             return []
 
         async def start_server_game(
-            game: str, rounds: int = 5, homophones: bool = False, days: Optional[int] = None, this_channel: bool = False
+            game: str, rounds: int = 5, homophones: bool = False, days: Optional[int] = None, this_channel: bool = False,
+            topic: str = "", about_member: str = "",
         ) -> str:
             """Offers a game in this channel with the person asking as host, like /game.
 
-            Games: "quiz" (questions about things that happened on this server), "chain" (word
+            Games: "quiz" (questions about things that happened on this server, optionally about a topic or a member), "chain" (word
             chain: each word starts with the last character of the one before) and "guess_song"
             (guess songs the server listened to from short clips; the host must be in a voice
             channel). Only call this when the person asking wants to play one of them. It posts a
@@ -91,10 +107,12 @@ class GameTools:
 
             Args:
                 game: "quiz", "chain" or "guess_song".
-                rounds: Questions or songs, 3 to 10 (not used by "chain").
+                rounds: Quiz questions (3 to 30) or songs (3 to 10). Unused by "chain".
                 homophones: Chain only: also accept a character with the same pronunciation (Chinese).
                 days: Quiz only: only use memories from the last this many days.
                 this_channel: Quiz only: only use memories from this channel.
+                topic: Quiz only: a subject the questions should be about, in the asker's words (e.g. "cooking").
+                about_member: Quiz only: a member the questions should be about (their @mention, ID or name).
 
             Returns:
                 That the Start button is posted, or why the game cannot start.
@@ -102,10 +120,16 @@ class GameTools:
             game = str(game or "").lower().replace(" ", "_")
             if game not in ("quiz", "chain", "guess_song"):
                 return 'game must be "quiz", "chain" or "guess_song".'
+            member_id = None
+            if game == "quiz" and str(about_member or "").strip():
+                member_id = _find_member_id(guild, str(about_member))
+                if member_id is None:
+                    return "The game could not start: " + games._t(guild.id, "topic_member_unavailable")
             try:
                 problem = await games.offer_game(
                     game, guild, message.channel, message.author, int(rounds or 5),
                     homophones=bool(homophones), days=int(days) if days else None, this_channel=bool(this_channel),
+                    topic=str(topic or "") if game == "quiz" else "", member_id=member_id,
                 )
             except (TypeError, ValueError):
                 return "rounds and days must be whole numbers."
@@ -185,6 +209,61 @@ class PlayingTools:
         ]
 
 
+def public_plays(rows: list, guild: Any, hidden: set, here_id: Any) -> list:
+    """The rows of plays everyone could hear, without hidden members' requests.
+
+    Args:
+        rows: ``TasteStore.plays_with_places`` rows.
+        guild: The guild they were played in.
+        hidden: Members whose requests are not counted.
+        here_id: The text channel the answer is read in (it need not be public), or None.
+    """
+    lookup = getattr(guild, "get_channel_or_thread", None) or guild.get_channel
+    places: Dict[int, bool] = {}
+
+    def public(channel_id: Any) -> bool:
+        # Songs logged before the channels were recorded have none and are left out.
+        if channel_id is None:
+            return False
+        if channel_id not in places:
+            places[channel_id] = heard_by_everyone(lookup(int(channel_id)))
+        return places[channel_id]
+
+    found = []
+    for row in rows:
+        _, _, requester_id, _, text_id, voice_id = row
+        # Songs played in a voice channel not everyone can join, or shown in a text channel not
+        # everyone can read (or either one NSFW), are left out.
+        if requester_id is not None and int(requester_id) in hidden:
+            continue
+        if public(voice_id) and ((text_id is not None and text_id == here_id) or public(text_id)):
+            found.append(row)
+    return found
+
+
+def rank_public_plays(rows: list, guild: Any, hidden: set, here_id: Any, limit: int) -> list:
+    """The most played songs among those everyone could hear, without hidden members' requests.
+
+    Args:
+        rows: ``TasteStore.plays_with_places`` rows, newest first.
+        guild: The guild they were played in.
+        hidden: Members whose requests are not counted.
+        here_id: The text channel the answer is read in (it need not be public).
+        limit: How many songs.
+
+    Returns:
+        ``(video_id, title, plays, skips)``, most played first.
+    """
+    counts: Dict[str, List[Any]] = {}
+    for video_id, title, _, skipped, _, _ in public_plays(rows, guild, hidden, here_id):
+        entry = counts.setdefault(video_id, [title, 0, 0])
+        entry[1] += 1
+        entry[2] += int(skipped or 0)
+    # Rows come newest first, so ties go to the song played last.
+    top = sorted(counts.items(), key=lambda item: -item[1][1])[:limit]
+    return [(video_id, title, plays, skips) for video_id, (title, plays, skips) in top]
+
+
 class PopularSongTools:
     """The songs played most on this server, from the music player's play log."""
 
@@ -230,36 +309,12 @@ class PopularSongTools:
             hidden = await asyncio.to_thread(hidden_member_ids, runtime, guild.id)
             if hidden is None:
                 return UNAVAILABLE
-            lookup = getattr(guild, "get_channel_or_thread", None) or guild.get_channel
-            places: Dict[int, bool] = {}
-
-            def public(channel_id: Any) -> bool:
-                # Songs logged before the channels were recorded have none and are left out.
-                if channel_id is None:
-                    return False
-                if channel_id not in places:
-                    places[channel_id] = heard_by_everyone(lookup(int(channel_id)))
-                return places[channel_id]
-
-            counts: Dict[str, List[Any]] = {}
-            for video_id, title, requester_id, skipped, text_id, voice_id in rows:
-                # Hidden members' requests are not counted; neither are songs played in a voice
-                # channel not everyone can join, or shown in a text channel not everyone can read
-                # (or either one NSFW).
-                if requester_id is not None and int(requester_id) in hidden:
-                    continue
-                if not (public(voice_id) and (text_id == here_id or public(text_id))):
-                    continue
-                entry = counts.setdefault(video_id, [title, 0, 0])
-                entry[1] += 1
-                entry[2] += int(skipped or 0)
-            if not counts:
+            top = rank_public_plays(rows, guild, hidden, here_id, limit)
+            if not top:
                 return f"No songs were played for everyone on this server in the last {days} days."
-            # Most plays first; rows come newest first, so ties go to the song played last.
-            top = sorted(counts.items(), key=lambda item: -item[1][1])[:limit]
             lines = [
                 f"{index}. {user_text(title or video_id)} — {plays} plays" + (f", skipped {skips}" if skips else "")
-                for index, (video_id, (title, plays, skips)) in enumerate(top, 1)
+                for index, (video_id, title, plays, skips) in enumerate(top, 1)
             ]
             return f"Most played in the last {days} days:\n" + "\n".join(lines)
 

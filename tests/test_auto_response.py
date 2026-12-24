@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -79,16 +80,20 @@ def test_the_config_is_reread_only_when_the_file_changes(tmp_path: Path) -> None
 # ------------------------------------------------- model check in "relevant"
 
 
-def _relevant_manager(tmp_path: Path, monkeypatch, verdicts: list) -> tuple[ChannelManager, list]:
-    import cogs.channel_manager as cm
+def _relevant_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdicts: list[bool],
+) -> tuple[ChannelManager, list[tuple[str, list[str]]]]:
+    """Patch the module restored by the suite's per-module import isolation."""
+    asked: list[tuple[str, list[str]]] = []
 
-    asked: list = []
-
-    async def fake_judge(orchestrator, bot, message, keywords, history_messages=8):
+    async def fake_judge(
+        orchestrator: Any, bot: Any, message: Any, keywords: list[str], history_messages: int = 8,
+    ) -> bool:
+        """Record relevance model requests and return the next configured verdict."""
         asked.append((message.content, list(keywords)))
         return verdicts.pop(0) if verdicts else False
 
-    monkeypatch.setattr(cm, "judge_relevance", fake_judge)
+    monkeypatch.setitem(ChannelManager.should_auto_respond.__globals__, "judge_relevance", fake_judge)
     bot = SimpleNamespace(user=SimpleNamespace(id=900, name="PigPig"), orchestrator=object())
     manager = ChannelManager(bot)
     manager.data_dir = str(tmp_path)
@@ -212,7 +217,8 @@ async def _judge_with(monkeypatch, lists: dict) -> list:
 
     monkeypatch.setattr(rj, "create_model_instance", lambda name, **kw: _Model(name))
     monkeypatch.setattr(rj, "get_model_circuit_breaker",
-                        lambda: SimpleNamespace(is_available=lambda n: True, record_failure=lambda n, e: None))
+                        lambda: SimpleNamespace(is_available=lambda n: True, record_failure=lambda n, e: None,
+                                                record_success=lambda n: None))
     author = SimpleNamespace(id=7, display_name="Al")
     message = SimpleNamespace(
         content="anyone know asyncio?", author=author,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import base64
 import itertools
 import random
@@ -91,6 +92,7 @@ class FakeInteraction:
         self.edits: List[dict] = []
         self.followups: List[dict] = []
         self.deferred: Optional[dict] = None
+        self.deleted = 0
         self.response = SimpleNamespace(
             send_message=self._send_message, defer=self._defer, edit_message=self._edit_message,
             is_done=lambda: self.deferred is not None,
@@ -109,8 +111,12 @@ class FakeInteraction:
     async def _followup(self, content: Any = None, **kwargs: Any) -> None:
         self.followups.append({"content": content, **kwargs})
 
-    async def edit_original_response(self, **kwargs: Any) -> None:
+    async def edit_original_response(self, **kwargs: Any) -> Any:
         self.edits.append(kwargs)
+        return self.message or SimpleNamespace(id=next(_MESSAGE_IDS))
+
+    async def delete_original_response(self) -> None:
+        self.deleted += 1
 
     async def original_response(self) -> Any:
         return SimpleNamespace(id=next(_MESSAGE_IDS))
@@ -441,7 +447,7 @@ async def test_creating_an_event_checks_the_time_and_limits(store: EventStore) -
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: None if text == "?" else datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: None if text == "?" else datetime.fromtimestamp(NOW + float(text))
 
     for when, expected in (("?", "invalid_time|"), ("-5", "past_time|"), (str(400 * 86400), "too_far|")):
         interaction = FakeInteraction()
@@ -452,7 +458,7 @@ async def test_creating_an_event_checks_the_time_and_limits(store: EventStore) -
         await EventsCog.create.callback(cog, FakeInteraction(), "開黑", "3600", 0, 15)
     interaction = FakeInteraction()
     await EventsCog.create.callback(cog, interaction, "開黑", "3600", 0, 15)
-    assert interaction.sent[0][0] == "user_limit|limit=5"
+    assert interaction.sent[0][0] == "user_limit|limit=5" and interaction.deferred is None
 
     event = store.upcoming(GUILD_ID, NOW)[0]
     assert event.message_id >= 700 and store.roster(event).going == [1]  # the host goes to their own event
@@ -581,7 +587,7 @@ async def test_the_daily_recap_is_posted_once_on_a_new_day(monkeypatch: pytest.M
     )
 
     day = ["2026-10-25"]
-    cog._today = lambda: day[0]
+    cog._today = lambda guild_id: day[0]
     await cog.maybe_post_daily_recap(message)  # first day the story is seen: nothing to recap
     assert channel.sent == []
 
@@ -827,7 +833,7 @@ async def test_no_daily_recap_where_members_cannot_read_the_history(monkeypatch:
         guild=SimpleNamespace(id=GUILD_ID, default_role=SimpleNamespace(id=GUILD_ID)), channel=channel, author=SimpleNamespace(id=5)
     )
     cog.recap_store.set_active_day(500, "2026-10-25")
-    cog._today = lambda: "2026-10-26"
+    cog._today = lambda guild_id: "2026-10-26"
 
     await cog.maybe_post_daily_recap(message)
 
@@ -965,7 +971,7 @@ async def test_a_role_restricted_story_channel_gets_no_public_daily_recap(monkey
     channel.viewer_ids = {1, 5, 6}  # @everyone cannot see it; the Players role can, with history
     message = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID), channel=channel, author=SimpleNamespace(id=5))
     cog.recap_store.set_active_day(500, "2026-10-25")
-    cog._today = lambda: "2026-10-26"
+    cog._today = lambda guild_id: "2026-10-26"
 
     await cog.maybe_post_daily_recap(message)
 
@@ -1165,7 +1171,7 @@ async def test_a_permission_change_during_the_recap_keeps_it_private(monkeypatch
     channel_holder[0] = daily
     message = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID), channel=daily, author=SimpleNamespace(id=5))
     cog.recap_store.set_active_day(500, "2026-10-25")
-    cog._today = lambda: "2026-10-26"
+    cog._today = lambda guild_id: "2026-10-26"
     await cog.maybe_post_daily_recap(message)
     assert daily.sent == []
 
@@ -1397,17 +1403,18 @@ async def test_the_audience_is_decided_after_the_requester_is_looked_up_again(mo
 
 @pytest.mark.asyncio
 async def test_ending_a_story_forgets_its_pending_rolls() -> None:
+    from cogs.story.models import StoryInstance
     from cogs.story.ui import views
 
     saved: list = []
     manager = SimpleNamespace(
         language_manager=FakeLang(), character_db=SimpleNamespace(), interventions={}, bot=SimpleNamespace(),
         dice_results={500: ["left over"], 501: ["elsewhere"]}, dice_generation={},
-        _get_db=lambda guild_id: SimpleNamespace(save_story_instance=saved.append),
+        _get_db=lambda guild_id: SimpleNamespace(save_story_instance=saved.append, get_story_instance=lambda channel_id: None),
     )
     manager.clear_dice_results = lambda channel_id: StoryManager.clear_dice_results(manager, channel_id)
-    instance = SimpleNamespace(
-        guild_id=GUILD_ID, channel_id=500, is_active=True, narration_enabled=True, active_character_ids=[], world_name="w"
+    instance = StoryInstance(
+        channel_id=500, guild_id=GUILD_ID, world_name="w", current_date=None, current_time=None, current_location=""
     )
     view = views.ActiveStoryView(manager=manager, story_instance=instance)
 
@@ -1613,7 +1620,10 @@ async def test_starting_a_story_forgets_the_rolls_made_before_it(monkeypatch: py
     async def edit_original_response(**kwargs: Any) -> None:
         edits.append(kwargs)
 
-    manager._get_db = lambda guild_id: SimpleNamespace(get_world=lambda name: None)  # stops right after the cleanup
+    manager._get_db = lambda guild_id: SimpleNamespace(
+        get_story_instance=lambda channel_id: None,
+        get_world=lambda name: None,
+    )  # Stops right after the cleanup when no story is running.
     interaction = SimpleNamespace(guild_id=GUILD_ID, channel_id=500, edit_original_response=edit_original_response)
     await manager.start_story(interaction, "w", [], True, None, None, "洞窟")
 
@@ -1621,40 +1631,25 @@ async def test_starting_a_story_forgets_the_rolls_made_before_it(monkeypatch: py
 
 
 @pytest.mark.asyncio
-async def test_an_event_whose_message_cannot_be_found_is_taken_back(store: EventStore) -> None:
+async def test_an_event_whose_message_cannot_be_posted_is_taken_back(store: EventStore) -> None:
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: datetime.fromtimestamp(NOW + float(text))
-    interaction = FakeInteraction(user_id=1)
-
-    async def posted(**kwargs: Any) -> Any:
-        return SimpleNamespace(message_id=4242)
-
-    interaction.response.send_message = posted
+    cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
+    interaction = FakeInteraction(user_id=1, message=SimpleNamespace(id=4242))
     await EventsCog.create.callback(cog, interaction, "Valorant 五排", "7200", 0, 15)
     assert store.by_message(4242) is not None
 
     lost = FakeInteraction(user_id=2)
 
-    async def posted_without_id(**kwargs: Any) -> Any:
-        return None
-
-    async def lookup_fails() -> Any:
+    async def edit_fails(**kwargs: Any) -> Any:
         raise discord.HTTPException(SimpleNamespace(status=500, reason="boom"), "boom")
 
-    deleted: list = []
-
-    async def delete_original_response() -> None:
-        deleted.append(True)
-
-    lost.response.send_message = posted_without_id
-    lost.original_response = lookup_fails
-    lost.delete_original_response = delete_original_response
+    lost.edit_original_response = edit_fails
     await EventsCog.create.callback(cog, lost, "Apex", "10800", 0, 15)
     # Its buttons and reminder could never work: the post is removed and the host asked to try again.
     assert [event.title for event in store.upcoming(GUILD_ID, NOW)] == ["Valorant 五排"]
-    assert deleted == [True] and lost.followups[0]["content"] == "post_failed|"
+    assert lost.deleted == 1 and lost.followups == [{"content": "post_failed|", "ephemeral": True}]
 
 
 @pytest.mark.asyncio
@@ -1747,22 +1742,22 @@ async def test_an_announcement_that_cannot_be_removed_loses_its_buttons(store: E
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     interaction = FakeInteraction(user_id=2)
-
-    async def posted_without_id(**kwargs: Any) -> Any:
-        return None
 
     async def fails(*args: Any, **kwargs: Any) -> Any:
         raise discord.HTTPException(SimpleNamespace(status=500, reason="boom"), "boom")
 
-    interaction.response.send_message = posted_without_id
-    interaction.original_response = fails
+    def broken(*args: Any) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
     interaction.delete_original_response = fails
-    await EventsCog.create.callback(cog, interaction, "Apex", "10800", 0, 15)
+    store.set_message = broken
+    with pytest.raises(sqlite3.OperationalError):
+        await EventsCog.create.callback(cog, interaction, "Apex", "10800", 0, 15)
 
     assert store.upcoming(GUILD_ID, NOW) == []
-    assert interaction.edits == [{"content": "post_failed|", "embed": None, "view": None}]
+    assert interaction.edits[-1] == {"content": "post_failed|", "embed": None, "view": None}
 
 
 def test_a_refund_gives_back_exactly_the_failed_use_and_only_once() -> None:
@@ -1800,54 +1795,12 @@ async def test_a_card_whose_reply_cannot_be_acknowledged_is_not_charged() -> Non
     assert limiter.hit("image", 7) == 0
 
 
-@pytest.mark.asyncio
-async def test_a_card_falls_back_to_the_local_model_without_touching_the_channel() -> None:
-    import logging
-
-    from PIL import Image
-
-    from cogs.gen_img import ImageGenerationCog
-
-    image_cog = ImageGenerationCog.__new__(ImageGenerationCog)
-    image_cog.lang_manager = FakeLang()
-    image_cog.logger = logging.getLogger("test_card_fallback")
-    image_cog.conversation_history = {}
-    base_pixels: list = []
-
-    async def gemini_draws_nothing(prompt: str, input_images: Any, history: Any) -> tuple:
-        return None, None
-
-    def local_pipe(prompt: str, image: Any, **kwargs: Any) -> list:
-        base_pixels.append(image.getpixel((0, 0)))
-        return [Image.new("RGB", (8, 8), color="blue")]
-
-    class NoDownloads:
-        def get(self, *args: Any, **kwargs: Any) -> Any:
-            raise AssertionError("the card must not read an image posted in the channel")
-
-    image_cog.generate_with_gemini = gemini_draws_nothing
-    image_cog.pipe = local_pipe
-    image_cog.session = NoDownloads()
-    cog = _story_cog(characters={"c1": _character()}, cogs={"ImageGenerationCog": image_cog}, rate_limiter=None)
-    interaction = FakeInteraction(user_id=7)
-    interaction.channel.last_message = SimpleNamespace(
-        attachments=[SimpleNamespace(filename="someone-elses.png", url="https://cdn.example/x.png")]
-    )
-
-    await StoryManagerCog.card.callback(cog, interaction, "c1")
-
-    assert interaction.followups[0]["embed"].title == "艾莉絲"  # drawn by the local model
-    assert interaction.channel.sent == []  # no "processing" notice in the channel
-    assert base_pixels == [(255, 255, 255)]  # a blank base, not a member's picture
-    assert image_cog.conversation_history == {}  # the card's own history was dropped
-
-
 async def _settle(condition: Any) -> None:
     """Yields to the event loop until ``condition()`` holds, failing instead of hanging."""
     for _ in range(200):
         if condition():
             break
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.01)  # some states are reached on a worker thread
     else:
         raise AssertionError("the awaited state was never reached")
 
@@ -1858,23 +1811,24 @@ async def test_a_press_while_the_event_is_still_being_created_keeps_the_buttons_
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
-    cog.parse_time = lambda text: datetime.fromtimestamp(NOW + float(text))
+    cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     posted = SimpleNamespace(id=next(_MESSAGE_IDS))
-    lookup_may_finish = asyncio.Event()
+    edit_may_finish = asyncio.Event()
 
-    class SlowLookup(FakeInteraction):
-        async def original_response(self) -> Any:
-            await lookup_may_finish.wait()
+    class SlowEdit(FakeInteraction):
+        async def edit_original_response(self, **kwargs: Any) -> Any:
+            self.edits.append(kwargs)
+            await edit_may_finish.wait()
             return posted
 
-    host = SlowLookup()
+    host = SlowEdit()
     creating = asyncio.create_task(EventsCog.create.callback(cog, host, "開黑", "3600", 0, 15))
-    await _settle(lambda: host.sent)
+    await _settle(lambda: host.edits)
     press = FakeInteraction(user_id=3, message=posted)
     pressing = asyncio.create_task(cog.answer(press, GOING))
     await _settle(lambda: press.deferred is not None)
 
-    lookup_may_finish.set()
+    edit_may_finish.set()
     await asyncio.wait_for(asyncio.gather(creating, pressing), timeout=5)
 
     # The press is answered like any other, which refreshes the message with its buttons still on it.
@@ -1908,3 +1862,50 @@ async def test_a_press_on_a_button_of_a_lost_event_removes_the_dead_buttons(stor
 
     assert interaction.followups[0]["content"] == "event_gone|"
     assert interaction.edits == [{"view": None}]
+
+
+def test_wheel_finds_the_language_manager_loaded_after_it() -> None:
+    lang = FakeLang()
+    bot = SimpleNamespace(get_cog=lambda name: lang if name == "LanguageManager" else None)
+    cog = WheelCog(bot)  # cog_load ran before LanguageManager existed: lang_manager is still None
+
+    assert cog.lang_manager is None
+    assert cog._t(1, "title", user="x").startswith("title|")
+    assert cog.lang_manager is lang
+
+
+def test_language_manager_cog_loads_before_the_cogs_that_read_it() -> None:
+    from bot import cog_load_order
+
+    order = cog_load_order(["wheel.py", "events.py", "language_manager.py", "userdata.py"])
+    assert order[0] == "language_manager.py"
+    assert order[1:] == ["events.py", "userdata.py", "wheel.py"]
+
+
+@pytest.mark.asyncio
+async def test_story_recap_day_uses_the_guild_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daily story recaps use the server calendar rather than the host date."""
+    from datetime import date, datetime, timezone, tzinfo
+
+    instant = datetime(2026, 10, 25, 17, tzinfo=timezone.utc)
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> date:
+            """Simulate a host on the UTC calendar."""
+            return instant.date()
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            """Return the instant in the requested zone."""
+            return instant.astimezone(tz)
+
+    cog = _story_cog(_instance())
+    # Collection can re-import modules; patch the globals used by this cog.
+    monkeypatch.setitem(cog._today.__func__.__globals__, "date", FixedDate)
+    monkeypatch.setitem(cog._today.__func__.__globals__, "datetime", FixedDatetime)
+    channel = FakeChannel()
+    message = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID), channel=channel, author=SimpleNamespace(id=5))
+    await cog.maybe_post_daily_recap(message)
+    assert cog.recap_store.last_active_day(channel.id) == "2026-10-26"

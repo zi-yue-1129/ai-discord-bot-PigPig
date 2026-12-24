@@ -25,6 +25,7 @@
         "guild_limit": "This server already has {limit} upcoming events.",
         "none_upcoming": "This server has no upcoming events.",
         "list_line": "#{id} \"{title}\" {when} · {going} going · [open]({link})",
+        "list_line_uncounted": "#{id} \"{title}\" {when} · [open]({link})",
         "post_failed": "The event could not be set up. Please run the command again.",
         "not_found": "I couldn't find that event.",
         "not_yours": "Only the host or someone who can manage events can cancel it.",
@@ -43,6 +44,7 @@
         "hidden_host": "a member",
         "draft_replaced": "Replaced by a newer proposal from the same host; this event was not made.",
         "draft_limit": "This server already has {limit} event proposals waiting for confirmation; try again later.",
+        "ask_move": "{member}, move {title} to {when}?",
         "ask_going": "{member}, sign you up for {title}?",
         "ask_maybe": "{member}, mark you as maybe for {title}?",
         "ask_leave": "{member}, take you off {title}?",
@@ -53,6 +55,12 @@
         "ask_done": "This was already answered.",
         "ask_cancelled": "Cancelled; nothing changed.",
         "ask_expired": "No answer in time; nothing changed.",
-        "ask_replaced": "Replaced by a newer question; nothing changed."
+        "ask_replaced": "Replaced by a newer question; nothing changed.",
+        "native_description": "Sign up with the buttons on the event message: {link}",
+        "cannot_post": "You can't post in this channel, so you can't start an event here.",
+        "not_yours_move": "Only the host or someone with Manage Events can change the time.",
+        "moved_recently": "This event was just moved. You can move it again in 10 minutes.",
+        "rescheduled": "Moved to {when}.",
+        "moved_notice": "📢 \"{title}\" moved to {when}:"
     }
 }

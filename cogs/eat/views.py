@@ -13,8 +13,38 @@ from llm.utils.model_init import create_model_instance
 from llm.model_circuit_breaker import get_model_circuit_breaker
 from llm.utils.send_message import safe_edit_message
 from addons.logging import get_logger
+from addons.rate_limiter import format_wait
 
 logger = get_logger(server_id="Bot", source="eat.views")
+
+class _ExpiringView(discord.ui.View):
+    """A view that greys out its buttons on the message once it stops listening.
+
+    ``message`` is the message the view is on: set by whoever posts it, and on every press.
+    """
+
+    message = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        self.message = interaction.message or self.message
+        return True
+
+    async def on_timeout(self):
+        """Disable all buttons when the View times out."""
+        for child in self.children:
+            child.disabled = True
+        if self.message is None:
+            return
+        try:
+            await self.message.edit(view=self)
+        except discord.HTTPException as e:
+            logger.warning(f"Could not disable the buttons of an expired restaurant card: {e}")
+
+    def hand_over(self, new_view: "_ExpiringView") -> None:
+        """Call once ``new_view`` is on the message: this view must no longer time out and overwrite it."""
+        new_view.message = self.message
+        self.stop()
+
 
 # ──────────────────────────────────────────────
 # DislikeModal
@@ -63,11 +93,39 @@ class DislikeModal(discord.ui.Modal):
         await interaction.followup.send(success_msg, ephemeral=True)
 
 
+class GoTogetherModal(discord.ui.Modal):
+    """Asks when to go, then posts an event others can join."""
+
+    when = discord.ui.TextInput(max_length=50, required=True)
+
+    def __init__(self, restaurant: str, lang_manager=None, guild_id: str = "0"):
+        def text(key: str, default: str, **kwargs) -> str:
+            if not lang_manager:
+                return default.format(**kwargs)
+            return lang_manager.translate(guild_id, "commands", "eat", "views", "together", key, **kwargs)
+
+        super().__init__(title=text("modal_title", "Go together")[:45])
+        self.when.label = text("label", "When?")[:45]
+        self.when.placeholder = text("placeholder", "e.g. tomorrow 19:00, in 2 hours")[:100]
+        self.event_title = text("event_title", "Eat together: {name}", name=restaurant)
+        self.unavailable = text("unavailable", "Events are not available right now.")
+
+    async def on_submit(self, interaction: discord.Interaction):
+        events = interaction.client.get_cog("EventsCog")
+        if events is None:
+            await interaction.response.send_message(self.unavailable, ephemeral=True)
+            return
+        try:
+            await events.create_for_member(interaction, self.event_title, str(self.when.value))
+        except Exception as e:
+            await func.report_error(e, "GoTogetherModal.on_submit")
+
+
 # ──────────────────────────────────────────────
 # EatDetailView (Operations after selecting a restaurant)
 # ──────────────────────────────────────────────
 
-class EatDetailView(discord.ui.View):
+class EatDetailView(_ExpiringView):
     """Interactive View after selecting a single restaurant."""
 
     def __init__(self, result: dict, db: DB, record_id: int, discord_id: str,
@@ -94,6 +152,7 @@ class EatDetailView(discord.ui.View):
             self.menu_button.label = self.lang_manager.translate(self.guild_id, "commands", "eat", "views", "detail", "buttons", "menu")
             self.review_button.label = self.lang_manager.translate(self.guild_id, "commands", "eat", "views", "detail", "buttons", "review")
             self.back_button.label = self.lang_manager.translate(self.guild_id, "commands", "eat", "views", "detail", "buttons", "back")
+            self.together_button.label = self.lang_manager.translate(self.guild_id, "commands", "eat", "views", "together", "button")
 
     @discord.ui.button(label="Map", emoji="🗺️", style=discord.ButtonStyle.secondary, row=0)
     async def map_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -120,6 +179,12 @@ class EatDetailView(discord.ui.View):
         else:
             msg = self.lang_manager.translate(self.guild_id, "commands", "eat", "views", "detail", "responses", "menu_not_found") if self.lang_manager else "Menu image not found"
             await interaction.response.send_message(msg, ephemeral=True)
+
+    def _rate_limited_text(self, wait: float) -> str:
+        seconds = format_wait(wait)
+        if self.lang_manager:
+            return self.lang_manager.translate(self.guild_id, "errors", "rate_limited", retry_after=seconds)
+        return f"⏳ You're going a bit fast. Try again in {seconds}s."
 
     @discord.ui.button(label="AI Review", emoji="🍽️", style=discord.ButtonStyle.primary, row=0)
     async def review_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -150,6 +215,14 @@ class EatDetailView(discord.ui.View):
                 "reviews": self.result.get("reviews", []),
             }, ensure_ascii=False, indent=2)
 
+            limiter = getattr(interaction.client, "rate_limiter", None)
+            use = None
+            if limiter is not None:
+                wait, use = limiter.take("chat", interaction.user.id, interaction.guild_id)
+                if wait:
+                    await interaction.response.send_message(self._rate_limited_text(wait), ephemeral=True)
+                    return
+
             await interaction.response.defer(ephemeral=True)
             message_to_edit = await interaction.followup.send(preparing_msg, ephemeral=True)
 
@@ -158,6 +231,8 @@ class EatDetailView(discord.ui.View):
                 model_priority_list = model_manager.get_model_priority_list("review_model")
             except ValueError as e:
                 await func.report_error(e, "EatDetailView.review_button - no review_model configured")
+                if limiter is not None:
+                    limiter.refund(use)
                 await safe_edit_message(message_to_edit, config_error_msg)
                 return
 
@@ -173,6 +248,12 @@ class EatDetailView(discord.ui.View):
             for current_model in model_priority_list:
                 if not circuit_breaker.is_available(current_model):
                     continue
+                # A fallback is another model call, so it is charged too.
+                if last_exception is not None and limiter is not None:
+                    wait = limiter.hit("chat", interaction.user.id, interaction.guild_id)
+                    if wait:
+                        await safe_edit_message(message_to_edit, self._rate_limited_text(wait))
+                        return
                 try:
                     model_instance = create_model_instance(
                         current_model, guild_id=self.guild_id, max_retries=0,
@@ -195,12 +276,12 @@ class EatDetailView(discord.ui.View):
                             responses += token.content
                             if len(responses) >= buffer_size:
                                 responsesall += responses
-                                await safe_edit_message(message_to_edit, responsesall)
+                                await safe_edit_message(message_to_edit, responsesall[:2000])
                                 responses = ""
                     responsesall += responses
                     responsesall = responsesall.strip()
                     if responsesall:
-                        await safe_edit_message(message_to_edit, responsesall)
+                        await safe_edit_message(message_to_edit, responsesall[:2000])
                         success = True
                         break
                     else:
@@ -216,6 +297,14 @@ class EatDetailView(discord.ui.View):
 
         except Exception as e:
             await func.report_error(e, "EatDetailView.review_button")
+
+    @discord.ui.button(label="Go together", emoji="🙌", style=discord.ButtonStyle.success, row=0)
+    async def together_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        """Invite others to this restaurant with an event they can sign up for."""
+        modal = GoTogetherModal(
+            str(self.result.get("name") or "?")[:60], lang_manager=self.lang_manager, guild_id=self.guild_id
+        )
+        await interaction.response.send_modal(modal)
 
     @discord.ui.button(emoji="👍", style=discord.ButtonStyle.success, row=1)
     async def like_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -257,18 +346,14 @@ class EatDetailView(discord.ui.View):
         )
         embed = browseEmbed(self.browse_results, self.browse_index, lang_manager=self.lang_manager, guild_id=self.guild_id)
         await interaction.response.edit_message(embed=embed, view=view)
-
-    async def on_timeout(self):
-        """Disable all buttons when the View times out."""
-        for child in self.children:
-            child.disabled = True
+        self.hand_over(view)
 
 
 # ──────────────────────────────────────────────
 # EatBrowseView (Main multi-result browsing View)
 # ──────────────────────────────────────────────
 
-class EatBrowseView(discord.ui.View):
+class EatBrowseView(_ExpiringView):
     """Multi-result browsing View, supporting pagination and dropdown selection."""
 
     def __init__(self, results: list, keyword: str, db: DB,
@@ -387,7 +472,7 @@ class EatBrowseView(discord.ui.View):
     @discord.ui.button(label="Previous", emoji="◀️", style=discord.ButtonStyle.secondary, row=1)
     async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         """Go to the previous restaurant result."""
-        self.current_index -= 1
+        self.current_index = max(self.current_index - 1, 0)
         self._rebuild_select()
         self._update_nav_buttons()
         embed = browseEmbed(self.results, self.current_index, lang_manager=self.lang_manager, guild_id=self.guild_id)
@@ -396,7 +481,7 @@ class EatBrowseView(discord.ui.View):
     @discord.ui.button(label="Next", emoji="▶️", style=discord.ButtonStyle.secondary, row=1)
     async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         """Go to the next restaurant result."""
-        self.current_index += 1
+        self.current_index = min(self.current_index + 1, len(self.results) - 1)
         self._rebuild_select()
         self._update_nav_buttons()
         embed = browseEmbed(self.results, self.current_index, lang_manager=self.lang_manager, guild_id=self.guild_id)
@@ -438,9 +523,10 @@ class EatBrowseView(discord.ui.View):
             guild_id=self.guild_id
         )
         await interaction.response.edit_message(embed=embed, view=detail_view)
+        self.hand_over(detail_view)
 
     @discord.ui.button(label="Next Recommendation", emoji="🔄", style=discord.ButtonStyle.primary, row=2)
-    async def regenerate_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def regenerate_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         """Cycle to the next recommended restaurant, performing real-time fetch if needed."""
         if not self.results:
             return
@@ -460,11 +546,13 @@ class EatBrowseView(discord.ui.View):
                 url = target_res.get("maps_url", "")
                 detail = await self.provider.async_fetch_detail(url)
                 if detail:
-                    self.results[self.current_index].update(detail)
-                    self.results[self.current_index]["is_detailed"] = True
-            except Exception as e:
-                logger.error(f"Real-time detail fetch failed: {e}")
-            self._is_fetching = False
+                    target_res.update(detail)
+                    target_res["is_detailed"] = True
+            except Exception:
+                # Keep the original search result usable if enrichment fails.
+                logger.error("Real-time detail fetch failed", exc_info=True)
+            finally:
+                self._is_fetching = False
             self._rebuild_select()
             self._update_nav_buttons()
             embed = browseEmbed(self.results, self.current_index, lang_manager=self.lang_manager, guild_id=self.guild_id)
@@ -474,11 +562,6 @@ class EatBrowseView(discord.ui.View):
             self._update_nav_buttons()
             embed = browseEmbed(self.results, self.current_index, lang_manager=self.lang_manager, guild_id=self.guild_id)
             await interaction.response.edit_message(embed=embed, view=self)
-
-    async def on_timeout(self):
-        """Disable all buttons when the View times out."""
-        for child in self.children:
-            child.disabled = True
 
 
 # Legacy class aliases for backward compatibility

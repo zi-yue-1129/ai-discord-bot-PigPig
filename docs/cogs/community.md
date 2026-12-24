@@ -12,13 +12,13 @@ Messages are written by the model in the bot's own voice (the server's persona).
 |---|---|
 | `/community status` | Shows every setting |
 | `/community channel channel` | Default channel for announcements (otherwise the server's system channel) |
-| `/community timezone [name]` | IANA time zone such as `Asia/Taipei` for daily messages; empty uses the owner's default |
+| `/community timezone [name]` | IANA time zone such as `Asia/Taipei` for reminders, schedules and community features; empty uses the owner's default (Asia/Taipei unless configured) |
 | `/community welcome enabled [channel] [note] [farewell]` | Turns welcomes on or off. `note` is something every welcome should point out (rules channel, intro channel). `farewell` also posts a short line when someone leaves |
 | `/community welcome_test` | Previews the welcome with yourself as the new member (only you see it) |
 | `/community birthdays enabled [hour] [role]` | Celebrates saved birthdays at `hour` (local, default 9). `role` is given for the day and taken back at midnight |
 | `/community anniversaries enabled` | Celebrates members who joined on this day in an earlier year (at the same hour) |
 | `/community weekly enabled [channel] [day] [hour]` | Posts the weekly recap (default Sunday 20:00, local) |
-| `/community weekly_preview` | Shows this week's recap so far, only to you |
+| `/community weekly_preview` | Shows a recap of the past seven days, only to you |
 | `/community playing enabled [channel] [min_players]` | Points out when at least `min_players` members (default 3) play the same game; see [What everyone is playing](#what-everyone-is-playing) |
 | `/community achievements mode` | How unlocked achievements are announced: `off` (default), `reply` (🏆 reaction and a short reply) or `channel` (announcement channel). See [Leaderboards & Achievements](leaderboard.md) |
 
@@ -60,9 +60,9 @@ The birthday role must be one the admin could hand out themselves (Manage Roles 
 
 ## Weekly recap
 
-Once a week, at the configured day and hour, one embed sums up the week (Monday 00:00 to now, server time):
+Once a week, at the configured day and hour, one embed sums up the seven local calendar days ending at the scheduled send time:
 
-- Messages this week, compared with the same span last week
+- Messages in the seven-day interval, compared with the preceding seven days
 - The 3 busiest channels and the 3 most talkative members
 - Top emojis and hot words of the week
 - **Quote of the week**: the most reacted message that still exists, with a jump link
@@ -73,7 +73,9 @@ Once a week, at the configured day and hour, one embed sums up the week (Monday 
 
 Only channels everyone can read (`@everyone` can view the channel and read its history) count toward the busiest channels, hot words, top emojis and the quote of the week; private channels never show up in the recap. Threads count when they are public and in the bot's cache: an archived thread is left out (its words and quotes are dropped, never leaked).
 
-Members who opted out with `/leaderboard optout` are never named, quoted or given a title, and what they wrote is not counted in the totals or in the per-channel counts. Weeks with fewer than `min_messages` messages are skipped. If the bot was down at the scheduled time, the recap is still posted within 24 hours, once (`job_runs`).
+The song of the week and the DJ title follow the rule of `get_popular_songs` for the readers of the channel the recap is posted in: a play counts only when everyone could have heard it in its voice channel and everyone can read its text channel (or it is the recap's channel), and not when a hidden member asked for it. Plays logged without their channels do not count, and when the play log cannot be read there is neither. A preview shown outside the recap's channel does not count the plays only that channel's readers may see.
+
+Members who opted out with `/leaderboard optout` are never named, quoted or given a title, and what they wrote is not counted in the totals or in the per-channel counts. Weeks with fewer than `min_messages` messages are skipped. If the bot was down at the scheduled time, the recap is still posted within 24 hours, once (`job_runs`), using the original scheduled interval.
 
 ## What everyone is playing
 
@@ -91,7 +93,7 @@ Presences are only kept in memory (who plays which game since when); nothing abo
 
 ```yaml
 community:
-  default_timezone: ""        # e.g. "Asia/Taipei"; empty uses this machine's time zone
+  default_timezone: "Asia/Taipei" # Empty also uses Asia/Taipei
   welcome:
     max_ai_per_hour: 20
     burst_threshold: 5
@@ -120,7 +122,7 @@ community:
 
 ## Storage
 
-`data/community.db` (SQLite): `guild_settings`, `birthdays` (per server), `job_runs`, `birthday_roles`, `birthday_declines` (members who turned away proposed birthdays), and for the leaderboard cog `optouts`, `user_achievements`, `achievement_checked`, `titles`, plus `playing_posts` (posts of the last two days, for the cooldown, the daily cap and the button) and `temp_voice_rooms` (rooms the bot opened and still has to delete). Columns added later (such as `achievement_mode`) are added to older files on first use.
+`data/community.db` (SQLite in WAL mode; recent changes can be in `community.db-wal`, so never copy, move or restore the `.db` file by itself while the bot runs, see [Backups](../backup.md)): `guild_settings`, `birthdays` (per server), `job_runs`, `birthday_roles`, `birthday_declines` (members who turned away proposed birthdays), and for the leaderboard cog `optouts`, `user_achievements`, `achievement_checked`, `titles`, plus `playing_posts` (posts of the last two days, for the cooldown, the daily cap and the button) and `temp_voice_rooms` (rooms the bot opened and still has to delete). Columns added later (such as `achievement_mode`) are added to older files on first use.
 
 ## Code
 

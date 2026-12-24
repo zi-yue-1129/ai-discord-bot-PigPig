@@ -3,28 +3,68 @@
 from __future__ import annotations
 
 import calendar
+import sqlite3
 from datetime import date, datetime, timezone, tzinfo
-from typing import Iterable, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from addons.logging import get_logger
 
-def parse_timezone(name: Optional[str]) -> Optional[tzinfo]:
+DEFAULT_TIMEZONE = "Asia/Taipei"
+logger = get_logger(server_id="Bot", source=__name__)
+
+
+def parse_timezone(name: Optional[str]) -> Optional[ZoneInfo]:
     """Returns the time zone called ``name``, or None when it is empty or unknown."""
     if not name:
         return None
     try:
         return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
+    except (ZoneInfoNotFoundError, ValueError, OSError):  # OSError: "Asia" is a folder, not a zone
         return None
 
 
-def local_now(now: datetime, guild_timezone: Optional[str], default_timezone: Optional[str] = None) -> datetime:
-    """Converts an aware ``now`` to a guild's local time.
+def resolve_timezone(
+    guild_timezone: Optional[str], default_timezone: Optional[str] = None,
+) -> ZoneInfo:
+    """Resolve a guild setting, owner default, or the built-in Asia/Taipei zone."""
+    return parse_timezone(guild_timezone) or parse_timezone(default_timezone) or ZoneInfo(DEFAULT_TIMEZONE)
 
-    The guild's own time zone wins, then the bot owner's default, then the host's local time.
+
+def configured_timezone(bot: Any = None, guild_id: Any = None, default_timezone: Optional[str] = None) -> ZoneInfo:
+    """Read the current guild time zone and the owner's configured default.
+
+    Args:
+        bot: Bot with the community or leaderboard cog, if available.
+        guild_id: Guild identifier, or None for the owner's default.
+        default_timezone: Explicit owner default; None reads the base configuration.
+
+    Returns:
+        The effective time zone, independent of the operating system.
     """
-    zone = parse_timezone(guild_timezone) or parse_timezone(default_timezone)
-    return now.astimezone(zone) if zone else now.astimezone()
+    if default_timezone is None:
+        from addons.settings import base_config
+
+        config = getattr(base_config, "community", {}) or {}
+        default_timezone = str(config.get("default_timezone") or "")
+    name = None
+    if guild_id is not None and str(guild_id).isdigit() and hasattr(bot, "get_cog"):
+        for cog_name in ("CommunityCog", "LeaderboardCog"):
+            store = getattr(bot.get_cog(cog_name), "store", None)
+            read_settings = getattr(store, "read_settings", None)
+            if not callable(read_settings):
+                continue
+            try:
+                name = read_settings(int(guild_id)).timezone
+            except (sqlite3.Error, TypeError, ValueError):
+                logger.error("Could not read timezone for guild %s; using the owner default", guild_id, exc_info=True)
+            break
+    return resolve_timezone(name, default_timezone)
+
+
+def local_now(now: datetime, guild_timezone: Optional[str], default_timezone: Optional[str] = None) -> datetime:
+    """Convert an aware instant to the guild, owner or Asia/Taipei time zone."""
+    return now.astimezone(resolve_timezone(guild_timezone, default_timezone))
 
 
 def celebrated_on(month: int, day: int, year: int) -> Tuple[int, int]:
@@ -63,7 +103,7 @@ def anniversary_years(today: date, joined_at: Optional[datetime], local_zone: Op
         return 0
     if joined_at.tzinfo is None:
         joined_at = joined_at.replace(tzinfo=timezone.utc)
-    joined = joined_at.astimezone(local_zone) if local_zone else joined_at.astimezone()
+    joined = joined_at.astimezone(local_zone or resolve_timezone(None))
     years = today.year - joined.year
     if years < 1:
         return 0

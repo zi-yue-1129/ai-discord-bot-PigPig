@@ -19,11 +19,11 @@
             "data_not_found": "ユーザー <@{user_id}> のデータが見つかりません。",
             "data_updated": "ユーザー <@{user_id}> のデータを更新：{data}",
             "data_created": "ユーザー <@{user_id}> のデータを作成：{data}",
-            "clear_success": "ユーザー <@{user_id}> のデータを消去しました。",
+            "clear_success": "個人の記憶を消去しました。",
             "clear_failed": "ユーザー <@{user_id}> のデータを消去できませんでした、またはデータがありませんでした。",
             "invalid_action": "無効なアクションです。「読み取り」「保存」または「クリア」を使用してください。",
             "no_data_provided": "覚える内容を教えてください。",
-            "clear_confirm": "私があなたについて覚えていることをすべて完全に削除します。続けますか？",
+            "clear_confirm": "あなたの個人の記憶（好み、背景、個人の単語・絵文字の集計）を完全に消去します。コミュニティの記録と活動回数は保持されます。続けますか？",
             "clear_confirm_button": "削除",
             "clear_cancel_button": "キャンセル",
             "clear_cancelled": "キャンセルしました。記憶は変更されていません。",
@@ -50,6 +50,32 @@
             "ask_cancelled": "断りました。何も記憶していません。",
             "ask_expired": "時間内に回答がなかったため、何も記憶していません。",
             "ask_replaced": "新しいお願いに置き換えられたため、これは記憶していません。"
+        },
+        "ai_confirm": {
+            "clear_memory": "{member}さん、あなたの個人の記憶（好み、背景、個人の単語・絵文字の集計）を完全に消去します。コミュニティの記録と活動回数は保持されます。続けますか？",
+            "update_guild": "{member}さん、これをサーバー全体の知識に追加しますか？",
+            "update_channel": "{member}さん、これをこのチャンネルの知識に追加しますか？",
+            "clear_guild": "{member}さん、サーバー全体の知識をすべて削除しますか？元に戻せません。",
+            "clear_channel": "{member}さん、このチャンネルの知識をすべて削除しますか？元に戻せません。",
+            "no_permission": "この操作の権限がなくなったため、何も変更していません。",
+            "ask_confirm": "確認",
+            "ask_cancel": "キャンセル",
+            "ask_not_yours": "回答できるのは確認を求められた本人だけです。",
+            "ask_done": "この質問にはすでに回答済みです。",
+            "ask_cancelled": "キャンセルしました。何も変更していません。",
+            "ask_expired": "時間内に回答がなかったため、何も変更していません。",
+            "ask_replaced": "新しいリクエストに置き換えられました。何も変更していません。"
+        },
+        "knowledge": {
+            "guild_only": "サーバーの知識はサーバー内でのみ利用できます。",
+            "not_initialized": "知識ストレージが初期化されていません。",
+            "show_success": "現在の知識（{target_type}）：\n\n{content}",
+            "show_empty": "保存されている知識はありません（{target_type}）。",
+            "show_error": "知識の読み込みに失敗しました：{error}",
+            "save_error": "知識の保存に失敗しました：{error}",
+            "clear_success": "知識を削除しました（{target_type}）。",
+            "clear_empty": "削除する知識がないか、削除に失敗しました（{target_type}）。",
+            "clear_error": "知識の削除に失敗しました：{error}"
         }
     }
 }

@@ -44,20 +44,68 @@ from cogs.eat.recommender import WeightedRecommender
 from cogs.eat.views import EatBrowseView
 import concurrent.futures
 import asyncio
+import aiohttp
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
-from typing import Optional
+from typing import Any, Optional
 from .language_manager import LanguageManager
 from llm.utils.send_message import safe_edit_message
 from function import func
 from addons.logging import get_logger
+from addons.rate_limiter import format_wait
 
 # Network calls that have no timeout of their own are bounded here.
 YOUTUBE_SEARCH_TIMEOUT_SECONDS = 15
 GEMINI_TIMEOUT_SECONDS = 60
+DUCKDUCKGO_TIMEOUT_SECONDS = 15
+# Google scraping drives a real Chrome, so it runs off the event loop with a few browsers at most.
+SCRAPE_PAGE_TIMEOUT_SECONDS = 20
+SCRAPE_TOTAL_TIMEOUT_SECONDS = 45  # includes waiting for a free browser
+SCRAPE_MAX_BROWSERS = 2
+_scrape_pool = concurrent.futures.ThreadPoolExecutor(max_workers=SCRAPE_MAX_BROWSERS, thread_name_prefix="google-scrape")
 
 def install_driver():
-    """Install Chrome driver using ChromeDriverManager."""
+    """Return a chromedriver path (system one in Docker, else ChromeDriverManager)."""
+    system_driver = os.getenv("CHROMEDRIVER_PATH")
+    if system_driver:
+        return system_driver
     return ChromeDriverManager().install()
+
+class LazyRestaurantProvider:
+    """Creates the restaurant provider on the first food search, in a thread.
+
+    Without a Foursquare key the provider starts a Chrome. Doing that at boot blocked the startup,
+    and when Chrome could not start, web search was gone as well.
+    """
+
+    def __init__(self) -> None:
+        """Initialize the provider lazily and serialize its construction."""
+        self._provider = None
+        self._lock = asyncio.Lock()
+
+    async def _get(self) -> Any:
+        async with self._lock:
+            if self._provider is None:
+                self._provider = await asyncio.to_thread(get_restaurant_provider)
+            return self._provider
+
+    async def async_search_list(self, keyword: str, lang: str = "zh_TW") -> list:
+        """Search for restaurants using the configured provider."""
+        provider = await self._get()
+        # The Foursquare provider only has search(), whose results are complete.
+        search = getattr(provider, "async_search_list", None) or provider.search
+        return await search(keyword, lang=lang)
+
+    async def async_fetch_detail(self, url: str, lang: str = "zh_TW") -> dict:
+        """Load additional details for providers that require a second request."""
+        fetch = getattr(await self._get(), "async_fetch_detail", None)
+        return await fetch(url, lang=lang) if fetch else {}
+
+    async def close(self) -> None:
+        """Closes the provider if one was ever needed."""
+        if self._provider is not None:
+            await self._provider.close()
+
 
 class InternetSearchCog(commands.Cog):
     """Cog for internet search functionality including general web search, YouTube, and food recommendations."""
@@ -66,7 +114,7 @@ class InternetSearchCog(commands.Cog):
         self.bot = bot
         self.db = DB()
         self.recommender = WeightedRecommender(db=self.db)
-        self.provider = get_restaurant_provider()
+        self.provider = LazyRestaurantProvider()
         self.lang_manager: Optional[LanguageManager] = None
         self.logger = get_logger(server_id="Bot", source="internet_search")
 
@@ -74,12 +122,13 @@ class InternetSearchCog(commands.Cog):
         """Initialize LanguageManager when the cog is loaded."""
         self.lang_manager = LanguageManager.get_instance(self.bot)
 
-    async def cog_unload(self):
+    async def cog_unload(self) -> None:
         """Close the restaurant provider's HTTP session when the cog is unloaded."""
         try:
             await self.provider.close()
-        except Exception:
-            pass
+        except Exception as error:
+            # The cog must still unload if its browser or HTTP session fails to close.
+            self.logger.error("Failed to close the restaurant provider", exception=error, exc_info=True)
 
     @app_commands.command(
         name="search",
@@ -100,9 +149,30 @@ class InternetSearchCog(commands.Cog):
         Ensures Discord message length limits are respected by splitting long
         markdown outputs into multiple followups.
         """
-        await interaction.response.defer(thinking=True)
         selected_type = type.value if isinstance(type, app_commands.Choice) else (type or "general")
         guild_id = str(interaction.guild_id) if interaction.guild_id is not None else "0"
+        query = query.strip()
+        if not query and selected_type != "eat":
+            await interaction.response.send_message(
+                self.lang_manager.translate(guild_id, "commands", "internet_search", "errors", "invalid_query")
+                if self.lang_manager else "Please enter a search query.",
+                ephemeral=True,
+            )
+            return
+
+        # Each search costs a model or browser request, so it counts like a chat message.
+        limiter = getattr(self.bot, "rate_limiter", None)
+        retry_after = limiter.hit("chat", interaction.user.id, interaction.guild_id) if limiter else 0
+        if retry_after:
+            wait = format_wait(retry_after)
+            await interaction.response.send_message(
+                self.lang_manager.translate(str(interaction.guild_id), "errors", "rate_limited", retry_after=wait)
+                if self.lang_manager else f"⏳ You're going a bit fast. Try again in {wait}s.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
     
         def _split_markdown(md: str, limit: int = 1900) -> list:
             """Split markdown text into chunks not exceeding `limit` chars."""
@@ -299,7 +369,62 @@ class InternetSearchCog(commands.Cog):
 
         except Exception as e:
             await func.report_error(e, f"google_search gemini grounding: {e}")
-            return await self._legacy_google_search(ctx, query, message_to_edit)
+            return await self._fallback_search(ctx, query, message_to_edit)
+
+    async def _fallback_search(self, ctx, query, message_to_edit=None):
+        """Searches without Gemini (quota used up, API error): DuckDuckGo first, then Google scraping.
+
+        Raises:
+            RuntimeError: When no source returned any result.
+        """
+        try:
+            text = await self._duckduckgo_search(query)
+            if text:
+                return text
+        except Exception as e:
+            # Execution continues with the Google scraping fallback; the failure is logged in full.
+            self.logger.error(f"DuckDuckGo fallback failed: {type(e).__name__}: {e}", exc_info=True)
+        text = await self._legacy_google_search(ctx, query, message_to_edit)
+        if not text or not text.strip():
+            raise RuntimeError("No search source returned any result")
+        return text
+
+    @staticmethod
+    def _parse_duckduckgo_html(html: str, limit: int = 8) -> str:
+        """Turns DuckDuckGo's HTML result page into ``title / snippet / link`` blocks ("" when none)."""
+        soup = BeautifulSoup(html, "html.parser")
+        blocks = []
+        for result in soup.select(".result"):
+            anchor = result.select_one("a.result__a")
+            if not anchor:
+                continue
+            link = anchor.get("href", "")
+            if "uddg=" in link:
+                link = unquote(parse_qs(urlparse(link).query).get("uddg", [link])[0])
+            snippet = result.select_one(".result__snippet")
+            blocks.append(f"{anchor.get_text(strip=True)}\n{snippet.get_text(strip=True) if snippet else ''}\n{link}")
+            if len(blocks) >= limit:
+                break
+        return "\n\n".join(blocks)
+
+    async def _duckduckgo_search(self, query: str) -> str:
+        """Fetches DuckDuckGo's keyless HTML results; returns "" when there are none."""
+        timeout = aiohttp.ClientTimeout(total=DUCKDUCKGO_TIMEOUT_SECONDS)
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"}
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.post("https://html.duckduckgo.com/html/", data={"q": query}) as resp:
+                html = await resp.text()
+                self._check_duckduckgo_response(resp.status, html)
+        return self._parse_duckduckgo_html(html)
+
+    @staticmethod
+    def _check_duckduckgo_response(status: int, html: str) -> None:
+        """Raises when DuckDuckGo answered with an error or its bot-detection (anomaly) page.
+
+        DuckDuckGo answers a flagged client with HTTP 202 and a challenge page that holds no results.
+        """
+        if status != 200:
+            raise RuntimeError(f"DuckDuckGo returned HTTP {status} ({len(html)} chars, anomaly page: {'anomaly' in html.lower()})")
 
     def _extract_sources_from_grounding(self, response):
         """Extract source URLs and titles from Gemini grounding metadata."""
@@ -338,23 +463,33 @@ class InternetSearchCog(commands.Cog):
             return ""
 
     async def _legacy_google_search(self, ctx, query, message_to_edit=None):
-        """Original Selenium-based Google scraping preserved as a fallback."""
+        """Original Selenium-based Google scraping preserved as a fallback.
+
+        The browser work blocks, so it runs in ``_scrape_pool``; other servers keep being served.
+
+        Raises:
+            TimeoutError: When no page arrived within ``SCRAPE_TOTAL_TIMEOUT_SECONDS``.
+            RuntimeError: When Google served a CAPTCHA or no recognisable results.
+        """
+        loop = asyncio.get_running_loop()
+        html = await asyncio.wait_for(
+            loop.run_in_executor(_scrape_pool, self._fetch_google_page, query),
+            timeout=SCRAPE_TOTAL_TIMEOUT_SECONDS,
+        )
+        return self._parse_google_html(html)
+
+    def _fetch_google_page(self, query: str) -> str:
+        """Loads Google's result page in headless Chrome. Blocking: never call it on the event loop."""
         chrome_options = self.get_chrome_options()
 
         try:
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                future = executor.submit(install_driver)
-                driver_path = await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    lambda: future.result(timeout=10)
-                )
-                service = Service(driver_path)
+            service = Service(install_driver())
         except Exception as e:
             self.logger.warning(f"ChromeDriverManager failed: {e}, falling back to local driver")
-            chrome_driver_path = './chromedriverlinux64/chromedriver'
-            service = Service(executable_path=chrome_driver_path)
+            service = Service(executable_path='./chromedriverlinux64/chromedriver')
 
         with webdriver.Chrome(options=chrome_options, service=service) as driver:
+            driver.set_page_load_timeout(SCRAPE_PAGE_TIMEOUT_SECONDS)
             driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {
                 'source': '''
                     Object.defineProperty(navigator, 'webdriver', {
@@ -363,29 +498,49 @@ class InternetSearchCog(commands.Cog):
                 '''
             })
 
-            url = f"https://www.google.com/search?q={query}"
-            driver.get(url)
+            driver.get(f"https://www.google.com/search?q={quote_plus(query)}")
             time.sleep(random.uniform(1.5, 3.5))
-            html = driver.page_source
+            return driver.page_source
 
-        soup = BeautifulSoup(html, 'html.parser')
-        search_results = soup.select('.g')
-        search_results_with_links = []
-        for result in search_results[:8]:
-            title = result.select_one('h3').text if result.select_one('h3') else 'No Title'
-            snippet = result.select_one('.VwiC3b').text if result.select_one('.VwiC3b') else 'No Snippet'
-            link = result.select_one('a')['href'] if result.select_one('a') else 'No Link'
-            search_results_with_links.append(f"{title}\n{snippet}\n{link}")
+    @staticmethod
+    def _parse_google_html(html: str, limit: int = 8) -> str:
+        """Turns a Google result page into ``title / snippet / link`` blocks.
 
-        search = "\n\n".join(search_results_with_links)
+        Raises:
+            RuntimeError: When Google served a CAPTCHA or the page holds no recognisable results.
+        """
         if "Our systems have detected unusual traffic" in html:
             raise RuntimeError("Google blocked the request (CAPTCHA triggered)")
-        return search
+        soup = BeautifulSoup(html, "html.parser")
+        # ``div.tF2Cxc`` is the current result container; ``.g`` is the legacy one.
+        results = soup.select("div.tF2Cxc") or soup.select(".g")
+        blocks = []
+        for result in results:
+            title_tag = result.select_one("h3")
+            anchor = result.select_one("a[href]")
+            if not title_tag or not anchor:
+                continue
+            snippet = result.select_one(".VwiC3b")
+            cite = result.select_one("cite")
+            cite_text = cite.get_text(" ", strip=True).split(" ›")[0] if cite else ""
+            link = anchor["href"]
+            if cite_text.startswith("http"):
+                link = cite_text
+            elif link.startswith("/"):
+                link = f"https://www.google.com{link}"
+            blocks.append(f"{title_tag.get_text(strip=True)}\n{snippet.get_text(strip=True) if snippet else ''}\n{link}")
+            if len(blocks) >= limit:
+                break
+        if not blocks:
+            raise RuntimeError(f"Google page had no recognisable results ({len(html)} chars); selectors may be outdated")
+        return "\n\n".join(blocks)
 
     @staticmethod
     def get_chrome_options():
         """Configure Chrome options for headless scraping."""
         chrome_options = Options()
+        if os.getenv("CHROME_BIN"):
+            chrome_options.binary_location = os.environ["CHROME_BIN"]
         chrome_options.add_argument('--headless')
         chrome_options.add_argument('--no-sandbox')
         chrome_options.add_argument('--disable-dev-shm-usage')
@@ -441,7 +596,7 @@ class InternetSearchCog(commands.Cog):
         except discord.HTTPException:
             self.logger.warning("Could not remove the eat loading card", exc_info=True)
 
-    async def eat_search(self, ctx, keyword: str = "_", message_to_edit: discord.Message = None):
+    async def eat_search(self, ctx: Any, keyword: str = "_", message_to_edit: Optional[discord.Message] = None) -> Optional[str]:
         """Food recommendation search using WeightedRecommender and restaurant providers."""
         guild_id = "0"
         if isinstance(ctx, discord.Interaction):
@@ -450,13 +605,16 @@ class InternetSearchCog(commands.Cog):
             guild_id = str(ctx.guild.id)
 
         # Step 1: Determine search keyword
-        if keyword == "_":
-            keywords_list = self.db.getKeywords()
-            if not keywords_list:
+        keyword = (keyword or "").strip()
+        if keyword in ("", "_"):
+            keywords_list = self.db.getKeywords() or []
+            # Blank keywords were stored by earlier versions; they find nothing.
+            keywords = [k[0].strip() for k in keywords_list if k[0] and k[0].strip() not in ("", "_")]
+            if not keywords:
                 return self.lang_manager.translate(
                     guild_id, "commands", "internet_search", "errors", "eat_no_food"
                 ) if self.lang_manager else "No food available"
-            keyword = self.recommender.suggest_keyword(guild_id, [k[0] for k in keywords_list])
+            keyword = self.recommender.suggest_keyword(guild_id, keywords)
         else:
             if not self.db.checkKeyword(keyword=keyword):
                 self.db.storeKeyword(keyword)
@@ -528,13 +686,13 @@ class InternetSearchCog(commands.Cog):
             # Step 8: Update message
             if isinstance(ctx, discord.Interaction):
                 try:
-                    await ctx.edit_original_response(embed=embed, view=view)
+                    view.message = await ctx.edit_original_response(embed=embed, view=view)
                 except Exception:
-                    await ctx.followup.send(embed=embed, view=view)
+                    view.message = await ctx.followup.send(embed=embed, view=view, wait=True)
             else:
                 if followup_msg:
                     try:
-                        await followup_msg.edit(embed=embed, view=view, content=None)
+                        view.message = await followup_msg.edit(embed=embed, view=view, content=None)
                     except discord.errors.NotFound:
                         pass
             return None

@@ -3,7 +3,8 @@
 Commands are declared in English. Discord shows each user the text for their
 own client language, read from ``translations/<lang>/slash_commands.json``:
 a flat map from the English text to its translation. Command and parameter
-names are left as they are so that they stay the same for everyone.
+names are left as they are so that they stay the same for everyone, except
+the names of right-click (context menu) entries, which are their only label.
 """
 from __future__ import annotations
 
@@ -63,7 +64,10 @@ class CommandTranslator(app_commands.Translator):
         locale: discord.Locale,
         context: app_commands.TranslationContext,
     ) -> Optional[str]:
-        if context.location not in _LOCALIZED:
+        # A context menu's name is all the user sees of it, so those names are translated too.
+        is_menu = (context.location is app_commands.TranslationContextLocation.command_name
+                   and isinstance(context.data, app_commands.ContextMenu))
+        if context.location not in _LOCALIZED and not is_menu:
             return None
         folder = LOCALE_FOLDERS.get(locale)
         if folder is None:
@@ -71,5 +75,5 @@ class CommandTranslator(app_commands.Translator):
         text = self.tables.get(folder, {}).get(string.message)
         if not text:
             return None
-        # Discord's limits: 100 characters for descriptions and choice names.
-        return text[:100]
+        # Discord's limits: 100 characters for descriptions and choice names, 32 for names.
+        return text[:32] if is_menu else text[:100]

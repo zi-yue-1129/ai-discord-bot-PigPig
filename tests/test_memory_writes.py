@@ -231,7 +231,7 @@ async def test_the_read_tool_reports_an_unknown_user_instead_of_the_asker() -> N
     leaderboard = SimpleNamespace(store=SimpleNamespace(read_optouts=lambda guild_id: set()))
     cogs = {"LeaderboardCog": leaderboard}
     bot = SimpleNamespace(get_cog=lambda name: cogs.get(name, cog), get_user=lambda user_id: SimpleNamespace(id=user_id, name="n"))
-    message = SimpleNamespace(author=SimpleNamespace(id=int(ASKER)), guild=SimpleNamespace(id=1))
+    message = SimpleNamespace(author=SimpleNamespace(id=int(ASKER)), guild=SimpleNamespace(id=1, get_member=lambda user_id: user_id))
     runtime = SimpleNamespace(bot=bot, message=message, logger=_Logger())
     (tool,) = [t for t in UserMemoryTools(runtime).get_tools() if t.name == "read_user_memory"]
 

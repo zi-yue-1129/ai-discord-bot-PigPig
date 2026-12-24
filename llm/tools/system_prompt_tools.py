@@ -100,7 +100,7 @@ async def write_personality(
     Args:
         guild_id: Discord guild ID string.
         channel_id: Discord channel ID string.
-        merged_prompt: The complete merged system prompt text.
+        merged_prompt: The complete updated identity and personality text.
         scope: "channel" or "server".
         bot: The discord.ext.commands.Bot instance.
         user_id: ID of the user requesting the change (for audit).
@@ -131,7 +131,8 @@ async def write_personality(
     except UnsafeContentError as exc:
         return f"Error: The prompt contains unsafe content ({exc}). Please revise."
     except Exception as exc:
-        _logger.error(f"write_personality failed: {exc}")
+        # Return a visible failure to the calling command or confirmation.
+        _logger.error("Personality write failed", exception=exc, exc_info=True)
         return f"Error saving personality: {exc}"
 
 
@@ -156,19 +157,21 @@ class SystemPromptTools:
         runtime = self.runtime
 
         async def update_personality(merged_prompt: str, scope: str = "channel") -> str:
-            """Propose a new personality or system prompt for this channel or server.
+            """Propose a new editable personality for this channel or server.
 
             The proposal is posted with a Confirm button that only the requesting member
             can press; the personality changes only after they press it.
 
             You already know your current personality from the system prompt in your
             context. Generate a COMPLETE merged version incorporating the user's
-            requested changes (do not just write the delta), then call this tool.
+            requested changes, then call this tool with the identity, tone, and interaction
+            style only. In the Personality Modification instructions, the complete merged
+            prompt means this editable personality. Protected instructions are supplied separately.
 
             Args:
-                merged_prompt: The complete merged system prompt text — your current
-                    personality with the requested changes incorporated. Must be a
-                    full system prompt, not just the changed part.
+                merged_prompt: Complete updated identity and personality text, at most
+                    4000 characters. Omit output format, memory, input parsing and
+                    other system rules. Preserve relevant personality details.
                 scope: "channel" applies only to the current channel (requires
                     manage-channel permission). "server" applies to the entire
                     server (admin only).
@@ -218,9 +221,12 @@ class SystemPromptTools:
             key = (guild_id, "server" if scope == "server" else channel_id, author.id)
             view = ConfirmView(author.id, text, on_confirm, pending, key)
             scope_name = text("scope_server" if scope == "server" else "scope_channel")
-            content = text("prompt", member=f"<@{author.id}>", scope=scope_name) + "\n" + _preview(merged_prompt)
+            content = text("prompt", member=f"<@{author.id}>", scope=scope_name)
+            shown = _preview(merged_prompt)
+            content += "\n" + shown
             try:
-                await ask(channel, content, view)
+                # A cut preview comes with the whole text as a file.
+                await ask(channel, content, view, **({"full_text": merged_prompt} if shown.endswith("…") else {}))
             except Exception as exc:
                 self.logger.error(f"update_personality could not post its confirmation: {exc}")
                 return "Error: Could not post the confirmation button, so the personality was not changed."

@@ -94,5 +94,6 @@ async def judge_relevance(
             breaker.record_failure(model_name, error)
             logger.warning(f"Relevance model {model_name} failed", exc_info=True)
             continue
+        breaker.record_success(model_name)
         return parse_answer(_content_text(reply.content))
     return False

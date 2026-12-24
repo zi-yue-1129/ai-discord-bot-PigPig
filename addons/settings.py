@@ -74,6 +74,8 @@ class BaseConfig:
         self.community: dict = data.get("community", {}) or {}
         # Limits for reminders (see ReminderCog in cogs/remind.py).
         self.reminders: dict = data.get("reminders", {}) or {}
+        # Nightly database backups (see BackupConfig in addons/backup.py).
+        self.backup: dict = data.get("backup", {}) or {}
 
         # Dashboard web interface settings
         self.dashboard: dict = data.get("dashboard", {
@@ -110,7 +112,7 @@ class BaseConfig:
                 }
             },
             "async": {"batch_size": 500, "flush_interval": 2.0},
-            "rotation": {"policy": "daily", "compress": True, "retention_days": 300},
+            "rotation": {"policy": "daily", "compress": True, "retention_days": 300, "delete_expired": False},
             "per_level_retention": {"INFO": 300, "WARNING": 300, "ERROR": 900},
             "fsync_on_flush": False,
             "log_base_path": "logs",
@@ -121,6 +123,8 @@ class BaseConfig:
             #   third_party_levels:
             #     sqlalchemy: WARNING
             #     httpx: WARNING
+            # Level of every library not listed in third_party_levels.
+            "third_party_default_level": "WARNING",
             "third_party_levels": {
                 # Default reduced-noise levels for common noisy third-party libraries.
                 # Users can override these in their CONFIG_ROOT/base.yaml under `logging.third_party_levels`.
@@ -198,6 +202,36 @@ def _is_dialable_http_url(url: str) -> bool:
     return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
+VLLM_THINKING_ROLES = ("info", "message", "other")
+
+
+def parse_vllm_thinking(raw: Any) -> dict[str, bool]:
+    """Validates ``vllm_enable_thinking`` in llm.yaml.
+
+    Args:
+        raw: ``true``/``false`` for every role, or a mapping of roles (``info``: the tool
+            agent, ``message``: the reply agent, ``other``: every other model call) to
+            ``true``/``false``. Roles left out stay off. Missing means off.
+
+    Returns:
+        Whether thinking is on, per role. An invalid value is reported and leaves thinking off.
+    """
+    off = {role: False for role in VLLM_THINKING_ROLES}
+    if raw is None:
+        return off
+    if isinstance(raw, bool):
+        return {role: raw for role in VLLM_THINKING_ROLES}
+    if isinstance(raw, dict) and all(
+        role in VLLM_THINKING_ROLES and isinstance(value, bool) for role, value in raw.items()
+    ):
+        return {**off, **raw}
+    logger.warning(
+        f"llm.yaml vllm_enable_thinking must be true/false or a mapping of {list(VLLM_THINKING_ROLES)} "
+        f"to true/false, not {raw!r}; thinking stays off"
+    )
+    return off
+
+
 def parse_openai_endpoints(raw: Any) -> dict[str, dict[str, str]]:
     """Validates the ``openai_endpoints`` section of llm.yaml.
 
@@ -251,14 +285,27 @@ class LLMConfig:
         self.model_priorities: list = self.data.get("model_priorities", [])
         self.google_search_agent: str = self.data.get("google_search_agent", "gemini-2.0-flash")
         self.vllm_url: Optional[str] = self.data.get("vllm_url", self.data.get("ollama_url", "http://localhost:11434"))
+        # Gemini model that draws and edits images; an empty string turns image generation off.
+        image_model = self.data.get("image_model", "gemini-3.1-flash-lite-image")
+        self.image_model: str = str(image_model or "")
         # Named OpenAI-compatible servers: ``name: {base_url, api_key_env}``; a model string
         # ``name:model`` in model_priorities is served by that server.
         self.openai_endpoints: dict = parse_openai_endpoints(self.data.get("openai_endpoints"))
         # Ollama server URL (defaults to localhost:11434)
         self.ollama_url: Optional[str] = self.data.get("ollama_url", "http://localhost:11434")
         self.llm_call_timeout: float = float(self.data.get("llm_call_timeout", 60))
+        # Seconds the reply model may take to stream its first token, and one tool-agent model call
+        # may take, before the next model is tried. 0 leaves only llm_call_timeout.
+        self.llm_first_token_timeout: float = float(self.data.get("llm_first_token_timeout", 60))
+        self.info_model_call_timeout: float = float(self.data.get("info_model_call_timeout", 90))
+        # Most tool calls the info agent may make for one message (repeats of an earlier round are dropped).
+        self.info_agent_max_tool_calls: int = int(self.data.get("info_agent_max_tool_calls", 8))
+        # How often the same tool with the same arguments may run across the rounds of one message.
+        self.info_agent_max_identical_calls: int = int(self.data.get("info_agent_max_identical_calls", 2))
         # Most tokens one chat model call may generate (reasoning included); 0 means no cap.
         self.max_output_tokens: int = int(self.data.get("max_output_tokens", 8192))
+        # Qwen thinking for vLLM models, per role (info / message / other); off unless set.
+        self.vllm_enable_thinking: dict[str, bool] = parse_vllm_thinking(self.data.get("vllm_enable_thinking"))
         # Optional tool groups and the channels they are limited to (see llm/tools_factory.py).
         tool_groups = self.data.get("tool_groups") or {}
         if not isinstance(tool_groups, dict):
@@ -569,8 +616,13 @@ class MemoryConfig:
 
         # Limits for retrieving memories during conversation context injection
         self.short_term_limit: int = data.get("short_term_limit", 15)
+        # Messages the history drops at once when full (None: a third of the limit; 0: one by one).
+        self.short_term_trim_step: Optional[int] = data.get("short_term_trim_step")
         self.episodic_top_k: int = data.get("episodic_top_k", 3)
         self.episodic_max_chars: int = data.get("episodic_max_chars", 1500)
+        # Recalled fragments stay in a channel's context this many seconds / up to this many fragments
+        self.episodic_recent_ttl: float = float(data.get("episodic_recent_ttl", 600.0))
+        self.episodic_recent_max: int = int(data.get("episodic_recent_max", 5))
 
         # Message threshold for triggering memory processing
         self.message_threshold: int = data.get("message_threshold", 100)
@@ -579,6 +631,9 @@ class MemoryConfig:
         # Background memory processing concurrency and delay
         self.processing_concurrency: int = int(data.get("processing_concurrency", 1))
         self.processing_delay: float = float(data.get("processing_delay", 30.0))
+        # Attachments, stickers and link previews are noted in memory; images are described by a model
+        self.attachment_context_enabled: bool = bool(data.get("attachment_context_enabled", True))
+        self.attachment_images_per_batch: int = int(data.get("attachment_images_per_batch", 5))
 
 class _AttachmentImageConfig:
     def __init__(self, data: dict) -> None:
@@ -598,11 +653,33 @@ class _AttachmentPdfConfig:
         self.notify_truncated: bool = bool(data.get("notify_truncated", True))
 
 
+_DEFAULT_DETAIL_KEYWORDS = [
+    "字", "文字", "寫什麼", "寫了什麼", "看清楚", "細節", "仔細", "放大", "表格", "數字", "車牌", "網址",
+    "text", "read", "detail", "zoom", "small", "number", "table", "subtitle", "caption", "ocr",
+]
+
+
 class _AttachmentVideoConfig:
     def __init__(self, data: dict) -> None:
         self.enabled: bool = bool(data.get("enabled", True))
         self.max_frames: int = int(data.get("max_frames", 16))
         self.min_interval_sec: float = float(data.get("min_interval_sec", 2.0))
+        self.max_dimension: int = int(data.get("max_dimension", 1024))
+        self.token_budget: int = int(data.get("token_budget", 10000))
+        self.detail_max_dimension: int = int(data.get("detail_max_dimension", 1536))
+        self.detail_token_budget: int = int(data.get("detail_token_budget", 24000))
+        self.detail_keywords: list[str] = [str(k) for k in data.get("detail_keywords", _DEFAULT_DETAIL_KEYWORDS)]
+        self.candidate_multiplier: float = max(1.0, float(data.get("candidate_multiplier", 1.5)))
+        self.similarity_threshold: float = float(data.get("similarity_threshold", 0.02))
+
+
+class _AttachmentTextConfig:
+    def __init__(self, data: dict) -> None:
+        self.enabled: bool = bool(data.get("enabled", True))
+        # Characters of one file the model sees, and of all files in the chat history together.
+        self.max_chars: int = max(100, int(data.get("max_chars", 6000)))
+        self.history_max_chars: int = max(self.max_chars, int(data.get("history_max_chars", 12000)))
+        self.max_bytes: int = int(data.get("max_bytes", 2097152))
 
 
 class _AttachmentEmbedsConfig:
@@ -620,9 +697,11 @@ class AttachmentConfig:
         cfg = data.get("attachments", {})
         self.enabled: bool = bool(cfg.get("enabled", True))
         self.max_download_bytes: int = int(cfg.get("max_download_bytes", 52428800))
+        self.history_min_scale: float = min(1.0, max(0.1, float(cfg.get("history_min_scale", 0.6))))
         self.image = _AttachmentImageConfig(cfg.get("image", {}))
         self.pdf = _AttachmentPdfConfig(cfg.get("pdf", {}))
         self.video = _AttachmentVideoConfig(cfg.get("video", {}))
+        self.text = _AttachmentTextConfig(cfg.get("text", {}))
         self.embeds = _AttachmentEmbedsConfig(cfg.get("embeds", {}))
 
 

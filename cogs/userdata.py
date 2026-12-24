@@ -27,13 +27,11 @@ including preferences, display names, and interaction rules stored in a database
 """
 
 import asyncio
+import functools
 import json
 from addons.logging import get_logger
 import re
-from typing import Any, Dict, List, Optional, Union, cast
-
-# Module-level logger
-log = get_logger(server_id="Bot", source=__name__)
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Union, cast
 
 import discord
 from discord import app_commands
@@ -44,8 +42,10 @@ from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, Field
 
 from addons.settings import prompt_config
+from addons.memory_locks import user_memory_lock
 from cogs.memory.users.manager import SQLiteUserManager
 from cogs.memory.users.models import UserInfo
+from llm.memory.source_label import SOURCE_TAG_INSTRUCTION, reattach_source_tags, render_sources, tag_with_source
 from cogs.memory.db.knowledge_storage import MAX_KNOWLEDGE_CHARS, KnowledgeStorage
 from function import func
 from addons.discord_text import reply_in_chunks
@@ -54,6 +54,9 @@ from llm.utils.model_init import create_model_instance
 from llm.utils.send_message import safe_edit_message
 
 from .language_manager import LanguageManager
+
+# Module-level logger
+log = get_logger(server_id="Bot", source=__name__)
 
 # Fallback translations for when LanguageManager is unavailable
 FALLBACK_TRANSLATIONS = {
@@ -65,9 +68,9 @@ FALLBACK_TRANSLATIONS = {
     "data_not_found": "I currently have no specific memory about you.",
     "data_updated": "Got it! I've remembered it!\nMy updated memory:\n{data}",
     "data_created": "Got it! I've remembered it!\nMy new memory:\n{data}",
-    "clear_success": "I have forgotten everything about you.",
-    "clear_failed": "Failed to clear your memory or you had no memory stored.",
-    "clear_confirm": "This will permanently erase everything I remember about you. Continue?",
+    "clear_success": "Your personal memory has been cleared.",
+    "clear_failed": "Failed to clear your personal memory or you had no personal memory stored.",
+    "clear_confirm": "This will permanently clear your personal memory (preferences, background, and personal word and emoji counts). Community records and activity counts will be kept. Continue?",
     "clear_confirm_button": "Erase",
     "clear_cancel_button": "Cancel",
     "clear_cancelled": "Cancelled. Your memory is unchanged.",
@@ -97,6 +100,20 @@ Intelligently merge existing user data with new data to return complete and accu
 If the new data conflicts with the old data (e.g., a changed preference), the new data should take precedence and overwrite the conflicting part.
 Maintain data integrity and consistency.
 Keep each piece of information in the language it was given in; do not translate it."""
+
+
+def _one_at_a_time_per_user(method: Callable[..., Awaitable[str]]) -> Callable[..., Awaitable[str]]:
+    """Runs a member's memory writes one after another.
+
+    A save reads the memory, waits seconds for the merge model and writes the result, so a
+    save or clear of the same member meanwhile would be overwritten.
+    """
+    @functools.wraps(method)
+    async def wrapper(self: Any, user_id: str, *args: Any, **kwargs: Any) -> str:
+        async with user_memory_lock(user_id):
+            return await method(self, user_id, *args, **kwargs)
+
+    return wrapper
 
 
 class UserDataResponse(BaseModel):
@@ -240,7 +257,9 @@ class UserDataCog(commands.Cog):
         """
         if self.lang_manager:
             try:
-                return self.lang_manager.translate(guild_id, *path, **kwargs)
+                translated = self.lang_manager.translate(guild_id, *path, **kwargs)
+                if not translated.startswith("[Translation not found"):
+                    return translated
             except Exception as e:
                 self.logger.debug(f"Translation failed for path {path}: {e}")
         
@@ -404,9 +423,11 @@ class UserDataCog(commands.Cog):
 
             if user_info:
                 display_names = ', '.join(user_info.display_names) if user_info.display_names else 'None'
+                # Tags name the server by id; the reader sees "this server" or "another server".
+                here = guild_id or None
                 return (
-                    f"**Preference:** {user_info.procedural_memory}\n"
-                    f"**Background:** {user_info.user_background}\n"
+                    f"**Preference:** {render_sources(str(user_info.procedural_memory), here)}\n"
+                    f"**Background:** {render_sources(str(user_info.user_background), here)}\n"
                     f"**Display Names:** {display_names}"
                 )
 
@@ -482,7 +503,8 @@ class UserDataCog(commands.Cog):
             f"Existing user data:\n{existing_data_str}\n\n"
             f"New data to add:\n{new_data}\n\n"
             "Please merge these intelligently and return the complete merged result. "
-            "Keep each piece of information in the language it was given in; do not translate it."
+            "Keep each piece of information in the language it was given in; do not translate it. "
+            f"{SOURCE_TAG_INSTRUCTION}"
         )
 
         # Direct invocation for better performance
@@ -549,7 +571,21 @@ class UserDataCog(commands.Cog):
             {"role": "user", "content": user_prompt}
         ])
 
-        merged_content = str(response.content)
+        # Some models (Gemini 3) answer with a list of blocks; only the text ones are knowledge.
+        content = response.content
+        if isinstance(content, list):
+            text_blocks = []
+            for block in content:
+                if isinstance(block, str):
+                    text_blocks.append(block)
+                elif isinstance(block, dict) and block.get("type") == "text":
+                    text = block.get("text")
+                    if isinstance(text, str):
+                        text_blocks.append(text)
+            content = "".join(text_blocks)
+        if not isinstance(content, str):
+            raise ValueError("Knowledge merge returned an invalid content type")
+        merged_content = content
         self.logger.info(f"Merge successful. New content length: {len(merged_content)}")
         return merged_content
 
@@ -592,6 +628,11 @@ class UserDataCog(commands.Cog):
                         target_type,
                         category,
                         guild_id=guild_id or "0",
+                    )
+                if not merged.strip():
+                    self.logger.warning(f"Refusing to save empty {target_type} knowledge for {target_id}")
+                    return (
+                        f"Not saved: the model returned an empty answer. The {target_type} knowledge is unchanged."
                     )
                 if len(merged) > MAX_KNOWLEDGE_CHARS:
                     self.logger.warning(
@@ -668,6 +709,7 @@ class UserDataCog(commands.Cog):
                 await func.report_error(e, f"clear_knowledge_data failed ({target_type}:{target_id})")
                 return f"Error: {str(e)}"
 
+    @_one_at_a_time_per_user
     async def _save_user_data(
         self,
         user_id: str,
@@ -725,12 +767,21 @@ class UserDataCog(commands.Cog):
  
             # Invoke AI agent to merge data
             try:
+                # The memory is global, so every fact keeps the place it was told in.
+                tagged_data = tag_with_source(user_data, context)
                 merged_data = await self._invoke_ai_merge_agent(
                     existing_data,
-                    user_data,
+                    tagged_data,
                     user_id,
                     guild_id=guild_id or "0",
                 )
+                # The merge model is asked to keep the tags but may not; the code puts them back.
+                earlier = [
+                    getattr(existing_data, "procedural_memory", None),
+                    getattr(existing_data, "user_background", None),
+                ]
+                merged_data.procedural_memory = reattach_source_tags(merged_data.procedural_memory, earlier, tagged_data)
+                merged_data.user_background = reattach_source_tags(merged_data.user_background, earlier, tagged_data)
             except Exception as e:
                 self.logger.error(f"AI processing failed for user {user_id}: {e}")
                 await func.report_error(
@@ -776,9 +827,10 @@ class UserDataCog(commands.Cog):
                 
                 # Format merged_data for display
                 display_names = ', '.join(merged_data.display_names) if merged_data.display_names else 'None'
+                here = guild_id or None
                 data_str = (
-                    f"**Preference:** {merged_data.procedural_memory}\n"
-                    f"**Background:** {merged_data.user_background}\n"
+                    f"**Preference:** {render_sources(str(merged_data.procedural_memory), here)}\n"
+                    f"**Background:** {render_sources(str(merged_data.user_background), here)}\n"
                     f"**Display Names:** {display_names}"
                 )
 
@@ -938,7 +990,7 @@ class UserDataCog(commands.Cog):
 
     @knowledge_group.command(
         name="save",
-        description="Save or update shared knowledge for this server or channel"
+        description="Save or update shared knowledge for this server or channel", extras={"restriction": "needs permission administrator"}
     )
     @app_commands.describe(
         scope="Save knowledge for 'guild' (entire server) or 'channel' (this specific channel)",
@@ -990,7 +1042,7 @@ class UserDataCog(commands.Cog):
 
     @knowledge_group.command(
         name="clear",
-        description="Clear the shared knowledge for this server or channel"
+        description="Clear the shared knowledge for this server or channel", extras={"restriction": "needs permission administrator"}
     )
     @app_commands.describe(
         scope="Clear knowledge for 'guild' (entire server) or 'channel' (this specific channel)"
@@ -1118,6 +1170,7 @@ class UserDataCog(commands.Cog):
                 fallback_key="invalid_action"
             )
 
+    @_one_at_a_time_per_user
     async def _clear_user_data(self, user_id: str, context: Union[discord.Interaction, discord.Message]) -> str:
         """Core logic for clearing user data.
 

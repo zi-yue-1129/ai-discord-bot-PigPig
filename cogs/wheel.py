@@ -43,6 +43,10 @@ class WheelCog(commands.Cog):
         self.lang_manager = LanguageManager.get_instance(self.bot)
 
     def _t(self, guild_id: Any, key: str, **kwargs: Any) -> str:
+        # cog_load can run before the LanguageManager cog is loaded (extensions load in directory
+        # order), which left lang_manager None and showed the bare keys "title" and "result".
+        if self.lang_manager is None:
+            self.lang_manager = LanguageManager.get_instance(self.bot)
         if self.lang_manager is None:
             return key
         return self.lang_manager.translate(str(guild_id), "commands", "wheel", "responses", key, **kwargs)

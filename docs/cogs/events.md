@@ -23,9 +23,21 @@ Events are stored in `data/events.db` (`events` and `event_signups`), so they an
 
 Limits: an event can be at most 180 days ahead, a member can have 5 upcoming events and a server 25.
 
+## `/event reschedule event_id time`
+
+The host, or anyone with **Manage Events** who can read the event's channel, can move an event that has not started. Everyone going gets the reminder again at the new time, and the bot mentions those going or maybe (not hidden members). An event can be moved once every 10 minutes, and these mentions happen at most 3 times per member per hour.
+
+## Discord's event list
+
+With "event list sync" on in `/setup`, events announced in a channel everyone can read (not age-restricted) are also listed in Discord's own event list, with a link to the sign-up message and nobody named. Moving or cancelling the event updates the entry. The bot needs Create Events / Manage Events.
+
+## Go together
+
+The restaurant card has a "Go together" button: it asks when, then posts an event under the same limits as `/event create`.
+
 ## Events the AI proposes
 
-The AI's `create_event` tool calls `post_draft`: it checks the title, limit, reminder and time like `/event create` and posts a proposal with Confirm and Cancel buttons. Only the host (the person who asked) can press them, within 3 minutes (`DRAFT_SECONDS`). Nothing is saved until Confirm, and `confirm_draft` checks the time and the per-member and per-server limits again; a second press is refused. If saving the host's sign-up or posting the event fails, the event is deleted again, so no event without a message counts against the limits. Each member has at most one open proposal (a new one, even for the same event, replaces it and the old one says so), and a server at most 5 (`MAX_PENDING_DRAFTS_PER_GUILD`) from different members.
+The AI's `create_event` tool calls `post_draft`: it checks the title, limit, reminder and time like `/event create` and posts a proposal with Confirm and Cancel buttons. Only the host (the person who asked) can press them, within 3 minutes (`DRAFT_SECONDS`). Nothing is saved until Confirm, and `confirm_draft` checks the time and the per-member and per-server limits again; a second press is refused. If saving the host's sign-up or posting the event fails, the event is deleted again, so no event without a message counts against the limits. Confirm, `/event create` and "Go together" answer Discord first and then read the opt-out list on a worker thread, so a locked database cannot make them miss Discord's 3 seconds; after that read the start time, the limits and (except for `/event create`) the host's right to post in the channel are checked again, and nothing is made if the cog was unloaded meanwhile. A `/event create` turned away at that point takes its public "thinking" message back and tells only the host. A proposal that expired or was replaced loses its buttons; if that edit fails twice the message is deleted. Each member has at most one open proposal (a new one, even for the same event, replaces it and the old one says so), and a server at most 5 (`MAX_PENDING_DRAFTS_PER_GUILD`) from different members.
 
 The `join_event` tool calls `propose_answer`: it posts a question (pinging nobody) with Confirm and Cancel buttons from `addons/confirm.py` that only the asker can press, within 3 minutes, and one open question per member. Confirm runs `answer_for_member`, the same locked sign-up path as the buttons, only for events of this server that have not started, in channels the member can read (checked again once the event's lock is held). If linking the confirmed event to its message fails, the event is deleted and the message says it could not be made. The question names the event by title only in the event's own channel, otherwise by number and link; a member who lands on the waiting list is not told their place in that public reply.
 

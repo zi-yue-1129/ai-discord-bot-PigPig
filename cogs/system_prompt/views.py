@@ -24,7 +24,15 @@ from .exceptions import SystemPromptError, PermissionError
 
 # ─── Translation helpers ──────────────────────────────────────────────────────
 
-def _ti(interaction: discord.Interaction, *keys: str, fallback: str = "") -> str:
+def _failed(interaction: discord.Interaction, error: object = None) -> str:
+    """The "operation failed" text of the guild's language, with the error in it (or a generic reason)."""
+    if error is None:
+        error = _ti(interaction, "commands", "system_prompt", "errors", "unknown_error", fallback="unknown error")
+    return _ti(interaction, "commands", "system_prompt", "errors", "operation_failed",
+               fallback="Operation failed: {error}", error=str(error))
+
+
+def _ti(interaction: discord.Interaction, *keys: str, fallback: str = "", **kwargs: Any) -> str:
     """Translate a key using the guild language from an interaction context.
 
     Falls back to ``fallback`` (or the last key segment) when LanguageManager
@@ -34,10 +42,14 @@ def _ti(interaction: discord.Interaction, *keys: str, fallback: str = "") -> str
     try:
         lm = interaction.client.get_cog("LanguageManager") if interaction.client else None
         if lm:
-            return lm.translate(guild_id, *keys)
-    except Exception:
-        pass
-    return fallback or (keys[-1] if keys else "")
+            return lm.translate(guild_id, *keys, **kwargs)
+    except Exception as error:
+        # The user can still receive the supplied fallback when translation fails.
+        get_logger(source=__name__, server_id=guild_id).error(
+            "Could not translate prompt view text", exception=error, exc_info=True,
+        )
+    text = fallback or (keys[-1] if keys else "")
+    return text.format(**kwargs) if kwargs else text
 
 
 class LocalizedView(discord.ui.View):
@@ -134,8 +146,8 @@ class SystemPromptMainView(LocalizedView):
 
         except Exception as e:
             self.logger.error(f"處理功能 {function} 時發生錯誤: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
-            full_message = f"❌ {err}: {str(e)}"
+            err = _failed(interaction, e)
+            full_message = f"❌ {err}"
 
             if not interaction.response.is_done():
                 await interaction.response.send_message(full_message, ephemeral=True)
@@ -232,8 +244,8 @@ class SystemPromptMainView(LocalizedView):
             await interaction.response.send_message(f"❌ {err}: {e}", ephemeral=True)
         except Exception as e:
             self.logger.error(f"Error reloading config: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
-            await interaction.response.send_message(f"❌ {err}: {e}", ephemeral=True)
+            err = _failed(interaction, e)
+            await interaction.response.send_message(f"❌ {err}", ephemeral=True)
 
 
 class SystemPromptFunctionButton(discord.ui.Button):
@@ -339,11 +351,11 @@ class SystemPromptSetView(LocalizedView):
             )
         except Exception as e:
             self.logger.error(f"Error handling scope selection: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
 
 class EditModeSelectionView(LocalizedView):
@@ -387,46 +399,18 @@ class EditModeSelectionView(LocalizedView):
                 await self._handle_module_edit(interaction)
         except Exception as e:
             self.logger.error(f"EditModeButton callback error: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
 
-    async def _handle_direct_edit(self, interaction: discord.Interaction):
-        """處理直接編輯提示"""
-        existing_content = ""
-        guild_id_str = str(self.guild.id)
-
-        config = self.manager._load_guild_config(guild_id_str)
-        system_prompts = config.get('system_prompts', {})
-
-        if self.scope == "channel" and self.target_channel:
-            channels = system_prompts.get('channels', {})
-            channel_id_str = str(self.target_channel.id)
-            if channel_id_str in channels:
-                existing_content = channels[channel_id_str].get('prompt', '')
-        else: # server scope
-            server_level = system_prompts.get('server_level', {})
-            existing_content = server_level.get('prompt', '')
-
-        # 如果沒有現有內容，取得當前有效提示作為預設值（但保留變數占位符）
-        if not existing_content:
-            try:
-                # 從有效提示中取得內容，但需要保留變數占位符
-                effective_prompt_data = self.manager.get_effective_prompt(
-                    str(self.target_channel.id) if self.scope == "channel" and self.target_channel else "",
-                    guild_id_str
-                )
-                if effective_prompt_data and effective_prompt_data.get('source') in ['yaml']:
-                    # 只有當來源是 YAML 時才顯示，因為這樣可以保留變數格式
-                    existing_content = effective_prompt_data.get('prompt', '')
-                    # 將已替換的變數還原為占位符格式（反向替換）
-                    existing_content = self._restore_variable_placeholders(existing_content, guild_id_str)
-            except Exception as e:
-                self.logger.warning(f"無法取得有效提示作為預設值: {e}")
-
+    async def _handle_direct_edit(self, interaction: discord.Interaction) -> None:
+        """Open the direct editor with the effective editable personality."""
+        guild_id = str(self.guild.id)
+        channel_id = str(self.target_channel.id) if self.scope == "channel" and self.target_channel else None
+        existing_content = self.manager.get_personality_prompt(guild_id, channel_id)
         modal_title = _ti(
             interaction,
             "commands", "system_prompt", "ui", "modals", "system_prompt", "title_edit",
@@ -435,48 +419,13 @@ class EditModeSelectionView(LocalizedView):
         modal = SystemPromptModal(
             title=modal_title,
             initial_value=existing_content,
-            callback_func=lambda i, prompt_content: self._handle_direct_set_callback(i, prompt_content),
-            manager=self.manager, # Pass manager if modal needs it
-            channel_id=str(self.target_channel.id) if self.scope == "channel" and self.target_channel else "",
-            guild_id=guild_id_str,
-            show_default_content=not existing_content
+            callback_func=self._handle_direct_set_callback,
+            manager=self.manager,
+            channel_id=channel_id or "",
+            guild_id=guild_id,
+            show_default_content=False,
         )
         await interaction.response.send_modal(modal)
-    
-    def _restore_variable_placeholders(self, prompt: str, guild_id: str) -> str:
-        """
-        將已替換的變數還原為占位符格式，以便編輯時顯示原始模板
-        
-        Args:
-            prompt: 已替換變數的提示
-            guild_id: 伺服器 ID
-            
-        Returns:
-            還原變數占位符的提示
-        """
-        try:
-            # 獲取當前的變數值
-            variables = self.manager._get_system_variables()
-            
-            # 反向替換：將實際值替換回占位符
-            restored_prompt = prompt
-            for var_name, var_value in variables.items():
-                if str(var_value) in prompt:
-                    # 使用更精確的替換，避免誤替換
-                    if var_name == 'bot_id' and f"<@{var_value}>" in prompt:
-                        restored_prompt = restored_prompt.replace(f"<@{var_value}>", f"<@{{bot_id}}>")
-                    elif var_name == 'bot_owner_id' and f"<@{var_value}>" in prompt:
-                        restored_prompt = restored_prompt.replace(f"<@{var_value}>", f"<@{{bot_owner_id}}>")
-                    else:
-                        # 對於其他變數，使用一般替換
-                        restored_prompt = restored_prompt.replace(str(var_value), f"{{{var_name}}}")
-            
-            self.logger.debug(f"🔄 變數占位符還原完成 - 原長度: {len(prompt)}, 新長度: {len(restored_prompt)}")
-            return restored_prompt
-            
-        except Exception as e:
-            self.logger.warning(f"還原變數占位符時發生錯誤: {e}，返回原始提示")
-            return prompt
 
     async def _handle_module_edit(self, interaction: discord.Interaction):
         """處理模組化編輯"""
@@ -519,11 +468,11 @@ class EditModeSelectionView(LocalizedView):
                 await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
         except Exception as e:
             self.logger.error(f"載入模組時發生錯誤: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
     async def _handle_direct_set_callback(self, interaction: discord.Interaction, content: str):
         """處理直接設定回調"""
@@ -581,7 +530,7 @@ class EditModeSelectionView(LocalizedView):
                 # Modal callbacks should use followup if initial response was to send the modal
                 await interaction.response.send_message(embed=embed, ephemeral=True) 
             else:
-                err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+                err = _failed(interaction)
                 if not interaction.response.is_done():
                     await interaction.response.send_message(f"❌ {err}", ephemeral=True)
                 else:
@@ -589,11 +538,11 @@ class EditModeSelectionView(LocalizedView):
 
         except Exception as e:
             self.logger.error(f"Error in _handle_direct_set_callback: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
 
 class EditModeButton(discord.ui.Button):
@@ -750,11 +699,11 @@ class SystemPromptViewOptionsView(LocalizedView):
             )
         except Exception as e:
             self.logger.error(f"Error in view_callback: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {str(e)}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {str(e)}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
 
 class SystemPromptViewButton(discord.ui.Button):
@@ -903,11 +852,11 @@ class ModuleEditView(LocalizedView):
             )
         except Exception as e:
             self.logger.error(f"Error in ModuleEditView.scope_callback: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
 
 class ModuleScopeButton(discord.ui.Button):
@@ -986,21 +935,10 @@ class ModuleSelect(discord.ui.Select):
             selected_module = self.values[0]
             guild_id_str = str(self.guild.id)
 
-            existing_content = ""
-            config = self.manager._load_guild_config(guild_id_str)
-            system_prompts = config.get('system_prompts', {})
+            channel_id = str(self.channel.id) if self.scope == "channel" and self.channel else None
+            overrides = self.manager.get_custom_module_contents(guild_id_str, channel_id)
+            existing_content = overrides.get(selected_module, "")
 
-            if self.scope == "channel" and self.channel:
-                channel_id_str = str(self.channel.id)
-                channels_config = system_prompts.get('channels', {})
-                if channel_id_str in channels_config:
-                    modules_config = channels_config[channel_id_str].get('modules', {})
-                    existing_content = modules_config.get(selected_module, '')
-            else: # server scope
-                server_level_config = system_prompts.get('server_level', {})
-                modules_config = server_level_config.get('modules', {})
-                existing_content = modules_config.get(selected_module, '')
-            
             lang = "zh_TW" # Default
             try:
                 # Simplified language fetching, assuming bot is on interaction.client
@@ -1023,11 +961,11 @@ class ModuleSelect(discord.ui.Select):
 
         except Exception as e:
             self.logger.error(f"ModuleSelect callback error: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
 
     async def _handle_module_callback(self, interaction: discord.Interaction, module_name: str, content: str):
@@ -1062,6 +1000,8 @@ class ModuleSelect(discord.ui.Select):
                 existing_modules = server_level_config.get('modules', {})
                 self.logger.info(f"伺服器現有模組: {list(existing_modules.keys())}")
 
+            existing_modules = {name: value for name, value in existing_modules.items()
+                                if name in self.manager.get_available_modules()}
             existing_modules[module_name] = content
             prompt_data = {'modules': existing_modules}
             self.logger.info(f"準備保存的模組數據 (更新模組: {module_name})")
@@ -1109,7 +1049,7 @@ class ModuleSelect(discord.ui.Select):
 
                 await interaction.response.send_message(embed=embed, ephemeral=True) # From modal
             else:
-                err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+                err = _failed(interaction)
                 if not interaction.response.is_done():
                     await interaction.response.send_message(f"❌ {err}", ephemeral=True)
                 else:
@@ -1117,11 +1057,11 @@ class ModuleSelect(discord.ui.Select):
 
         except Exception as e:
             self.logger.error(f"Error in _handle_module_callback: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {e}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
 
 class SystemPromptCopyView(LocalizedView):
@@ -1270,8 +1210,8 @@ class BackButton(discord.ui.Button):
                 )
         except Exception as e:
             self.logger.error(f"BackButton callback error: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
-            await interaction.response.edit_message(content=f"❌ {err}: {e}", embed=None, view=None)
+            err = _failed(interaction, e)
+            await interaction.response.edit_message(content=f"❌ {err}", embed=None, view=None)
 
 
 class ChannelSelect(discord.ui.Select):
@@ -1327,7 +1267,7 @@ class CopyExecuteButton(discord.ui.Button):
 
         if not from_channel_id or not to_channel_id:
             await interaction.response.send_message(
-                f"❌ {_ti(interaction, 'commands', 'system_prompt', 'errors', 'validation_failed', fallback='Please select source and target channels')}",
+                f"❌ {_ti(interaction, 'commands', 'system_prompt', 'messages', 'validation', 'select_channels', fallback='Please select source and target channels')}",
                 ephemeral=True,
             )
             return
@@ -1357,7 +1297,6 @@ class CopyExecuteButton(discord.ui.Button):
             success = view.manager.copy_channel_prompt(
                 str(view.guild.id), from_channel_id,
                 str(view.guild.id), to_channel_id,  # Assuming manager takes guild_id for both
-                str(interaction.user.id)
             )
 
             if success:
@@ -1375,7 +1314,7 @@ class CopyExecuteButton(discord.ui.Button):
                 )
                 await interaction.response.send_message(embed=embed, ephemeral=True)
             else:
-                err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+                err = _failed(interaction)
                 await interaction.response.send_message(f"❌ {err}", ephemeral=True)
 
         except PermissionError as e:
@@ -1384,8 +1323,8 @@ class CopyExecuteButton(discord.ui.Button):
             await interaction.response.send_message(f"❌ {err}: {str(e)}", ephemeral=True)
         except Exception as e:
             self.logger.error(f"Copy operation failed: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
-            await interaction.response.send_message(f"❌ {err}: {str(e)}", ephemeral=True)
+            err = _failed(interaction, e)
+            await interaction.response.send_message(f"❌ {err}", ephemeral=True)
 
 
 class RemoveButton(discord.ui.Button):
@@ -1470,7 +1409,7 @@ class RemoveButton(discord.ui.Button):
                     if channel_id_str_op:
                         success = view.manager.remove_channel_prompt(guild_id_str, channel_id_str_op)
                 else:  # server
-                    success = view.manager.remove_server_prompt(guild_id_str, str(interaction.user.id))
+                    success = view.manager.remove_server_prompt(guild_id_str)
 
                 if success:
                     result_embed = discord.Embed(
@@ -1482,7 +1421,7 @@ class RemoveButton(discord.ui.Button):
                     )
                     await interaction.followup.send(embed=result_embed, ephemeral=True)
                 else:
-                    err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+                    err = _failed(interaction)
                     await interaction.followup.send(f"❌ {err}", ephemeral=True)
             elif confirmation_prompt_view.result is False:  # User cancelled
                 await interaction.followup.send(
@@ -1502,11 +1441,11 @@ class RemoveButton(discord.ui.Button):
 
         except Exception as e:
             self.logger.error(f"Remove operation ({self.remove_type}) failed: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {str(e)}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {str(e)}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)
 
 
 class ResetButton(discord.ui.Button):
@@ -1608,8 +1547,9 @@ class ResetButton(discord.ui.Button):
                     if hasattr(view.manager, "reset_all_guild_prompts"):
                         success = view.manager.reset_all_guild_prompts(guild_id_str, user_id_str)
                     else:  # Fallback: remove server and all channel prompts individually
-                        view.manager.remove_server_prompt(guild_id_str)  # Remove server default
                         current_config = view.manager._load_guild_config(guild_id_str)
+                        if current_config.get('system_prompts', {}).get('server_level'):
+                            view.manager.remove_server_prompt(guild_id_str)  # Remove server default
                         channels_to_reset = list(current_config.get('system_prompts', {}).get('channels', {}).keys())
                         for chan_id in channels_to_reset:
                             view.manager.remove_channel_prompt(guild_id_str, chan_id)
@@ -1626,7 +1566,7 @@ class ResetButton(discord.ui.Button):
                     )
                     await interaction.followup.send(embed=result_embed, ephemeral=True)
                 else:
-                    err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+                    err = _failed(interaction)
                     await interaction.followup.send(f"❌ {err}", ephemeral=True)
             elif confirmation_prompt_view.result is False:
                 await interaction.followup.send(
@@ -1644,8 +1584,8 @@ class ResetButton(discord.ui.Button):
                 await interaction.followup.send(f"❌ {err}: {str(e)}", ephemeral=True)
         except Exception as e:
             self.logger.error(f"Reset operation ({self.reset_type}) failed: {e}", exc_info=True)
-            err = _ti(interaction, "commands", "system_prompt", "errors", "operation_failed", fallback="Operation failed")
+            err = _failed(interaction, e)
             if not interaction.response.is_done():
-                await interaction.response.send_message(f"❌ {err}: {str(e)}", ephemeral=True)
+                await interaction.response.send_message(f"❌ {err}", ephemeral=True)
             else:
-                await interaction.followup.send(f"❌ {err}: {str(e)}", ephemeral=True)
+                await interaction.followup.send(f"❌ {err}", ephemeral=True)

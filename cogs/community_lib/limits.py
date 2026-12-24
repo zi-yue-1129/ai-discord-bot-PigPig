@@ -8,6 +8,8 @@ from typing import Any, Mapping, Optional
 
 from addons.logging import get_logger
 
+from .dates import DEFAULT_TIMEZONE
+
 logger = get_logger(server_id="Bot", source=__name__)
 
 
@@ -38,7 +40,7 @@ class CommunityLimits:
     """Owner-set limits; missing or invalid values fall back to the defaults below.
 
     Attributes:
-        default_timezone: Time zone for servers that set none; empty uses the host's.
+        default_timezone: Time zone for servers that set none; empty uses Asia/Taipei.
         welcome_max_ai_per_hour: AI-written welcomes per server per hour (0: never use AI).
         welcome_burst_threshold: Joins within ``welcome_burst_seconds`` that count as a raid.
         welcome_burst_seconds: The raid window.
@@ -60,9 +62,10 @@ class CommunityLimits:
         playing_max_mentions: Most people named in one post.
         playing_max_rooms: Voice rooms the bot keeps open per server at once (0: no button).
         playing_room_idle_minutes: A room nobody joined is deleted after this long.
+        quotes_max_per_day: New hall of fame quotes per server in 24 hours.
     """
 
-    default_timezone: str = ""
+    default_timezone: str = DEFAULT_TIMEZONE
     welcome_max_ai_per_hour: int = 20
     welcome_burst_threshold: int = 5
     welcome_burst_seconds: float = 60
@@ -83,6 +86,7 @@ class CommunityLimits:
     playing_max_mentions: int = 10
     playing_max_rooms: int = 3
     playing_room_idle_minutes: float = 5
+    quotes_max_per_day: int = 10
 
     @classmethod
     def from_config(cls, config: Optional[Mapping[str, Any]]) -> "CommunityLimits":
@@ -91,9 +95,10 @@ class CommunityLimits:
         birthday = config.get("birthday") or {}
         weekly = config.get("weekly") or {}
         playing = config.get("playing") or {}
+        quotes = config.get("quotes") or {}
         defaults = cls()
         return cls(
-            default_timezone=str(config.get("default_timezone") or ""),
+            default_timezone=str(config.get("default_timezone") or DEFAULT_TIMEZONE),
             welcome_max_ai_per_hour=int(_number(welcome, "max_ai_per_hour", defaults.welcome_max_ai_per_hour)),
             welcome_burst_threshold=int(_number(welcome, "burst_threshold", defaults.welcome_burst_threshold, 2)),
             welcome_burst_seconds=_number(welcome, "burst_seconds", defaults.welcome_burst_seconds, 1),
@@ -116,4 +121,5 @@ class CommunityLimits:
             playing_max_mentions=int(_number(playing, "max_mentions", defaults.playing_max_mentions, 2, maximum=50)),
             playing_max_rooms=int(_number(playing, "max_rooms", defaults.playing_max_rooms, maximum=50)),
             playing_room_idle_minutes=_number(playing, "room_idle_minutes", defaults.playing_room_idle_minutes, 1),
+            quotes_max_per_day=int(_number(quotes, "max_per_day", defaults.quotes_max_per_day, maximum=1000)),
         )

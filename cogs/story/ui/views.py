@@ -182,10 +182,11 @@ class InitialStoryView(StoryTextMixin, discord.ui.View):
             existing_instance = db.get_story_instance(self.channel_id)
             self.logger.info(f"[DEBUG] 現有故事實例 - existing_instance: {existing_instance}, is_active: {existing_instance.is_active if existing_instance else None}")
             
-            if existing_instance and existing_instance.is_active:
+            if existing_instance and (existing_instance.is_active or existing_instance.is_paused):
                 self.logger.warning(f"[DEBUG] 頻道已有活躍故事")
                 await interaction.response.send_message(
-                    self._t("story", "views", "story_already_active"),
+                    self._t("story", "views", "story_already_active") if existing_instance.is_active
+                    else self._t("story", "views", "story_paused_resume_first"),
                     ephemeral=True
                 )
                 return
@@ -323,6 +324,8 @@ class ActiveStoryView(StoryTextMixin, discord.ui.View):
             
             # 將角色加入故事
             db = self.story_manager._get_db(interaction.guild_id)
+            # 以資料庫的最新狀態為準，避免舊面板把別人剛暫停的故事蓋回去
+            self.story_instance = db.get_story_instance(self.story_instance.channel_id) or self.story_instance
             self.story_instance.active_character_ids.append(character_to_join.character_id)
             db.save_story_instance(self.story_instance)
             
@@ -373,20 +376,26 @@ class ActiveStoryView(StoryTextMixin, discord.ui.View):
             
             await interaction.response.defer(ephemeral=True)
             
+            db = self.story_manager._get_db(interaction.guild_id)
+            self.story_instance = db.get_story_instance(self.story_instance.channel_id) or self.story_instance
+            if not self.story_instance.is_active and not self.story_instance.is_paused:
+                # 故事已經結束，舊面板不能把它叫回來
+                await interaction.followup.send(self._t("story", "views", "instance_not_found"), ephemeral=True)
+                return
+
             if self.story_instance.is_active:
                 # 暫停故事
-                self.story_instance.is_active = False
+                self.story_instance.pause()
                 button.label = self._t("story", "views", "resume_button")
                 button.style = discord.ButtonStyle.success
                 message = self._t("story", "views", "paused_message")
             else:
                 # 恢復故事
-                self.story_instance.is_active = True
+                self.story_instance.resume()
                 button.label = self._t("story", "views", "pause_button")
                 button.style = discord.ButtonStyle.secondary
                 message = self._t("story", "views", "resumed_message")
             
-            db = self.story_manager._get_db(interaction.guild_id)
             db.save_story_instance(self.story_instance)
             
             await interaction.edit_original_response(view=self)
@@ -442,9 +451,10 @@ class ActiveStoryView(StoryTextMixin, discord.ui.View):
             await interaction.response.defer(ephemeral=True)
             
             # 結束故事
-            self.story_instance.is_active = False
-            self.story_manager.clear_dice_results(self.story_instance.channel_id)
             db = self.story_manager._get_db(interaction.guild_id)
+            self.story_instance = db.get_story_instance(self.story_instance.channel_id) or self.story_instance
+            self.story_instance.end()
+            self.story_manager.clear_dice_results(self.story_instance.channel_id)
             db.save_story_instance(self.story_instance)
             
             # 禁用所有按鈕
@@ -502,6 +512,8 @@ class NPCSelectView(StoryTextMixin, discord.ui.View):
         logger.info(f"[DEBUG] 開始獲取可選擇的角色列表...")
         characters = character_db.get_selectable_characters(interaction.guild_id, interaction.user.id)
         logger.info(f"[DEBUG] 找到 {len(characters)} 個可選擇的角色")
+        # Discord 選單最多 25 個選項（含預設旁白）；使用者自己的角色優先
+        characters = sorted(characters, key=lambda char: char.creator_id != interaction.user.id)[:24]
         
         if characters:
             for i, char in enumerate(characters):
@@ -617,17 +629,14 @@ class NPCSelectView(StoryTextMixin, discord.ui.View):
             await interaction.response.defer(ephemeral=True)
             self.logger.info("[DEBUG] Interaction deferred.")
 
-            if not self.npc_select.values:
-                self.logger.warning("[DEBUG] No values selected in npc_select.")
-                await interaction.followup.send(self._t("story", "views", "select_at_least_one"), ephemeral=True)
-                return
+            # 沒動過選單時 values 是空的，但畫面上已預選旁白
+            selected = self.npc_select.values or ['_DEFAULT_NARRATOR_']
+            self.logger.info(f"[DEBUG] Raw selected values: {selected}")
 
-            self.logger.info(f"[DEBUG] Raw selected values: {self.npc_select.values}")
-
-            use_narrator = '_DEFAULT_NARRATOR_' in self.npc_select.values
+            use_narrator = '_DEFAULT_NARRATOR_' in selected
             self.logger.info(f"[DEBUG] use_narrator flag set to: {use_narrator}")
             
-            real_character_ids_str = [v for v in self.npc_select.values if v != '_DEFAULT_NARRATOR_']
+            real_character_ids_str = [v for v in selected if v != '_DEFAULT_NARRATOR_']
             self.logger.info(f"[DEBUG] Filtered real_character_ids_str: {real_character_ids_str}")
             
             # 角色 ID 是 UUID 字符串，不需要轉換為整數

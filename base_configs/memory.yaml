@@ -30,6 +30,15 @@ provider_options:
   # google:
   #   project_id: your-google-project
 
+# When a channel's history is full (short_term_limit), this many messages are dropped at once
+# instead of one per new message, so the model server can reuse its prompt cache between replies.
+# The history is then between (limit - step) and limit messages. Empty: a third of the limit; 0: off.
+# short_term_trim_step: 5
+
+# Memories the bot recalled stay in that channel's context for follow-up messages
+episodic_recent_ttl: 600.0 # Seconds a recalled fragment is still told to the channel's next messages
+episodic_recent_max: 5 # Recalled fragments kept per channel (the newest win)
+
 vector_search_k: 5
 keyword_search_k: 3
 message_threshold: 100 # Number of messages to trigger memory processing

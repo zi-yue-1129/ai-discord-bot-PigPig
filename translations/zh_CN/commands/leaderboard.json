@@ -11,8 +11,16 @@
         "your_rank": "你排第 {rank} 名（{value}）。",
         "you_unranked": "你还没出现在这个排行榜上。",
         "you_hidden": "你已设置不上榜（/leaderboard optout）。",
-        "hidden": "之后你不会出现在排行榜、每周回顾和成就公告里。你自己的 /profile 和 /achievements 还是看得到。",
+        "hidden": "之后你不会出现在排行榜、每周回顾和成就公告里。你自己的 /profile 和 /achievements 还是看得到。名言堂里你的名言也会撤下。",
         "shown": "你会重新出现在排行榜上。",
+        "ask_hide": "{member}，要把你从排行榜、每周回顾和成就公告里隐藏吗？你在名言堂的名言也会撤下。",
+        "ask_confirm": "确认",
+        "ask_cancel": "取消",
+        "ask_not_yours": "只有被询问的人可以回答。",
+        "ask_done": "这个问题已经回答过了。",
+        "ask_cancelled": "已取消，什么都没有变。",
+        "ask_expired": "太久没有回答，什么都没有变。",
+        "ask_replaced": "已被新的询问取代，什么都没有变。",
         "profile_hidden": "{name} 选择不公开个人资料。",
         "no_stats": "{name} 在这个服务器还没有统计数据。",
         "profile_rank": "历来排名：第 {rank} 名（共 {total} 人）",
@@ -30,7 +38,16 @@
         "title_games_week": "🎮 **本周游戏积分**",
         "title_games_month": "🎮 **本月游戏积分**",
         "title_games_all": "🎮 **历来游戏积分**",
-        "value_points": "{count} 分"
+        "title_quiz_week": "🧠 **本周问答积分**",
+        "title_quiz_month": "🧠 **本月问答积分**",
+        "title_quiz_all": "🧠 **历来问答积分**",
+        "value_points": "{count} 分",
+        "needs_games_played": "在 {value} 场游戏中得分",
+        "needs_quiz_games": "在 {value} 场问答中得分",
+        "needs_song_games": "在 {value} 场猜歌中得分",
+        "needs_chain_games": "参与 {value} 场接龙",
+        "needs_events_joined": "参加 {value} 次别人的活动",
+        "needs_events_hosted": "发起 {value} 次有人参加的活动"
     },
     "achievements": {
         "msg_100": "话匣子",
@@ -41,6 +58,14 @@
         "night_owl": "夜猫子",
         "diver": "潜水大师",
         "revived": "死而复生",
-        "veteran": "古董成员"
+        "veteran": "古董成员",
+        "game_first": "初次上场",
+        "game_50": "游戏老手",
+        "quiz_10": "问答常客",
+        "song_10": "金耳朵",
+        "chain_10": "接龙达人",
+        "party_1": "第一次赴约",
+        "party_10": "聚会常客",
+        "host_5": "组局王"
     }
 }

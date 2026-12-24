@@ -70,6 +70,14 @@
                 "confirm": "就這家！",
                 "regenerate": "下一個推薦"
             }
+        },
+        "together": {
+            "button": "一起去",
+            "modal_title": "揪人一起去",
+            "label": "什麼時候去？",
+            "placeholder": "例如：明天 19:00、2 小時後",
+            "event_title": "一起去吃：{name}",
+            "unavailable": "現在無法建立活動。"
         }
     },
     "errors": {

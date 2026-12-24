@@ -7,10 +7,11 @@
 import discord
 from discord.ext import commands
 from discord import app_commands
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Awaitable, Callable
 import asyncio
 import functools
 from addons.logging import get_logger
+from addons.settings import llm_config
 
 from .manager import SystemPromptManager
 from .permissions import PermissionValidator
@@ -23,17 +24,17 @@ from function import func
 import asyncio
 
 
-def handle_system_prompt_error(func):
-    """系統提示錯誤處理裝飾器"""
-    @functools.wraps(func)
-    async def wrapper(*args: Any, **kwargs: Any):
+def handle_system_prompt_error(command: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    """Wrap a system prompt command with localized error reporting."""
+    @functools.wraps(command)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
         interaction = args[1] if len(args) > 1 else kwargs.get('interaction')
         # 取得語言管理器
         lang_manager = interaction.client.get_cog("LanguageManager")
         guild_id = str(interaction.guild.id) if interaction.guild else "system"
         
         try:
-            return await func(*args, **kwargs)
+            return await command(*args, **kwargs)
         except PermissionError as e:
             error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "permission_denied") if lang_manager else "權限不足"
             full_message = f"❌ {error_msg}" if not str(e) else f"❌ {error_msg}: {str(e)}"
@@ -43,16 +44,16 @@ def handle_system_prompt_error(func):
             else:
                 await interaction.followup.send(full_message, ephemeral=True)
         except ValidationError as e:
-            error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "validation_failed") if lang_manager else "驗證失敗"
-            full_message = f"❌ {error_msg}: {str(e)}"
+            error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "validation_failed", error=str(e)) if lang_manager else f"驗證失敗: {e}"
+            full_message = f"❌ {error_msg}"
             
             if not interaction.response.is_done():
                 await interaction.response.send_message(full_message, ephemeral=True)
             else:
                 await interaction.followup.send(full_message, ephemeral=True)
         except SystemPromptError as e:
-            error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "operation_failed") if lang_manager else "操作失敗"
-            full_message = f"❌ {error_msg}: {str(e)}"
+            error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "operation_failed", error=str(e)) if lang_manager else f"操作失敗: {e}"
+            full_message = f"❌ {error_msg}"
             
             if not interaction.response.is_done():
                 await interaction.response.send_message(full_message, ephemeral=True)
@@ -226,15 +227,16 @@ class SystemPromptCommands(commands.Cog):
             await interaction.edit_original_response(content=f"❌ {permission_error}")
             return
 
-        # Get current effective system prompt to merge with
+        # Resolve the editable personality at the scope being modified.
         sp_cog = self.bot.get_cog("SystemPromptManagerCog")
         if sp_cog is None:
             await interaction.edit_original_response(content="❌ System prompt module is not loaded.")
             return
 
         manager = sp_cog.get_system_prompt_manager()
-        current_prompt_data = manager.get_effective_prompt(channel_id, guild_id)
-        current_prompt = current_prompt_data.get("prompt", "")
+        current_prompt = manager.get_personality_prompt(
+            guild_id, channel_id if scope_value == "channel" else None
+        )
 
         # Ask LLM to produce merged prompt
         from llm.model_manager import ModelManager
@@ -247,22 +249,30 @@ class SystemPromptCommands(commands.Cog):
                 model_priority[0], guild_id=guild_id, max_retries=1,
             )
         except Exception as exc:
+            # The interaction can display an error without saving an incomplete personality.
+            self.logger.error("Failed to load personality editor model", exc_info=True)
             await interaction.edit_original_response(content=f"❌ Failed to load language model: {exc}")
             return
 
         merge_prompt = (
-            f"You are a system prompt editor. The current system prompt is:\n\n"
+            f"You are a personality editor. The current editable personality is:\n\n"
             f"---\n{current_prompt}\n---\n\n"
             f"The user wants to change the personality as follows: {description}\n\n"
-            f"Output ONLY the complete updated system prompt with the change incorporated. "
+            f"Output ONLY the complete updated personality, at most 4000 characters, with the change incorporated. "
+            f"Include identity, tone and interaction style only. "
             f"Do not add any commentary, preamble, or explanation — just the prompt text."
         )
 
         from langchain_core.messages import HumanMessage
         try:
-            response = await model_instance.ainvoke([HumanMessage(content=merge_prompt)])
+            response = await asyncio.wait_for(
+                model_instance.ainvoke([HumanMessage(content=merge_prompt)]),
+                timeout=llm_config.llm_call_timeout,
+            )
             merged_prompt = response.content if hasattr(response, "content") else str(response)
         except Exception as exc:
+            # The interaction can display an error without saving an incomplete personality.
+            self.logger.error("Failed to generate personality", exc_info=True)
             await interaction.edit_original_response(content=f"❌ Failed to generate merged prompt: {exc}")
             return
 

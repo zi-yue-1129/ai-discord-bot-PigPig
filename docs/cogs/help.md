@@ -56,8 +56,8 @@ class HelpCog(commands.Cog):
 4. Apply cog description translations
 
 #### Embed Formatting
-1. Create structured embed with title and description
-2. Add fields for each cog and its commands
+1. One page per category (`CATEGORY_COGS`), picked from a dropdown, so no message exceeds Discord's 6000 characters
+2. Add fields for each cog and its commands, including group subcommands
 3. Format command listings with descriptions
 4. Apply appropriate styling and colors
 

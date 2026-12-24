@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import hmac
 import secrets
-from typing import Optional
+import time
+from typing import Any, Optional
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Request, Response, HTTPException
+from fastapi import APIRouter, Depends, Request, Response, HTTPException
 from fastapi.responses import RedirectResponse, JSONResponse
 
 from addons.logging import get_logger
@@ -27,16 +28,21 @@ from dashboard.auth.jwt_handler import (
     verify_refresh_token_async,
     revoke_refresh_token_async,
 )
+from dashboard.middleware.rate_limit import enforce_api_limit, enforce_auth_limit, read_json_limited
+from dashboard.services.frontend_origins import frontend_origins
 
 log = get_logger(server_id="Bot", source=__name__)
 
-router = APIRouter(prefix="/auth", tags=["auth"])
+router = APIRouter(prefix="/auth", tags=["auth"], dependencies=[Depends(enforce_api_limit)])
 
 # ── Discord OAuth2 endpoints ──────────────────────────────────────────
 DISCORD_API_BASE = "https://discord.com/api/v10"
 DISCORD_AUTHORIZE_URL = "https://discord.com/api/oauth2/authorize"
 DISCORD_TOKEN_URL = "https://discord.com/api/oauth2/token"
 SCOPES = "identify guilds"
+OAUTH_STATE_TTL = 300
+MAX_PENDING_LOGINS = 4096
+DISCORD_REQUEST_TIMEOUT = 10.0
 
 
 def _get_redirect_uri(request: Request) -> str:
@@ -55,7 +61,7 @@ def _get_redirect_uri(request: Request) -> str:
     return f"{base}/auth/discord/callback"
 
 
-def _get_bot(request: Request):
+def _get_bot(request: Request) -> Any:
     """Retrieve the bot instance attached to the FastAPI app state.
 
     Args:
@@ -67,9 +73,38 @@ def _get_bot(request: Request):
     return request.app.state.bot
 
 
+def _pending_logins(request: Request) -> dict[str, tuple[float, str]]:
+    """Return this dashboard's bounded, in-memory frontend OAuth state store."""
+    if not hasattr(request.app.state, "oauth_logins"):
+        request.app.state.oauth_logins = {}
+    return request.app.state.oauth_logins
+
+
+def _issue_frontend_state(request: Request, redirect_uri: str) -> str:
+    """Create a short-lived state token bound to the OAuth redirect URI."""
+    pending = _pending_logins(request)
+    now = time.monotonic()
+    for state, (expires, _) in list(pending.items()):
+        if expires <= now:
+            del pending[state]
+    if len(pending) >= MAX_PENDING_LOGINS:
+        raise HTTPException(status_code=503, detail="Too many pending logins. Please try again later.")
+    state = secrets.token_urlsafe(32)
+    pending[state] = (now + OAUTH_STATE_TTL, redirect_uri)
+    return state
+
+
+def _consume_frontend_state(request: Request, state: Any, redirect_uri: str) -> None:
+    """Require and consume an unexpired state issued for the supplied redirect URI."""
+    pending = _pending_logins(request)
+    login = pending.pop(state, None) if isinstance(state, str) else None
+    if login is None or login[0] <= time.monotonic() or login[1] != redirect_uri:
+        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state. Please start login again.")
+
+
 # ── Routes ────────────────────────────────────────────────────────────
 
-@router.get("/discord/login")
+@router.get("/discord/login", dependencies=[Depends(enforce_auth_limit)])
 async def discord_login(request: Request) -> RedirectResponse:
     """Redirect the user to the Discord OAuth2 authorization page.
 
@@ -106,7 +141,7 @@ async def discord_login(request: Request) -> RedirectResponse:
     return response
 
 
-@router.get("/discord/authorize-url")
+@router.get("/discord/authorize-url", dependencies=[Depends(enforce_auth_limit)])
 async def discord_authorize_url(request: Request) -> JSONResponse:
     """Return the Discord OAuth2 authorization URL as JSON.
 
@@ -125,8 +160,8 @@ async def discord_authorize_url(request: Request) -> JSONResponse:
 
     log.info(f"[authorize-url] Received query_origin={query_origin}, referer={referer}, origin={origin}")
 
-    dashboard_cfg = getattr(base_config, "dashboard", {})
-    cors_origins = dashboard_cfg.get("cors_origins", ["http://localhost:5173"])
+    dashboard_cfg = getattr(base_config, "dashboard", {}) or {}
+    cors_origins = frontend_origins(dashboard_cfg)
     frontend_url = cors_origins[0]
 
     # Dynamically match requested origin against allowed cors_origins
@@ -160,12 +195,13 @@ async def discord_authorize_url(request: Request) -> JSONResponse:
         "redirect_uri": redirect_uri,
         "response_type": "code",
         "scope": SCOPES,
+        "state": _issue_frontend_state(request, redirect_uri),
     }
     url = f"{DISCORD_AUTHORIZE_URL}?{urlencode(params)}"
-    return JSONResponse({"url": url})
+    return JSONResponse({"url": url}, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/discord/exchange")
+@router.post("/discord/exchange", dependencies=[Depends(enforce_auth_limit)])
 async def discord_exchange(request: Request) -> JSONResponse:
     """Exchange a Discord authorization code for a JWT.
 
@@ -173,16 +209,21 @@ async def discord_exchange(request: Request) -> JSONResponse:
     with ?code=. The browser never visits the backend domain.
     """
     log.info("[discord_exchange] Exchange request initiated")
+    body = await read_json_limited(request)
+    code = body.get("code")
+    redirect_uri = body.get("redirect_uri")
+    if not isinstance(code, str) or not code or not isinstance(redirect_uri, str) or not redirect_uri:
+        raise HTTPException(status_code=400, detail="Missing code or redirect_uri")
+    # A browser cannot exchange a login initiated for a different frontend origin.
+    origin = request.headers.get("origin")
+    if origin is not None and origin != redirect_uri.removesuffix("/callback"):
+        raise HTTPException(status_code=403, detail="OAuth origin does not match the redirect URI")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415, detail="OAuth exchange requires application/json")
+    _consume_frontend_state(request, body.get("state"), redirect_uri)
     try:
-        body = await request.json()
-        code: Optional[str] = body.get("code")
-        redirect_uri: Optional[str] = body.get("redirect_uri")
         log.info(f"[discord_exchange] Received code={'present' if code else 'missing'}, redirect_uri={redirect_uri}")
-
-        if not code or not redirect_uri:
-            return JSONResponse(status_code=400, content={"detail": "Missing code or redirect_uri"})
-
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=DISCORD_REQUEST_TIMEOUT) as client:
             log.info(f"[discord_exchange] Posting to Discord token URL: {DISCORD_TOKEN_URL}")
             token_resp = await client.post(
                 DISCORD_TOKEN_URL,
@@ -272,7 +313,7 @@ async def discord_exchange(request: Request) -> JSONResponse:
 
 
 
-@router.get("/discord/callback")
+@router.get("/discord/callback", dependencies=[Depends(enforce_auth_limit)])
 async def discord_callback(
     request: Request,
     code: Optional[str] = None,
@@ -303,7 +344,7 @@ async def discord_callback(
     """
     # Validate CSRF state before touching the authorization code.
     stored_state = request.cookies.get("oauth_state")
-    if not state or not stored_state or not hmac.compare_digest(state, stored_state):
+    if not state or not stored_state or not hmac.compare_digest(state.encode(), stored_state.encode()):
         raise HTTPException(status_code=400, detail="Invalid OAuth state")
 
     if not code:
@@ -312,7 +353,7 @@ async def discord_callback(
     redirect_uri = _get_redirect_uri(request)
 
     # Exchange code for Discord access token
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=DISCORD_REQUEST_TIMEOUT) as client:
         token_resp = await client.post(
             DISCORD_TOKEN_URL,
             data={
@@ -385,8 +426,8 @@ async def discord_callback(
     log.info(f"Dashboard login: user={username} ({user_id}), role={role}")
 
     # Get frontend URL from config
-    dashboard_cfg = getattr(base_config, "dashboard", {})
-    cors_origins = dashboard_cfg.get("cors_origins", ["http://localhost:5173"])
+    dashboard_cfg = getattr(base_config, "dashboard", {}) or {}
+    cors_origins = frontend_origins(dashboard_cfg)
     frontend_url = cors_origins[0].rstrip("/")
 
     # Deliver the access token via URL fragment, not query string, so it is

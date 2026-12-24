@@ -90,7 +90,6 @@ class MusicControlView(discord.ui.View):
         self.current_embed = None
         self.song_info = song_info  # Store song_info
         self.lang_manager: Optional[LanguageManager] = None
-        self._is_updating = False
         self.update_task = None
         self.current_position = 0
 
@@ -276,8 +275,20 @@ class MusicControlView(discord.ui.View):
         # 備用機制
         return "開啟" if is_enabled else "關閉"
 
-    async def update_button_state(self, update_message: bool = True):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Accepts button interactions only from this view's current message."""
+        if (not self.is_finished() and self.message is not None and interaction.message is not None
+                and interaction.message.id == self.message.id):
+            return True
+        await asyncio.wait_for(interaction.response.send_message(
+            self._translate_music("controls", "update_failed"), ephemeral=True
+        ), timeout=15)
+        return False
+
+    async def update_button_state(self, update_message: bool = True) -> None:
         """Update button states based on current playback and mode status"""
+        if self.is_finished():
+            return
         voice_client = self.get_voice_client()
         guild_id = self.guild.id
         queue_manager = self.get_queue_manager()
@@ -331,6 +342,40 @@ class MusicControlView(discord.ui.View):
             except Exception as e:
                 log.error(f"Failed to update button state: {e}")
 
+    def _adopt_message(self, new_message: discord.Message) -> discord.Message:
+        """Makes ``new_message`` the player panel, also where the next song looks for the old one.
+
+        Returns:
+            The panel it replaces.
+        """
+        old_message, self.message = self.message, new_message
+        state = self.get_state_manager().get_state(self.guild.id)
+        state.ui_messages = [message for message in state.ui_messages if message is not old_message] + [new_message]
+        if state.current_message is None or state.current_message is old_message:
+            state.current_message = new_message
+        return old_message
+
+    async def _repost_player(self) -> bool:
+        """Replaces the player and tracks it before attempting to delete its predecessor."""
+        new_message = await asyncio.wait_for(
+            self.message.channel.send(embed=self.current_embed, view=self, silent=True), timeout=30
+        )
+        if self.is_finished():
+            # Playback ended while Discord was sending the replacement.
+            await asyncio.wait_for(new_message.delete(), timeout=30)
+            return False
+        old_message = self._adopt_message(new_message)
+        try:
+            await asyncio.wait_for(old_message.delete(), timeout=30)
+        except discord.NotFound:
+            log.debug("The previous player panel was already removed.")
+        except (discord.HTTPException, asyncio.TimeoutError) as error:
+            log.warning(f"Failed to delete the previous player panel: {error}")
+            if not self.is_finished():
+                # Retry its deletion when the song or voice session ends.
+                self.get_state_manager().get_state(self.guild.id).ui_messages.append(old_message)
+        return True
+
     async def refresh_queue_field(self) -> bool:
         """Brings the shown queue list up to date (songs may have been added or removed).
 
@@ -365,18 +410,14 @@ class MusicControlView(discord.ui.View):
         if self.update_task:
             self.update_task.cancel()
             self.update_task = None
-            self._is_updating = False
 
-    async def update_progress(self, duration):
+    async def update_progress(self, duration: int) -> None:
+        """Keeps progress and panel controls up to date while the view is active."""
         # 如果是直播，則不更新進度
         if self.song_info.get('is_live', False):
             return
 
         try:
-            if self._is_updating:
-                return
-
-            self._is_updating = True
             await self.update_button_state()
             update_interval = 5
             last_update = 0
@@ -387,8 +428,10 @@ class MusicControlView(discord.ui.View):
                 while True:
                     voice_client = self.get_voice_client()
                     if not voice_client or not voice_client.is_connected():
-                        await self.update_button_state()
-                        break
+                        if self.is_finished() or voice_client is None:
+                            break
+                        await asyncio.sleep(1)
+                        continue
 
                     # When paused, wait without advancing position or updating UI
                     if voice_client.is_paused():
@@ -401,7 +444,7 @@ class MusicControlView(discord.ui.View):
 
                     position = getattr(self.get_state_manager().get_state(self.guild.id), "position", None)
                     self.current_position = int(position) if isinstance(position, (int, float)) and position else self.current_position + 1
-                    if self.current_position > duration:
+                    if duration > 0 and self.current_position > duration:
                         await self.update_button_state()
                         break
 
@@ -410,12 +453,11 @@ class MusicControlView(discord.ui.View):
                     # Refresh message periodically to keep it at the bottom of chat
                     if current_time - last_message_refresh >= message_refresh_interval:
                         try:
-                            new_message = await self.message.channel.send(embed=self.current_embed, view=self)
-                            await self.message.delete()
-                            self.message = new_message
+                            if not await self._repost_player():
+                                break
                             last_message_refresh = current_time
-                        except Exception as e:
-                            log.error(f"刷新訊息失敗: {e}")
+                        except (discord.HTTPException, asyncio.TimeoutError) as error:
+                            log.warning(f"Failed to refresh player panel: {error}")
                             break
 
                     # Update progress bar every update_interval seconds (more often while synced lyrics show)
@@ -443,19 +485,17 @@ class MusicControlView(discord.ui.View):
 
                                 await self.message.edit(embed=self.current_embed, view=self)
                                 last_update = current_time
+                            except discord.errors.NotFound:
+                                break  # the panel is gone; the next one has its own updater
                             except discord.errors.HTTPException as e:
                                 if e.code == 50027:  # Invalid Webhook Token
                                     try:
-                                        new_message = await self.message.channel.send(embed=self.current_embed, view=self)
-                                        try:
-                                            await self.message.delete()
-                                        except discord.errors.NotFound:
-                                            pass
-                                        self.message = new_message
+                                        if not await self._repost_player():
+                                            break
                                         last_update = current_time
                                         log.info("Successfully recreated message in update_progress")
-                                    except Exception as inner_e:
-                                        log.error(f"Failed to recreate message in update_progress: {inner_e}")
+                                    except (discord.HTTPException, asyncio.TimeoutError) as error:
+                                        log.warning(f"Failed to recreate player panel: {error}")
                                         break
                                 else:
                                     log.error(f"更新進度條位置失敗: {e}")
@@ -463,8 +503,8 @@ class MusicControlView(discord.ui.View):
                     # Check twice a second while synced lyrics show so a line change is not missed by long.
                     await asyncio.sleep(0.5 if lyrics_shown else 1)
             finally:
-                self._is_updating = False
-                if hasattr(self, 'update_task'):
+                # A cancelled updater ends after its replacement was stored: leave that one alone.
+                if self.update_task is asyncio.current_task():
                     self.update_task = None
         except Exception as e:
             log.error(f"Progress update error: {e}")
@@ -473,43 +513,25 @@ class MusicControlView(discord.ui.View):
             except Exception as view_error:
                 log.error(f"Failed to update button state after error: {view_error}")
 
-    async def update_embed(self, interaction: discord.Interaction, title: str, color: discord.Color = discord.Color.blue()):
-        """Update the embed with error handling and message recreation"""
-        if not (self.current_embed and self.message):
+    async def update_embed(self, interaction: discord.Interaction, title: str,
+                           color: discord.Color = discord.Color.blue()) -> None:
+        """Updates the player embed, replacing an expired webhook message if needed."""
+        if self.is_finished() or not (self.current_embed and self.message):
             return
-
         self.current_embed.title = title
         self.current_embed.color = color
-
-        async def try_edit_or_recreate(message, embed, view):
-            try:
-                await message.edit(embed=embed)
-                return message
-            except discord.errors.HTTPException as e:
-                if e.code == 50027:  # Invalid Webhook Token
-                    try:
-                        # Create new message
-                        new_message = await message.channel.send(embed=embed, view=view)
-                        # Try to delete old message
-                        try:
-                            await message.delete()
-                        except (discord.errors.NotFound, discord.errors.Forbidden):
-                            pass
-                        log.info("Successfully recreated message")
-                        return new_message
-                    except Exception as inner_e:
-                        log.error(f"Failed to recreate message: {inner_e}")
-                        return None
-                else:
-                    log.error(f"Failed to update embed: {e}")
-                    return None
-            except Exception as e:
-                log.error(f"Unexpected error in update_embed: {e}")
-                return None
-
-        new_message = await try_edit_or_recreate(self.message, self.current_embed, self)
-        if new_message:
-            self.message = new_message
+        try:
+            await asyncio.wait_for(self.message.edit(embed=self.current_embed), timeout=30)
+        except discord.HTTPException as error:
+            if error.code == 50027:  # Invalid Webhook Token
+                try:
+                    await self._repost_player()
+                except (discord.HTTPException, asyncio.TimeoutError) as repost_error:
+                    log.warning(f"Failed to recreate player panel: {repost_error}")
+            else:
+                log.warning(f"Failed to update player embed: {error}")
+        except asyncio.TimeoutError:
+            log.warning("Timed out updating the player embed.")
 
     @discord.ui.button(emoji='⏮️', style=discord.ButtonStyle.gray, custom_id="previous", row=0)
     async def previous(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -530,7 +552,8 @@ class MusicControlView(discord.ui.View):
         await self.skip_callback(interaction)
 
     @discord.ui.button(emoji='⏹️', style=discord.ButtonStyle.red, custom_id="stop", row=0)
-    async def stop(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def stop_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Stops playback when the listener presses the stop button."""
         await self.stop_callback(interaction)
         if not interaction.response.is_done():
             await interaction.response.defer()

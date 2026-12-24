@@ -337,10 +337,21 @@ async def test_hiding_only_ever_changes_the_person_asking_and_cannot_be_undone_f
     # No argument: it cannot name another member, and it cannot show anyone again.
     assert set(tool.args) == set()
 
+    asked: List[Any] = []
+
+    async def send(content: Any = None, **kwargs: Any) -> Any:
+        asked.append(kwargs["view"])
+        return SimpleNamespace()
+
+    world.here.send = send
+    world.here.guild = world.guild
     reply = await tool.coroutine()
 
+    # Text in the chat can make the model call the tool: nothing changes without their press.
+    assert "Confirm" in reply and world.store.optouts(GUILD_ID) == set()
+    assert asked[0].owner_id == AUTHOR_ID
+    await asked[0].on_confirm()
     assert world.store.optouts(GUILD_ID) == {AUTHOR_ID}
-    assert "/leaderboard optout hide:False" in reply
 
 
 # ------------------------------------------------------------------ recap

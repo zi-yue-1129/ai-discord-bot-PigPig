@@ -19,6 +19,7 @@ def _config(**overrides: Any) -> SimpleNamespace:
         "image": SimpleNamespace(enabled=True, max_dimension=1024),
         "pdf": SimpleNamespace(enabled=True, max_pages=7),
         "video": SimpleNamespace(enabled=True, max_frames=3),
+        "text": SimpleNamespace(enabled=True, max_chars=500),
     }
     sections.update(overrides)
     return SimpleNamespace(**sections)
@@ -31,6 +32,7 @@ def test_every_enabled_kind_is_described_with_its_live_limits(monkeypatch: pytes
         "images (resized to fit 1024 px)",
         "PDF files (first 7 pages, read as images)",
         "videos (up to 3 still frames, no sound)",
+        "text and code files (long ones shortened to 500 characters)",
     ]
 
 
@@ -41,6 +43,7 @@ def test_a_disabled_kind_is_not_described(monkeypatch: pytest.MonkeyPatch) -> No
     assert attachment_processor.describe_supported_attachments() == [
         "images (resized to fit 1024 px)",
         "videos (up to 3 still frames, no sound)",
+        "text and code files (long ones shortened to 500 characters)",
     ]
 
 

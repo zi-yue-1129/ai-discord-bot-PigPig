@@ -9,6 +9,7 @@ import json
 import zipfile
 import shutil
 import asyncio
+import tempfile
 from addons.logging import get_logger
 from datetime import datetime
 from typing import Dict, Any, Optional
@@ -18,7 +19,7 @@ log = get_logger(server_id="Bot", source=__name__)
 
 from .checker import VersionChecker
 from .downloader import UpdateDownloader
-from .security import UpdatePermissionChecker, BackupManager, ConfigProtector
+from .security import UpdatePermissionChecker, BackupManager, ConfigProtector, _replace_path
 from .notifier import DiscordNotifier
 from .restart import GracefulRestartManager
 from addons.settings import update_config
@@ -225,9 +226,8 @@ class UpdateManager:
                     self.status_tracker.update_status("updating", 10, "創建系統備份...")
                     await self.notifier.notify_update_progress("創建備份", 10)
                     
-                    backup_id = self.backup_manager.create_backup(
-                        self.config["security"]["protected_files"]
-                    )
+                    # Snapshot only the release items that will actually be replaced.
+                    backup_id = self.backup_manager.create_backup([])
                     self.update_logger.update_log(details={"backup_id": backup_id})
                     self.logger.info(f"備份創建成功: {backup_id}")
                 
@@ -248,7 +248,9 @@ class UpdateManager:
                 self.status_tracker.update_status("updating", 60, "安裝更新...")
                 await self.notifier.notify_update_progress("安裝更新", 60)
                 
-                success = await self._install_update(download_path, update_info["latest_version"])
+                success = await self._install_update(
+                    download_path, update_info["latest_version"], backup_id
+                )
                 
                 if success:
                     # 5. 清理舊備份
@@ -330,25 +332,23 @@ class UpdateManager:
                     "backup_id": backup_id
                 }
     
-    async def _install_update(self, download_path: str, version: str) -> bool:
-        """
-        安裝更新
-        
+    async def _install_update(self, download_path: str, version: str, backup_id: Optional[str] = None) -> bool:
+        """Install a release after backing up the paths it will replace.
+
         Args:
-            download_path: 下載檔案路徑
-            version: 版本號
-            
+            download_path: Downloaded release archive.
+            version: Release version.
+            backup_id: Backup to record the original code in, if enabled.
+
         Returns:
-            安裝是否成功
+            True after successful installation and verification.
         """
+        temp_dir = None
         try:
-            self.logger.info(f"開始安裝更新: {version}")
-            
-            # 創建臨時目錄
-            temp_dir = "temp/update"
-            if os.path.exists(temp_dir):
-                shutil.rmtree(temp_dir)
-            os.makedirs(temp_dir, exist_ok=True)
+            self.logger.info("Installing update %s", version)
+
+            os.makedirs("temp", exist_ok=True)
+            temp_dir = tempfile.mkdtemp(prefix="update-", dir="temp")
             
             # 解壓更新檔案
             with zipfile.ZipFile(download_path, 'r') as zip_file:
@@ -379,108 +379,43 @@ class UpdateManager:
             
             self.logger.info(f"找到源代碼目錄: {source_dir}")
             
-            # 獲取保護檔案列表
-            protected_files = set(self.config["security"]["protected_files"])
-            protected_files.add("temp")  # 保護臨時目錄
-            protected_files.add("data/backups")  # 保護備份目錄
-            
-            # 增強 Git 保護邏輯
-            self.logger.info("🛡️ === Git 保護檢查開始 ===")
-            git_items = [item for item in os.listdir(".") if item.startswith('.git')]
-            if git_items:
-                self.logger.info(f"🔍 檢測到 Git 相關項目: {git_items}")
-                for git_item in git_items:
-                    protected_files.add(git_item)
-                    self.logger.info(f"🛡️ 已保護 Git 項目: {git_item}")
-            else:
-                self.logger.info("ℹ️ 未檢測到 Git 相關項目")
-            
-            self.logger.info(f"🛡️ 最終保護列表: {sorted(protected_files)}")
-            
-            # 刪除舊檔案（除了保護檔案）
-            current_items = set(os.listdir("."))
-            self.logger.info("🗑️ === 開始清理舊檔案 ===")
-            
-            for item in current_items:
-                should_protect = (
-                    item in protected_files or
-                    item.startswith('.git') or
-                    item.startswith('.env') or
-                    any(item.startswith(pf.rstrip('/')) for pf in protected_files if pf.endswith('/'))
+            protected_files = {
+                os.path.normpath(path).split(os.sep)[0]
+                for path in self.config["security"]["protected_files"]
+            }
+            protected_files.add("temp")
+            release_items = [
+                item for item in sorted(os.listdir(source_dir))
+                if item not in protected_files and not self.backup_manager.is_protected_path(item)
+            ]
+            replaced_items = [item for item in release_items if os.path.lexists(item)]
+            new_items = [item for item in release_items if item not in replaced_items]
+
+            if backup_id:
+                await asyncio.to_thread(
+                    self.backup_manager.add_items_to_backup, backup_id, replaced_items, new_items
                 )
-                
-                if should_protect:
-                    self.logger.info(f"🛡️ 保護項目: {item}")
-                    continue
-                    
-                item_path = os.path.join(".", item)
+
+            for item in release_items:
+                _replace_path(os.path.join(source_dir, item), item)
+                self.logger.info("Installed release item %s", item)
+
+            if not self._verify_installation():
+                raise RuntimeError("Installation verification failed")
+            self.logger.info("Update installed successfully")
+            return True
+
+        except Exception as error:
+            self.logger.error("Update installation failed", exception=error, exc_info=True)
+            await func.report_error(error, "addons/update/manager.py/_install_update")
+            raise
+        finally:
+            if temp_dir is not None:
                 try:
-                    if os.path.isdir(item_path):
-                        shutil.rmtree(item_path)
-                        self.logger.info(f"🗑️ 已刪除舊目錄: {item}")
-                    else:
-                        os.remove(item_path)
-                        self.logger.info(f"🗑️ 已刪除舊檔案: {item}")
-                except Exception as e:
-                    self.logger.warning(f"❌ 刪除項目失敗 {item}: {e}")
-                    await func.report_error(e, f"addons/update/manager.py/_install_update/delete/{item}")
-            
-            self.logger.info("✅ 舊檔案清理完成")
-            
-            # 複製新檔案 - 增強保護
-            self.logger.info("📦 === 開始複製新檔案 ===")
-            
-            for item in os.listdir(source_dir):
-                should_skip = (
-                    item in protected_files or
-                    item.startswith('.git') or
-                    item.startswith('.env') or
-                    any(item.startswith(pf.rstrip('/')) for pf in protected_files if pf.endswith('/'))
-                )
-                
-                if should_skip:
-                    self.logger.info(f"⏭️ 跳過保護項目: {item}")
-                    continue
-                    
-                source_item = os.path.join(source_dir, item)
-                dest_item = os.path.join(".", item)
-                
-                # 額外檢查目標位置是否為受保護的 Git 目錄
-                if os.path.exists(dest_item) and item.startswith('.git'):
-                    self.logger.warning(f"🛡️ 目標位置存在 Git 目錄，跳過覆蓋: {item}")
-                    continue
-                
-                try:
-                    if os.path.isdir(source_item):
-                        shutil.copytree(source_item, dest_item, dirs_exist_ok=True)
-                        self.logger.info(f"📁 已複製新目錄: {item}")
-                    else:
-                        shutil.copy2(source_item, dest_item)
-                        self.logger.info(f"📄 已複製新檔案: {item}")
-                except Exception as e:
-                    self.logger.warning(f"❌ 複製項目失敗 {item}: {e}")
-                    await func.report_error(e, f"addons/update/manager.py/_install_update/copy/{item}")
-            
-            self.logger.info("✅ 新檔案複製完成")
-            
-            # 清理臨時目錄
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            
-            # 驗證安裝
-            if self._verify_installation():
-                self.logger.info("更新安裝成功")
-                return True
-            else:
-                raise Exception("安裝驗證失敗")
-                
-        except Exception as e:
-            self.logger.error(f"安裝更新時發生錯誤: {e}")
-            await func.report_error(e, "addons/update/manager.py/_install_update")
-            # 清理可能的臨時檔案
-            if os.path.exists("temp/update"):
-                shutil.rmtree("temp/update", ignore_errors=True)
-            raise e
-    
+                    shutil.rmtree(temp_dir)
+                except OSError as error:
+                    self.logger.error("Could not clean up update directory %s", temp_dir, exception=error, exc_info=True)
+
     def _verify_installation(self) -> bool:
         """驗證安裝是否成功"""
         try:

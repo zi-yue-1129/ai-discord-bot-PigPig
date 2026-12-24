@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 @dataclass
 class PlayerState:
     current_song: Optional[Dict[str, Any]] = None
+    # The song taken from the queue that is being downloaded or posted and not yet playing.
+    preparing: Optional[Dict[str, Any]] = None
     last_played_song: Optional[Dict[str, Any]] = None
     current_message: Optional[discord.Message] = None
     current_view: Optional[Any] = None
@@ -65,10 +67,20 @@ class StateManager:
             setattr(state, key, value)
 
     def cancel_player_loop(self, guild_id: int):
-        """Cancel any running player loop task for a guild."""
+        """Cancel any running player loop task for a guild.
+
+        A loop that calls this itself (it moves on to the next song) is only forgotten:
+        cancelling it would cut off the rest of what it is doing.
+        """
         state = self.get_state(guild_id)
-        if state.player_loop_task and not state.player_loop_task.done():
-            state.player_loop_task.cancel()
+        task = state.player_loop_task
+        if task and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
         state.player_loop_task = None
 
     def clear_state(self, guild_id: int):

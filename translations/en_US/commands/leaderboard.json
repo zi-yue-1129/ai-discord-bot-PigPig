@@ -11,8 +11,16 @@
         "your_rank": "You are #{rank} ({value}).",
         "you_unranked": "You are not on this leaderboard yet.",
         "you_hidden": "You are hidden from leaderboards (/leaderboard optout).",
-        "hidden": "You are now hidden from leaderboards, weekly recaps and achievement announcements. You can still see your own /profile and /achievements.",
+        "hidden": "You are now hidden from leaderboards, weekly recaps and achievement announcements. You can still see your own /profile and /achievements. Your hall of fame quotes are taken down too.",
         "shown": "You will show up on leaderboards again.",
+        "ask_hide": "{member}, hide yourself from rankings, recaps and achievement announcements? Your hall of fame quotes are taken down too.",
+        "ask_confirm": "Confirm",
+        "ask_cancel": "Cancel",
+        "ask_not_yours": "Only the person asked can answer.",
+        "ask_done": "This question was already answered.",
+        "ask_cancelled": "Cancelled; nothing changed.",
+        "ask_expired": "No answer in time; nothing changed.",
+        "ask_replaced": "Replaced by a newer question; nothing changed.",
         "profile_hidden": "{name} has chosen to keep their profile private.",
         "no_stats": "There are no stats for {name} on this server yet.",
         "profile_rank": "All-time rank: #{rank} of {total}",
@@ -30,7 +38,16 @@
         "title_games_week": "🎮 **Most game points this week**",
         "title_games_month": "🎮 **Most game points this month**",
         "title_games_all": "🎮 **Most game points of all time**",
-        "value_points": "{count} points"
+        "title_quiz_week": "🧠 **Most quiz points this week**",
+        "title_quiz_month": "🧠 **Most quiz points this month**",
+        "title_quiz_all": "🧠 **Most quiz points of all time**",
+        "value_points": "{count} points",
+        "needs_games_played": "score in {value} games",
+        "needs_quiz_games": "score in {value} quizzes",
+        "needs_song_games": "score in {value} guess-the-song games",
+        "needs_chain_games": "play in {value} word chains",
+        "needs_events_joined": "join {value} of other people's events",
+        "needs_events_hosted": "host {value} events others joined"
     },
     "achievements": {
         "msg_100": "Chatterbox",
@@ -41,6 +58,14 @@
         "night_owl": "Night Owl",
         "diver": "Deep Diver",
         "revived": "Back From the Dead",
-        "veteran": "Vintage Member"
+        "veteran": "Vintage Member",
+        "game_first": "First game",
+        "game_50": "Game veteran",
+        "quiz_10": "Quiz regular",
+        "song_10": "Golden ear",
+        "chain_10": "Chain master",
+        "party_1": "First outing",
+        "party_10": "Party regular",
+        "host_5": "Great host"
     }
 }

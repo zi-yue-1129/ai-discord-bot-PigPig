@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import os
 import time
 import discord
@@ -7,7 +8,9 @@ from discord import app_commands
 from addons.logging import get_logger
 log = get_logger(source=__name__, server_id="system")
 logger = log
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from addons.settings import music_config
@@ -20,11 +23,12 @@ from .music_lib.prefetch import Prefetcher
 from .music_lib.recommender import TasteMemory
 from .music_lib.taste_store import TasteStore
 from .music_lib.music_store import MusicStore
-from .music_lib.filters import get_preset
+from .music_lib.filters import filter_chain, get_preset
 from .music_lib.lyrics import LyricsClient, synced_excerpt
+from .music_lib import session_store
 from .music_lib.playlists import PlaylistService
 from .music_lib.requests import RequestChannel
-from .music_lib.service import HISTORY_SIZE, MusicService, classify_query
+from .music_lib.service import FAILED_PLAY_DISCONNECT_SECONDS, HISTORY_SIZE, MusicService, classify_query
 from .music_lib.ui_manager import UIManager
 from .music_lib.ui.controls import remove_queue_field, set_queue_field
 from .music_lib.ui.text import format_clock, shorten
@@ -38,10 +42,16 @@ MAX_CONSECUTIVE_FAILURES = 3
 PAUSED_DISCONNECT_SECONDS = 300
 # How long the bot waits in a voice channel nobody is in before it leaves and removes the panel.
 EMPTY_CHANNEL_DISCONNECT_SECONDS = 60
-# How long the player loop waits for discord.py to bring a dropped voice connection back.
+# How long the player loop waits for the bot to be back in voice once discord.py dropped the connection.
 VOICE_RECONNECT_GRACE_SECONDS = 15
+# Give discord.py time for a slow retry, while bounding a stale voice client.
+VOICE_RECONNECT_TIMEOUT_SECONDS = 120
 # How long the "queue finished" message stays before the bot leaves the voice channel.
 QUEUE_END_DISCONNECT_SECONDS = 10
+# How often the players are saved, so a restart can pick them up again.
+SESSION_SAVE_SECONDS = 10
+# A saved player older than this is not resumed: the listeners have moved on.
+SESSION_RESTORE_MAX_AGE_SECONDS = 1800
 
 # Columns a song title may take in the queue list (full-width characters count twice), so a
 # line with its length and requester still fits on one row of the player interface.
@@ -83,6 +93,16 @@ class YTMusic(commands.Cog):
         self.disconnect_timers = {}
         # Background tasks that delete a finished song's file once its download completes.
         self._cleanup_tasks: set = set()
+        # Only one song change at a time per guild (two requests must not both start one).
+        self._play_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # Joining and leaving a voice channel never overlap.
+        self._session_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._autoplay_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # Requests being looked up right now: the idle timer must not leave under them.
+        self._pending_requests: Counter = Counter()
+        # Bumped whenever a guild's session is torn down, so slow work started before is dropped.
+        self._session_ids: Counter = Counter()
+        self._background_tasks: set = set()
         # Monotonic clock used to measure how long a song has really played (replaced in tests).
         self._clock = time.monotonic
         # What each guild plays, requests and skips; guides autoplay recommendations.
@@ -95,6 +115,10 @@ class YTMusic(commands.Cog):
         )
         self.service = MusicService(self, music_config.ai, music_config.streaming)
         self.lyrics = LyricsClient(music_config.lyrics)
+        self.sessions = session_store.SessionStore(Path(library.database_path).with_name("sessions.db"))
+        self._saved_sessions: set = set()
+        self._session_saver: Optional[asyncio.Task] = None
+        self._sessions_restored = False
         self.playlists = PlaylistService(self)
         self.requests = RequestChannel(self)
         self.prefetcher = Prefetcher(
@@ -228,8 +252,8 @@ class YTMusic(commands.Cog):
 
     @app_commands.command(name="play", description="Play a video by link or keywords, or refresh the player")
     @app_commands.describe(query="Video link or keywords (leave empty to refresh the player)", insert="Play it next, ahead of the queue")
-    async def play(self, interaction: discord.Interaction, query: Optional[str] = None, insert: bool = False):
-        """播放音樂或刷新UI命令"""
+    async def play(self, interaction: discord.Interaction, query: Optional[str] = None, insert: bool = False) -> None:
+        """Plays a requested song or refreshes the player panel."""
         guild_id = interaction.guild.id
         if not self.lang_manager: # Ensure lang_manager is loaded
             self.lang_manager = self.bot.get_cog("LanguageManager")
@@ -246,7 +270,8 @@ class YTMusic(commands.Cog):
 
         # While music is playing (or paused) only people in the bot's channel may use /play.
         current_client = interaction.guild.voice_client
-        if (current_client is not None and not self._is_idle(current_client)
+        if (current_client is not None
+                and (self._is_busy(guild_id, current_client) or self._pending_requests[guild_id])
                 and not user_shares_voice_channel(interaction.user, current_client)):
             await interaction.response.send_message(
                 self.lang_manager.translate(str(guild_id), "system", "music", "controls", "not_in_channel"),
@@ -256,20 +281,33 @@ class YTMusic(commands.Cog):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
 
+        if query:
+            async with self.serving_request(interaction.guild):
+                await self._connect_and_play(interaction, query, insert)
+        else:
+            await self._connect_and_play(interaction, query, insert)
+
+    async def _connect_and_play(self, interaction: discord.Interaction, query: Optional[str], insert: bool) -> None:
+        """Joins the requester's channel and serves a deferred ``/play``."""
+        guild_id = interaction.guild.id
         # 連接至語音頻道
         channel = interaction.user.voice.channel
         if interaction.guild.voice_client is None:
             try:
-                await channel.connect()
+                await self.connect_voice(interaction.guild, channel)
             except Exception as e:
                 await func.report_error(e, "music.py/play/channel.connect")
                 title = self.lang_manager.translate(str(guild_id), "commands", "play", "errors", "voice_connect_failed")
                 embed = discord.Embed(title=f"❌ | {title}", color=discord.Color.red())
                 await interaction.edit_original_response(embed=embed)
                 return
-        elif interaction.guild.voice_client.channel != channel:
-            # The bot is idle in another channel (busy was refused above): follow the requester.
-            await interaction.guild.voice_client.move_to(channel)
+        if interaction.guild.voice_client is None or interaction.guild.voice_client.channel != channel:
+            # The bot is idle in another channel (busy was refused above): follow the requester,
+            # unless a song started there meanwhile.
+            failure = await self.service._ensure_voice(PlaybackContext.from_interaction(interaction))
+            if failure:
+                await self._edit_with_failure(interaction, failure)
+                return
 
         # 如果沒有提供查詢，刷新UI
         if not query:
@@ -296,7 +334,12 @@ class YTMusic(commands.Cog):
         # 如果有提供查詢，將音樂加入播放清單
         logger.info(f"[音樂] 伺服器 ID： {interaction.guild.name}, 使用者名稱： {interaction.user.name}, 使用者輸入： {query}")
         
+        session = self._session_ids[guild_id]
         query, problem = await self.service.resolve_query(query)
+        stopped = self.service._left_meanwhile(guild_id, session)
+        if stopped:
+            await self._edit_with_failure(interaction, stopped)
+            return
         if problem:
             title = self.lang_manager.translate(str(interaction.guild.id), "commands", "play", "errors", "spotify_failed")
             embed = discord.Embed(title=f"❌ | {title}", color=discord.Color.red())
@@ -316,8 +359,17 @@ class YTMusic(commands.Cog):
         
         # 播放音樂
         voice_client = interaction.guild.voice_client
-        if self._is_idle(voice_client):
+        if voice_client and self._is_idle(voice_client):
             await self.play_next(interaction)
+
+    async def _edit_with_failure(self, interaction: discord.Interaction, failure: Any) -> None:
+        """Shows on a deferred ``/play`` why the service refused it."""
+        guild_id = str(interaction.guild.id)
+        if failure.reason == "not_in_bot_channel":
+            text = self.lang_manager.translate(guild_id, "system", "music", "controls", "not_in_channel")
+        else:
+            text = self.lang_manager.translate(guild_id, "system", "music", "ai_errors", failure.reason, detail=failure.detail)
+        await interaction.edit_original_response(embed=discord.Embed(title=f"❌ | {text}", color=discord.Color.red()))
 
     async def _handle_playlist(self, interaction: discord.Interaction, url: str):
         """Handle playlist URL"""
@@ -325,6 +377,9 @@ class YTMusic(commands.Cog):
         ctx = PlaybackContext.from_interaction(interaction)
         added_songs, total, failure = await self.service.enqueue_playlist(ctx, url)
 
+        if failure and failure.reason != "lookup_failed":
+            await self._edit_with_failure(interaction, failure)
+            return
         if failure:
             title = self.lang_manager.translate(str(guild_id), "commands", "play", "errors", "playlist_download_failed", error=failure.detail)
             embed = discord.Embed(title=f"❌ | {title}", color=discord.Color.red())
@@ -353,6 +408,9 @@ class YTMusic(commands.Cog):
             embed = discord.Embed(title=f"❌ | {title}", description=desc, color=discord.Color.red())
             await interaction.edit_original_response(embed=embed)
             return False
+        if failure and failure.reason != "lookup_failed":
+            await self._edit_with_failure(interaction, failure)
+            return False
         if failure:
             title = self.lang_manager.translate(guild_id_str, "commands", "play", "errors", "video_info_failed", error=failure.detail)
             embed = discord.Embed(title=f"❌ | {title}", color=discord.Color.red())
@@ -364,10 +422,15 @@ class YTMusic(commands.Cog):
         await interaction.edit_original_response(embed=embed)
         return True
 
-    async def _handle_search(self, interaction: discord.Interaction, query: str, play_next: bool = False):
-        """Handle search query"""
-        results = await self.youtube.search_videos(query)
+    async def _handle_search(self, interaction: discord.Interaction, query: str, play_next: bool = False) -> None:
+        """Searches for tracks and offers a selection while the session is current."""
         guild_id = interaction.guild.id
+        session = self._session_ids[guild_id]
+        results = await self.youtube.search_videos(query)
+        stopped = self.service._left_meanwhile(guild_id, session)
+        if stopped:
+            await self._edit_with_failure(interaction, stopped)
+            return
         if not results:
             title = self.lang_manager.translate(str(guild_id), "commands", "play", "errors", "no_results")
             embed = discord.Embed(title=f"❌ | {title}", color=discord.Color.red())
@@ -377,7 +440,7 @@ class YTMusic(commands.Cog):
         # Format durations properly
         formatted_results = []
         for i, result in enumerate(results, 1):
-            duration_secs = result.get('duration', 0)
+            duration_secs = result.get('duration') or 0
             minutes, seconds = divmod(duration_secs, 60)
             duration_str = f"{int(minutes):02d}:{int(seconds):02d}"
             formatted_results.append(f"{i}. {result['title']} ({duration_str})")
@@ -393,6 +456,48 @@ class YTMusic(commands.Cog):
         )
         
         await interaction.edit_original_response(embed=embed, view=view)
+        # Stay while the listener is choosing from the menu.
+        voice_client = interaction.guild.voice_client
+        if voice_client and self._is_idle(voice_client) and self.queue_manager.is_queue_empty(guild_id):
+            await self._start_disconnect_timer(guild_id, view.timeout)
+
+    async def connect_voice(self, guild: Any, channel: Any) -> None:
+        """Joins ``channel`` unless the bot is already connected in the guild."""
+        async with self._session_locks[guild.id]:
+            if guild.voice_client is None:
+                await channel.connect()
+
+    @contextlib.asynccontextmanager
+    async def serving_request(self, guild: Any):
+        """Keeps the bot in the voice channel while a song request is being served.
+
+        Looking a song up can take longer than the queue-end timer, which would leave
+        the channel under the requester.
+        """
+        guild_id = guild.id
+        # Wait for a disconnect that is already under way.
+        async with self._session_locks[guild_id]:
+            self._pending_requests[guild_id] += 1
+            voice_client = guild.voice_client
+            if voice_client is not None and not voice_client.is_paused():
+                await self._cancel_disconnect_timer(guild_id)
+        try:
+            yield
+        finally:
+            self._pending_requests[guild_id] -= 1
+            if not self._pending_requests[guild_id]:
+                await self._leave_if_nothing_to_play(guild)
+
+    async def _leave_if_nothing_to_play(self, guild: Any) -> None:
+        """Restarts the idle timer when a finished request left the player with nothing to do."""
+        voice_client = guild.voice_client
+        if voice_client is None or not voice_client.is_connected() or not self._is_idle(voice_client):
+            return
+        if self.state_manager.get_state(guild.id).current_song or not self.queue_manager.is_queue_empty(guild.id):
+            return
+        timer = self.disconnect_timers.get(guild.id)
+        if timer is None or timer.done():
+            await self._start_disconnect_timer(guild.id, QUEUE_END_DISCONNECT_SECONDS)
 
     async def play_next(self, source: Any, force_new: bool = False) -> None:
         """Play the next song in the queue.
@@ -406,11 +511,42 @@ class YTMusic(commands.Cog):
             force_new: Whether to force playing a new song instead of looping.
         """
         ctx = PlaybackContext.coerce(source)
+        async with self._play_locks[ctx.guild.id]:
+            await self._play_next_locked(ctx, force_new)
+
+    def _playback_is_taken(self, guild_id: int, voice_client: Any) -> bool:
+        """Tells whether a song is already on, or its player loop is about to move on."""
+        if not self._is_idle(voice_client):
+            return True
+        state = self.state_manager.get_state(guild_id)
+        task = state.player_loop_task
+        # The song ended a moment ago: its own loop does the clean-up and starts the next one.
+        return bool(state.current_song) and task is not None and not task.done() and task is not asyncio.current_task()
+
+    def _is_busy(self, guild_id: int, voice_client: Any) -> bool:
+        """Tells whether the player is in use, also in the gap between two songs.
+
+        While it is, only people in the bot's channel may request songs or call it over.
+        """
+        return (
+            self._playback_is_taken(guild_id, voice_client)
+            or self._play_locks[guild_id].locked()
+            or self.state_manager.get_state(guild_id).preparing is not None
+            or not self.queue_manager.is_queue_empty(guild_id)
+            or self.queue_manager.has_playlist_songs(guild_id)
+            or bool(self.queue_manager.guild_finished.get(guild_id))
+        )
+
+    async def _play_next_locked(self, ctx: PlaybackContext, force_new: bool = False) -> None:
+        """``play_next`` for a caller that already holds the guild's play lock."""
         guild_id = ctx.guild.id
         voice_client = ctx.guild.voice_client
 
         if not voice_client or not voice_client.is_connected():
             return
+        if self._playback_is_taken(guild_id, voice_client):
+            return
+        session = self._session_ids[guild_id]
 
         state = self.state_manager.get_state(guild_id)
         play_mode = self.queue_manager.get_play_mode(guild_id)
@@ -421,6 +557,8 @@ class YTMusic(commands.Cog):
                 return
 
             next_song = await self._get_next_song(ctx, guild_id, force_new)
+            if session != self._session_ids[guild_id]:
+                return  # stopped or disconnected while the song was being prepared
             if not next_song:
                 await self._announce_queue_finished(ctx)
                 return
@@ -435,11 +573,15 @@ class YTMusic(commands.Cog):
             state.consecutive_failures = 0
         except Exception as e:
             await func.report_error(e, f"playing next song in guild {guild_id}")
+            if session != self._session_ids[guild_id]:
+                return
             state.consecutive_failures += 1
             if state.consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                 await self._abort_playback(ctx)
                 return
-            await self.play_next(ctx, force_new=True)
+            await self._play_next_locked(ctx, force_new=True)
+        finally:
+            state.preparing = None
 
     async def _send_channel_message(self, ctx: PlaybackContext, **kwargs: Any) -> Optional[discord.Message]:
         """Send a message to the player channel and track it for later cleanup.
@@ -493,6 +635,10 @@ class YTMusic(commands.Cog):
         desc = self.lang_manager.translate(str(guild_id), "commands", "play", "errors", "playback_failed_desc")
         embed = discord.Embed(title=f"❌ | {title}", description=desc, color=discord.Color.red())
         await self._send_channel_message(ctx, embed=embed)
+        # Nothing plays any more: leave after a while unless someone requests a song.
+        voice_client = ctx.guild.voice_client
+        if voice_client and voice_client.is_connected() and self._is_idle(voice_client):
+            await self._start_disconnect_timer(guild_id, FAILED_PLAY_DISCONNECT_SECONDS)
 
     async def _handle_single_loop(self, ctx: PlaybackContext, state: Any, voice_client: Any) -> None:
         """Handle single song loop playback"""
@@ -502,15 +648,13 @@ class YTMusic(commands.Cog):
                 voice_client.stop()
 
             song = state.current_song
-            audio_source = self._make_source(ctx.guild.id, song)
 
-            message = await self.ui_manager.update_player_ui(
-                ctx,
-                state.current_song,
-                state.current_message,
-                self.youtube,
-                music_cog=self
-            )
+            session = self._session_ids[ctx.guild.id]
+            message = await self._post_player(ctx, state.current_song)
+            if session != self._session_ids[ctx.guild.id]:
+                await self._remove_orphan_player(ctx.guild.id, message)
+                return
+            audio_source = self._make_source(ctx.guild.id, song)
             self.state_manager.update_state(ctx.guild.id, current_message=message)
 
             voice_client.play(audio_source)
@@ -529,7 +673,7 @@ class YTMusic(commands.Cog):
             if state.consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                 await self._abort_playback(ctx)
                 return
-            await self.play_next(ctx, force_new=True)
+            await self._play_next_locked(ctx, force_new=True)
 
     async def _get_next_song(self, ctx: PlaybackContext, guild_id: int, force_new: bool) -> Optional[dict]:
         """Get the next playable song, skipping songs whose download fails.
@@ -538,11 +682,14 @@ class YTMusic(commands.Cog):
             PlaybackAbortedError: If too many downloads failed back-to-back.
         """
         state = self.state_manager.get_state(guild_id)
+        session = self._session_ids[guild_id]
 
         while True:
             # --- Autoplay Logic: Fill queue if empty ---
             if state.autoplay and self.queue_manager.is_queue_empty(guild_id):
                 await self._trigger_autoplay(ctx, guild_id)
+            if session != self._session_ids[guild_id]:
+                return None
 
             # --- Queue Logic: Get next song ---
             next_song = await self.queue_manager.get_next_item(guild_id)
@@ -553,9 +700,13 @@ class YTMusic(commands.Cog):
                 next_song = await self.queue_manager.get_next_item(guild_id)
 
             if not next_song:
+                state.preparing = None
                 return None
+            # It is in no list until it plays: a restart in the meantime must still find it.
+            state.preparing = next_song
+            state.playback_ctx = ctx
 
-            if next_song.get('is_live'):
+            if next_song.get('is_live') and next_song.get('stream_url'):
                 return next_song
             file_path = next_song.get('file_path')
             if file_path and await asyncio.to_thread(os.path.exists, file_path):
@@ -570,13 +721,17 @@ class YTMusic(commands.Cog):
             # --- Download Logic: Ensure song is downloaded before playing ---
             _, folder = self._get_guild_folder(guild_id)
             potential_path = os.path.join(folder, f"{next_song.get('video_id')}.mp3")
-            if await asyncio.to_thread(os.path.exists, potential_path):
+            # While a download runs, the file may be there but only half converted.
+            if (potential_path not in getattr(self.youtube, "downloads", ())
+                    and os.path.isfile(potential_path)):
                 logger.info(f"歌曲 '{next_song['title']}' 已存在於本地，更新檔案路徑。")
                 next_song['file_path'] = potential_path
                 return next_song
 
             logger.info(f"歌曲 '{next_song['title']}' 未下載，開始下載（或等待預先下載完成）...")
             _, error = await self.prefetcher.ensure_downloaded(ctx, next_song)
+            if session != self._session_ids[guild_id]:
+                return None
             if not error:
                 return next_song
 
@@ -608,6 +763,7 @@ class YTMusic(commands.Cog):
     async def _play_song(self, ctx: PlaybackContext, song: dict, voice_client: Any) -> None:
         """Play a song and update UI"""
         guild_id = ctx.guild.id
+        session = self._session_ids[guild_id]
         await self._cancel_disconnect_timer(guild_id)
         if voice_client.is_playing():
             self.mark_user_stop(guild_id)
@@ -618,30 +774,38 @@ class YTMusic(commands.Cog):
         has_file = bool(file_path) and await asyncio.to_thread(os.path.exists, file_path)
         song['streaming'] = bool(song.get('stream_url')) and not has_file and not song.get('is_live')
         self._start_session(guild_id)
-        audio_source = self._make_source(guild_id, song)
-        message = await self.ui_manager.update_player_ui(
-            ctx,
-            song,
-            self.state_manager.get_state(guild_id).current_message,
-            self.youtube,
-            music_cog=self
-        )
+        # Set when a saved session is resumed part-way through this song.
+        offset = float(song.get('resume_at') or 0)
+        if song.get('is_live'):
+            offset = 0.0
+        resumed = offset > 0 and song.get('play_event_id') is not None
+        message = await self._post_player(ctx, song)
+        if session != self._session_ids[guild_id]:
+            # Stopped while the player was being posted: the clean-up could not see it yet.
+            await self._remove_orphan_player(guild_id, message)
+            return
+        audio_source = self._make_source(guild_id, song, start_offset=offset)
         self.state_manager.update_state(
             guild_id, current_message=message, current_song=song, last_played_song=song, song_started_at=self._clock()
         )
         taste = self.taste_for(guild_id)
         if song.get('video_id'):
             taste.record_played(song['video_id'])
-            self._record_play_event(guild_id, song, ctx, voice_client)
-        if song.get('added_by') != self.bot.user.id and song.get('author'):
+            if not resumed:
+                self._record_play_event(guild_id, song, ctx, voice_client)
+        if not resumed and song.get('added_by') != self.bot.user.id and song.get('author'):
             taste.record_request(song['author'])
 
         voice_client.play(audio_source)
+        song.pop('resume_at', None)
         song['resumes'] = 0
         self.state_manager.update_state(
             guild_id, consecutive_failures=0, user_stopped=False, force_next=False, auto_paused=False,
-            position=0.0, skip_votes=set(), playback_ctx=ctx, lyrics=None,
+            position=offset, skip_votes=set(), playback_ctx=ctx, lyrics=None, preparing=None,
         )
+        view = self.ui_manager.get_current_view(guild_id)
+        if offset and view:
+            view.start_progress_updater(int(song.get('duration') or 0), start_position=int(offset))
         self.prefetcher.schedule(ctx)
         if self.state_manager.get_state(guild_id).show_lyrics:
             self.bot.loop.create_task(self._show_lyrics_for_new_song(guild_id))
@@ -651,11 +815,35 @@ class YTMusic(commands.Cog):
             self.prefetcher.download_current(ctx, song)
         # Live streams are watched too, so the queue moves on when one ends or is skipped.
         self.state_manager.cancel_player_loop(guild_id)
-        task = self.bot.loop.create_task(self._player_loop(ctx, song))
+        task = self.bot.loop.create_task(self._player_loop(ctx, song, offset))
         self.state_manager.update_state(guild_id, player_loop_task=task)
         if not self._has_listeners(voice_client):
             # Everyone left while this song was being prepared: nobody would ever pause it.
             await self._handle_empty_channel(guild_id, voice_client)
+
+    async def _post_player(self, ctx: PlaybackContext, song: dict) -> Optional[discord.Message]:
+        """Posts the player interface; a failure never keeps the song from playing."""
+        try:
+            return await self.ui_manager.update_player_ui(
+                ctx, song, self.state_manager.get_state(ctx.guild.id).current_message, self.youtube, music_cog=self
+            )
+        except Exception as e:
+            await func.report_error(e, f"posting the player in guild {ctx.guild.id}")
+            return None
+
+    async def _remove_orphan_player(self, guild_id: int, message: Optional[discord.Message]) -> None:
+        """Takes back a player posted for a session that ended while it was being sent."""
+        await self.ui_manager.cleanup_view(guild_id)
+        if message is None:
+            return
+        state = self.state_manager.get_state(guild_id)
+        state.ui_messages = [other for other in state.ui_messages if other is not message]
+        if state.current_message is message:
+            state.current_message = None
+        try:
+            await message.delete()
+        except discord.HTTPException as error:
+            logger.warning(f"Could not remove an obsolete player panel in guild {guild_id}: {error}")
 
     async def _handle_after_play(self, ctx: PlaybackContext, song: dict) -> None:
         """Handle cleanup and queue transitions after a song finishes playing.
@@ -665,6 +853,7 @@ class YTMusic(commands.Cog):
             song: The song dictionary that just finished playing.
         """
         guild_id = ctx.guild.id
+        refill_later = False
 
         try:
             state = self.state_manager.get_state(guild_id)
@@ -700,8 +889,13 @@ class YTMusic(commands.Cog):
                     await self.queue_manager.enforce_autoplay_limit(guild_id)
 
                 # Trigger autoplay if enabled and not enough songs in queue
+                # With songs already waiting, the next one starts first and the recommendations
+                # are looked up behind it.
                 if state.autoplay:
-                    await self._trigger_autoplay(ctx, guild_id)
+                    if self.queue_manager.is_queue_empty(guild_id):
+                        await self._trigger_autoplay(ctx, guild_id)
+                    else:
+                        refill_later = True
             finally:
                 # 如果是清單循環模式，將剛播放完的歌曲（包含檔案路徑）重新加入佇列。
                 # This comes last so the song goes behind everything else: put back first into an
@@ -724,6 +918,15 @@ class YTMusic(commands.Cog):
         force_new = self.state_manager.get_state(guild_id).force_next
         self.state_manager.update_state(guild_id, force_next=False)
         await self.play_next(ctx, force_new=force_new)
+        if refill_later:
+            self._spawn(self._trigger_autoplay(ctx, guild_id))
+
+    def _spawn(self, coroutine: Any) -> asyncio.Task:
+        """Runs ``coroutine`` in the background, keeping a reference until it ends."""
+        task = asyncio.get_running_loop().create_task(coroutine)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def _delete_when_downloaded(self, guild_id: int, song: dict) -> None:
         """Deletes a streamed song's file once its background download has finished.
@@ -756,7 +959,13 @@ class YTMusic(commands.Cog):
         Returns:
             The number of recommended songs added to the queue.
         """
+        async with self._autoplay_locks[guild_id]:
+            return await self._fill_autoplay(ctx, guild_id, notify)
+
+    async def _fill_autoplay(self, ctx: PlaybackContext, guild_id: int, notify: bool) -> int:
+        """Does the work of ``_trigger_autoplay`` (one at a time per guild)."""
         state = self.state_manager.get_state(guild_id)
+        session, wanted = self._session_ids[guild_id], state.autoplay
 
         queue_snapshot = self.queue_manager.get_queue_snapshot(guild_id)
         autoplay_song_count = sum(1 for s in queue_snapshot if s.get('added_by') == self.bot.user.id)
@@ -793,6 +1002,8 @@ class YTMusic(commands.Cog):
             return 0
         if not related_videos:
             return 0
+        if session != self._session_ids[guild_id] or (wanted and not state.autoplay):
+            return 0  # stopped or switched off while the recommendations were being fetched
 
         logger.info(f"成功獲取 {len(related_videos)} 首推薦影片，正在加入佇列。")
         for video in related_videos:
@@ -812,7 +1023,7 @@ class YTMusic(commands.Cog):
     def _make_source(self, guild_id: int, song: dict, start_offset: float = 0.0) -> Any:
         """Creates the audio source of ``song`` with the guild's volume and audio effect."""
         state = self.state_manager.get_state(guild_id)
-        chain = get_preset(state.audio_filter).chain
+        chain = filter_chain(state.audio_filter, self.store.get_settings(guild_id).normalize)
         if chain:
             return self.audio_manager.create_audio_source(
                 song, volume=state.volume, start_offset=start_offset, audio_filter=chain
@@ -1280,7 +1491,7 @@ class YTMusic(commands.Cog):
             if not video_id or video_id in seen:
                 continue
             seen.add(video_id)
-            minutes, seconds = divmod(float(item.get("duration", 0)), 60)
+            minutes, seconds = divmod(float(item.get("duration") or 0), 60)
             requester = self._requester_label(guild_id_str, item)
             description = f"{int(minutes):02d}:{int(seconds):02d}" + (f" · {requester}" if requester else "")
             options.append(discord.SelectOption(
@@ -1353,7 +1564,7 @@ class YTMusic(commands.Cog):
         )
         text = f"{total}\n"
         for i, item in enumerate(queue_items, 1):
-            minutes, seconds = divmod(float(item.get("duration", 0)), 60)
+            minutes, seconds = divmod(float(item.get("duration") or 0), 60)
             requester = self._requester_label(guild_id_str, item)
             suffix = f" · {requester}" if requester else ""
             line = f"{i}. {shorten(item['title'], QUEUE_TITLE_WIDTH)} | {int(minutes):02d}:{int(seconds):02d}{suffix}\n"
@@ -1373,15 +1584,34 @@ class YTMusic(commands.Cog):
 
     async def _cleanup_voice_session(self, guild_id: int):
         """Cleans up the voice session for a guild."""
+        async with self._session_locks[guild_id]:
+            await self._cleanup_locked(guild_id)
+
+    async def _cleanup_locked(self, guild_id: int) -> None:
+        """``_cleanup_voice_session`` for a caller that holds the session lock."""
+        self._session_ids[guild_id] += 1
+        # A shutdown keeps the saved player: it is what the next start resumes.
+        if not self._is_closing():
+            self._saved_sessions.discard(guild_id)
+            self.sessions.delete(guild_id)
         voice_client = self.get_voice_client(guild_id)
         state = self.state_manager.get_state(guild_id)
 
+        # Stop the loop before any network operation can let it act on this session.
+        self.state_manager.cancel_player_loop(guild_id)
         # Stop playback and disconnect
         if voice_client:
             if voice_client.is_playing() or voice_client.is_paused():
                 voice_client.stop()
-            if voice_client.is_connected():
-                await voice_client.disconnect()
+            try:
+                if voice_client.is_connected():
+                    await asyncio.wait_for(voice_client.disconnect(), timeout=30)
+                else:
+                    await asyncio.wait_for(voice_client.disconnect(force=True), timeout=30)
+            except (discord.DiscordException, asyncio.TimeoutError, OSError) as error:
+                logger.error(f"Voice disconnect failed in guild {guild_id}", exception=error, exc_info=True)
+                # Remove an unusable client from discord.py's voice-client registry.
+                voice_client.cleanup()
 
         # Clean up all UI messages. The progress updater re-posts the panel every few minutes and
         # only the view knows the newest copy, so it is deleted too.
@@ -1390,24 +1620,21 @@ class YTMusic(commands.Cog):
         live_panel = getattr(view, "message", None)
         if live_panel is not None and all(live_panel is not message for message in panels):
             panels.append(live_panel)
+        await self.ui_manager.cleanup_view(guild_id)
         for message in panels:
             try:
-                await message.delete()
-            except (discord.errors.NotFound, discord.errors.Forbidden):
-                pass
-        
-        # Clean up the view
-        await self.ui_manager.cleanup_view(guild_id)
+                await asyncio.wait_for(message.delete(), timeout=30)
+            except (discord.HTTPException, asyncio.TimeoutError) as error:
+                logger.warning(f"Failed to remove a player panel in guild {guild_id}: {error}")
 
-        # Cancel any running player loop and clear queue and state
-        self.state_manager.cancel_player_loop(guild_id)
+        # Clear queue and state.
         await self.prefetcher.cancel(guild_id)
         self.queue_manager.clear_queue(guild_id)
         self.queue_manager.set_playlist(guild_id, [])
         _, folder = self._get_guild_folder(guild_id)
         await self.audio_manager.cleanup_guild_files(guild_id, folder)
         self.state_manager.update_state(
-            guild_id, current_song=None, last_played_song=None, current_message=None, current_view=None, ui_messages=[],
+            guild_id, current_song=None, preparing=None, last_played_song=None, current_message=None, current_view=None, ui_messages=[],
             history=[], going_back=False, skip_votes=set(), position=0.0, playback_ctx=None, audio_filter="off",
             lyrics=None, session_started=False,
         )
@@ -1448,6 +1675,11 @@ class YTMusic(commands.Cog):
 
         voice_client = self.get_voice_client(guild_id)
         nobody_listening = voice_client is not None and not self._has_listeners(voice_client)
+        if self._pending_requests[guild_id] and not nobody_listening:
+            # A request is being looked up; it restarts the timer if nothing comes of it.
+            if self.disconnect_timers.get(guild_id) is asyncio.current_task():
+                del self.disconnect_timers[guild_id]
+            return
         if voice_client and voice_client.is_connected() and (not voice_client.is_playing() or nobody_listening):
             logger.info(f"[音樂] 伺服器 ID: {guild_id}, 閒置超過 {delay:g} 秒，自動斷線。")
             # Leaving the channel triggers on_voice_state_update, which cancels the guild's timer;
@@ -1507,9 +1739,149 @@ class YTMusic(commands.Cog):
                 guild_id, PAUSED_DISCONNECT_SECONDS if self._has_listeners(voice_client) else EMPTY_CHANNEL_DISCONNECT_SECONDS
             )
 
+    # --- Saved players: a restart or deploy carries on where it stopped ---
+
+    async def cog_load(self) -> None:
+        self._session_saver = asyncio.get_running_loop().create_task(self._save_sessions_forever())
+
+    async def cog_unload(self) -> None:
+        if self._session_saver:
+            self._session_saver.cancel()
+        self.save_sessions()
+        self.sessions.flush()
+
+    def _is_closing(self) -> bool:
+        is_closed = getattr(self.bot, "is_closed", None)
+        return bool(is_closed and is_closed())
+
+    async def _save_sessions_forever(self) -> None:
+        while True:
+            await asyncio.sleep(SESSION_SAVE_SECONDS)
+            try:
+                self.save_sessions()
+            except Exception as e:
+                await func.report_error(e, "saving the music players")
+
+    def save_sessions(self) -> None:
+        """Saves every active player and forgets the ones that ended."""
+        guild_ids = set(self.state_manager.states) | set(self.queue_manager.guild_queues)
+        for guild_id in guild_ids:
+            voice_client = self.get_voice_client(guild_id)
+            if voice_client is not None and not voice_client.is_connected():
+                continue  # discord.py is reconnecting: keep what was saved
+            snapshot = self._snapshot(guild_id, voice_client) if voice_client is not None else None
+            if snapshot is not None:
+                self.sessions.save(guild_id, snapshot)
+                self._saved_sessions.add(guild_id)
+            elif guild_id in self._saved_sessions:
+                self._saved_sessions.discard(guild_id)
+                self.sessions.delete(guild_id)
+
+    def _snapshot(self, guild_id: int, voice_client: Any) -> Optional[dict]:
+        """What is needed to resume the guild's player, or None when there is nothing to resume."""
+        state = self.state_manager.get_state(guild_id)
+        song = state.current_song
+        queued = self.queue_manager.get_queue_snapshot(guild_id)
+        buffered = self.queue_manager.guild_playlists.get(guild_id, [])
+        ctx = state.playback_ctx
+        channel_id, voice_id = _channel_id(ctx), _channel_id(voice_client)
+        preparing = state.preparing
+        if preparing:
+            song = preparing  # the current song, if any, is over; this one is about to start
+        if not (song or queued or buffered) or channel_id is None or voice_id is None:
+            return None
+        current = session_store.dump_song(song) if song else None
+        duration = (song or {}).get("duration") or 0
+        if current and not preparing and duration and state.position >= duration - 3:
+            current = None  # it is as good as over
+        if current and (not preparing or preparing.get("resume_at")):
+            current["resume_at"] = preparing["resume_at"] if preparing else state.position
+            current["play_event_id"] = song.get("play_event_id")
+        settings = self.queue_manager.get_guild_settings(guild_id)
+        return {
+            "voice_channel_id": voice_id,
+            "text_channel_id": channel_id,
+            "current": current,
+            "paused": voice_client.is_paused() and not state.auto_paused,
+            "queue": [session_store.dump_song(item) for item in queued],
+            "playlist": [session_store.dump_song(item) for item in buffered],
+            "finished": [session_store.dump_song(item) for item in self.queue_manager.guild_finished.get(guild_id, [])],
+            "play_mode": self.queue_manager.get_play_mode(guild_id).value,
+            "shuffle": bool(settings["shuffle"]),
+            "autoplay": state.autoplay,
+            "volume": state.volume,
+            "audio_filter": state.audio_filter,
+            "show_queue": state.show_queue,
+            "show_lyrics": state.show_lyrics,
+        }
+
+    async def restore_sessions(self) -> None:
+        """Resumes the players saved before a restart, where people are still listening."""
+        for guild_id, snapshot, saved_at in self.sessions.load_all():
+            # Forgotten first: a player that cannot be resumed must not be retried forever.
+            self.sessions.delete(guild_id)
+            if time.time() - saved_at > SESSION_RESTORE_MAX_AGE_SECONDS:
+                continue
+            guild = self.bot.get_guild(guild_id)
+            if guild is None or guild.voice_client is not None:
+                continue
+            voice_channel = guild.get_channel(snapshot["voice_channel_id"])
+            text_channel = guild.get_channel_or_thread(snapshot["text_channel_id"])
+            if voice_channel is None or text_channel is None:
+                continue
+            if not any(not member.bot for member in voice_channel.members):
+                continue
+            try:
+                await self._restore_session(guild, voice_channel, text_channel, snapshot)
+            except Exception as e:
+                await func.report_error(e, f"resuming the music player of guild {guild_id}")
+
+    async def _restore_session(self, guild: Any, voice_channel: Any, text_channel: Any, snapshot: dict) -> None:
+        guild_id = guild.id
+        await self.connect_voice(guild, voice_channel)
+        # A download cut off by the shutdown would be taken for the whole song.
+        _, folder = self._get_guild_folder(guild_id)
+        await self.audio_manager.cleanup_guild_files(guild_id, folder)
+
+        self.state_manager.update_state(
+            guild_id, autoplay=snapshot["autoplay"], volume=snapshot["volume"], session_started=True,
+            audio_filter=snapshot["audio_filter"], show_queue=snapshot["show_queue"],
+            show_lyrics=snapshot["show_lyrics"],
+        )
+        self.queue_manager.get_guild_settings(guild_id).update(
+            play_mode=snapshot["play_mode"], shuffle=snapshot["shuffle"]
+        )
+        current = snapshot["current"]
+        songs = ([current] if current else []) + snapshot["queue"]
+        queue = self.queue_manager.get_queue(guild_id)
+        for data in songs:
+            queue.put_nowait(session_store.load_song(data, guild))
+        self.queue_manager.set_playlist(guild_id, [session_store.load_song(d, guild) for d in snapshot["playlist"]])
+        self.queue_manager.guild_finished[guild_id] = [
+            session_store.load_song(d, guild) for d in snapshot["finished"]
+        ]
+
+        requester = guild.get_member((current or {}).get("requester_id") or 0) or guild.me
+        ctx = PlaybackContext(guild=guild, channel=text_channel, user=requester)
+        self.state_manager.update_state(guild_id, playback_ctx=ctx)
+        if self.lang_manager is None:
+            self.lang_manager = self.bot.get_cog("LanguageManager")
+        text = self.lang_manager.translate(str(guild_id), "system", "music", "status", "restored")
+        await self._send_channel_message(
+            ctx, embed=discord.Embed(title=f"🔄 | {text}", color=discord.Color.blue()), delete_after=30
+        )
+        await self.play_next(ctx, force_new=True)
+        voice_client = guild.voice_client
+        if snapshot["paused"] and voice_client and voice_client.is_playing():
+            voice_client.pause()
+        logger.info(f"[音樂] 伺服器 ID: {guild_id}, 已恢復重啟前的播放清單。")
+
     @commands.Cog.listener()
     async def on_ready(self):
-        """Rejoins the 24/7 voice channels after a restart."""
+        """Resumes the saved players and rejoins the 24/7 voice channels after a restart."""
+        if not self._sessions_restored:
+            self._sessions_restored = True
+            await self.restore_sessions()
         for guild_id, channel_id in self.store.guilds_staying().items():
             guild = self.bot.get_guild(guild_id)
             channel = guild.get_channel(channel_id) if guild else None
@@ -1528,10 +1900,10 @@ class YTMusic(commands.Cog):
                 guild_id = member.guild.id
                 # If discord.py still has a voice_client, it's internally retrying — don't clean up yet
                 if member.guild.voice_client is not None:
+                    self._spawn(self._watch_lost_connection(guild_id, self._session_ids[guild_id]))
                     return
                 logger.info(f"[音樂] 偵測到機器人被動斷線於伺服器 {member.guild.name}。")
-                await self._cancel_disconnect_timer(guild_id)
-                await self._cleanup_voice_session(guild_id)
+                await self._cleanup_if_gone(guild_id)
             return
 
         # Check the voice channel the bot is in
@@ -1560,6 +1932,39 @@ class YTMusic(commands.Cog):
                         view = self.ui_manager.get_current_view(member.guild.id)
                         if view:
                             await view.update_button_state()
+
+    async def _cleanup_if_gone(self, guild_id: int, session: Optional[int] = None,
+                               stale_client: Optional[Any] = None) -> bool:
+        """Cleans up a missing or expired disconnected voice client.
+
+        Returns:
+            Whether the expired session was cleaned up.
+        """
+        async with self._session_locks[guild_id]:
+            if session is not None and session != self._session_ids[guild_id]:
+                return False
+            voice_client = self.get_voice_client(guild_id)
+            if voice_client is not None and (voice_client is not stale_client or voice_client.is_connected()):
+                return False  # A new request joined or the connection recovered.
+            await self._cancel_disconnect_timer(guild_id)
+            await self._cleanup_locked(guild_id)
+            return True
+
+    async def _watch_lost_connection(self, guild_id: int, session: int) -> None:
+        """Cleans up once discord.py has given up a connection it was still holding on to.
+
+        After a kick it needs a moment to close the connection, and it sends no second event.
+        """
+        for waited in range(VOICE_RECONNECT_TIMEOUT_SECONDS):
+            if self._session_ids[guild_id] != session:
+                return
+            voice_client = self.get_voice_client(guild_id)
+            if voice_client is None:
+                break
+            if waited >= VOICE_RECONNECT_GRACE_SECONDS and voice_client.is_connected():
+                return  # reconnected
+            await asyncio.sleep(1)
+        await self._cleanup_if_gone(guild_id, session, voice_client)
 
     @staticmethod
     def _has_listeners(voice_client: Any) -> bool:
@@ -1614,6 +2019,7 @@ class YTMusic(commands.Cog):
                 started (non-zero after a resume).
         """
         guild_id = ctx.guild.id
+        session = self._session_ids[guild_id]
         logger.info(f"[{guild_id}] Player loop started for '{song['title']}'.")
 
         played = float(start_offset)
@@ -1624,14 +2030,16 @@ class YTMusic(commands.Cog):
         last_tick = self._clock()
         await asyncio.sleep(2)  # Wait for playback to start
 
-        while True:
+        while self._session_ids[guild_id] == session:
             voice_client = self.get_voice_client(guild_id)
             if not voice_client or not voice_client.is_connected():
                 # Discord drops the voice connection now and then and discord.py brings it
                 # back within seconds; the song carries on from where it stopped.
                 if not await self._wait_for_voice_reconnect(guild_id):
                     logger.warning(f"[{guild_id}] Player loop exiting: voice client disconnected.")
-                    return
+                    stale_client = self.get_voice_client(guild_id)
+                    if await self._cleanup_if_gone(guild_id, session, stale_client):
+                        return
                 last_tick = self._clock()
                 continue
 
@@ -1650,6 +2058,8 @@ class YTMusic(commands.Cog):
             state.position = played
             await asyncio.sleep(1)
 
+        if self._session_ids[guild_id] != session:
+            return
         state = self.state_manager.get_state(guild_id)
         # Ensure we are still on the same song before triggering after_play
         if state.current_song and state.current_song['video_id'] == song['video_id']:
@@ -1666,11 +2076,15 @@ class YTMusic(commands.Cog):
         Args:
             guild_id: The guild whose voice connection dropped.
 
+        discord.py keeps the voice client while it retries, including during slow reconnects.
+
         Returns:
-            True when the bot is connected again within ``VOICE_RECONNECT_GRACE_SECONDS``;
-            False when it is still gone after that (kicked, or the channel was deleted).
+            True when the bot is connected again; False when the voice client disappears
+            or the total reconnect timeout expires.
         """
-        for _ in range(VOICE_RECONNECT_GRACE_SECONDS):
+        for waited in range(VOICE_RECONNECT_TIMEOUT_SECONDS):
+            if waited >= VOICE_RECONNECT_GRACE_SECONDS and self.get_voice_client(guild_id) is None:
+                return False
             await asyncio.sleep(1)
             voice_client = self.get_voice_client(guild_id)
             if voice_client and voice_client.is_connected():

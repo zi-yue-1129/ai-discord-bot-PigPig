@@ -11,13 +11,13 @@ import asyncio
 import bisect
 from addons.logging import get_logger
 import time
-from typing import Any, List, Optional, Union, Tuple, AsyncIterator, Iterator
+from typing import Any, Callable, List, Optional, Union, Tuple, AsyncIterator, Iterator
 
 import discord
 import opencc
 
 from function import func
-from llm.utils.reply_sanitizer import sanitize_reply
+from llm.utils.reply_sanitizer import is_filler_only, sanitize_reply, strip_tool_text
 from llm.utils.repetition_guard import MAX_REPLY_CHARS, RepetitionGuard
 
 
@@ -32,12 +32,67 @@ _ALLOWED_MENTIONS = discord.AllowedMentions(
 _UPDATE_INTERVAL = 0.5  # Update message rate limit
 _HARD_LIMIT = 2000  # Hard limit for Discord message length
 _MAX_RETRIES = 3  # Maximum number of retry attempts
+_SPLIT_LENGTH = 1900  # Preferred split point for rendered Discord messages.
+_DELETE_TIMEOUT = 5.0  # Seconds to wait for the deletion of a failed reply's extra message
 _CUT_NOTICE = '…'  # Appended to a reply that was cut short
 _STREAM_CLOSE_TIMEOUT = 5.0  # Seconds to wait for a cut model stream to close
+_RAW_LOG_CHARS = 500  # How much of an unpostable model output is logged
+
+# Tags around text that is never shown: True opens a hidden block, False closes it.
+# Besides reasoning, this covers tool calls a model writes as text when its server
+# does not parse them (Qwen/Hermes style and Gemma style), and the internal block of
+# tool results if the model copies it.
+_HIDDEN_TAGS = {
+    '<thinking>': True, '</thinking>': False,
+    '<think>': True, '</think>': False,
+    '<tool_call>': True, '</tool_call>': False,
+    '<|tool_call>': True, '<tool_call|>': False,
+    '<tool_response>': True, '</tool_response>': False,
+    '<|tool_response>': True, '<tool_response|>': False,
+    '<tool_results>': True, '</tool_results>': False,
+    '<tool_code>': True, '</tool_code>': False,
+    # The inner part of a Qwen tool call when its opening <tool_call> was lost.
+    '<function=': True, '</function>': False,
+}
+_ALL_TAGS = (*_HIDDEN_TAGS, '<som>', '</som>', '<eom>', '</eom>')
+
+# The node of a LangChain agent that runs the reply model.
+_REPLY_MODEL_NODE = 'model'
+
+
+def _is_reply_model_token(metadata: Any) -> bool:
+    """Tells whether a streamed token comes from the reply model itself.
+
+    Tokens without LangGraph metadata (plain model streams) count as the reply.
+    """
+    if not isinstance(metadata, dict):
+        return True
+    node = metadata.get('langgraph_node')
+    return node is None or node == _REPLY_MODEL_NODE
 
 
 # Logger
 _logger = get_logger(server_id="Bot", source="llm.send_message")
+
+
+class EmptyReplyError(Exception):
+    """The model's reply had no postable text and no tool call, and nothing was posted.
+
+    Raised instead of posting the empty-reply fallback when the caller will ask again.
+
+    Attributes:
+        finish_reason: Why the model stopped (``stop``, ``length``, ...), or None if not reported.
+        output_tokens: Tokens the model produced, or None if the server did not report usage.
+        raw_output: The model's raw text output.
+    """
+
+    def __init__(self, finish_reason: Optional[str], output_tokens: Optional[int], raw_output: str) -> None:
+        super().__init__(
+            f"Empty reply (finish_reason={finish_reason}, output_tokens={output_tokens})"
+        )
+        self.finish_reason = finish_reason
+        self.output_tokens = output_tokens
+        self.raw_output = raw_output
 
 
 # Language converters (compiled once)
@@ -228,6 +283,27 @@ async def _close_model_stream(streamer: AsyncIterator) -> None:
         _logger.error('Failed to close the model stream after cutting a runaway reply', exc_info=True)
 
 
+async def _delete_messages(messages: List[discord.Message]) -> None:
+    """Deletes the extra messages of a reply that failed; the next try writes the reply again."""
+    while messages:
+        try:
+            await asyncio.wait_for(messages.pop().delete(), timeout=_DELETE_TIMEOUT)
+        except discord.errors.NotFound:
+            _logger.debug('Failed reply message was already deleted')
+        except (discord.errors.HTTPException, asyncio.TimeoutError) as error:
+            _logger.error('Could not delete an extra message of a failed reply', exception=error, exc_info=True)
+
+
+def _split_block(block: str) -> Tuple[str, str]:
+    """Split rendered reply text into a Discord-sized head and remaining text."""
+    cut = _SPLIT_LENGTH
+    # A line end near the cut reads better than the middle of a sentence.
+    line_end = block.rfind('\n', cut // 2, cut)
+    if line_end > 0:
+        cut = line_end + 1
+    return block[:cut], block[cut:]
+
+
 async def _process_token_stream(
     streamer: AsyncIterator,
     converter: Optional[opencc.OpenCC],
@@ -237,7 +313,10 @@ async def _process_token_stream(
     lang_manager,
     update_interval: float = _UPDATE_INTERVAL,
     tools: Optional[List[Any]] = None,
-    inactivity_timeout: float = 15.0  # Default inactivity timeout
+    inactivity_timeout: float = 15.0,  # Default inactivity timeout
+    empty_fallback: bool = True,
+    first_token_timeout: float = 0.0,
+    continuations: Optional[List[discord.Message]] = None,
 ) -> Tuple[str, discord.Message]:
     """Processes token stream and updates Discord messages based on time interval.
     
@@ -249,11 +328,20 @@ async def _process_token_stream(
         message: Original Discord message for context.
         lang_manager: Language manager for translations.
         update_interval: Time interval (seconds) between message updates.
-        tools: Optional tools list.
+        tools: The tools the model was given. The agent runs the ones it calls; their names
+            are used to hide calls the model wrote as text instead.
         inactivity_timeout: Max seconds to wait between tokens before raising TimeoutError.
+        empty_fallback: When the reply has no postable text and no tool call, post the
+            fallback text (True) or raise ``EmptyReplyError`` without posting (False).
+        first_token_timeout: Max seconds to wait for the first token, when shorter than
+            ``inactivity_timeout``; 0 means no separate limit.
+        continuations: Collects the extra messages sent for a reply over Discord's limit.
         
     Returns:
         Tuple of (full message result with markers, final Discord message).
+
+    Raises:
+        EmptyReplyError: The reply was empty and ``empty_fallback`` is False.
     """
     message_result = ''  # Full accumulated result (including ALL tokens and markers)
     display_content = ''  # Filtered content for Discord (only between markers)
@@ -262,117 +350,53 @@ async def _process_token_stream(
     pending_content = ''  # Content waiting to be sent to Discord
     is_capturing = False  # Only capture content between <som> and <eom> markers
     intermediate_content = '' # Buffer for content between <eom> and next <som> or <eom>
-    is_in_thinking = False  # True while inside <think>...</think> or <thinking>...</thinking> blocks
+    is_in_thinking = False  # True inside a hidden block: reasoning or tool-call text (_HIDDEN_TAGS)
     
-    # Tool execution tracking
+    # Tool calls the model asked for. The agent's own tool node runs them; they are only
+    # tracked here to know that a reply without text was still a real answer.
     tool_call_chunks = []
-    
-    async def _execute_tool_calls(chunks: List[Any]):
-        """Reconstructs and executes tool calls from chunks."""
-        if not chunks or not tools:
-            return
-            
-        # Simple reconstruction of tool calls from chunks
-        # This depends on the structure of AIMessageChunk
-        # We assume standard LangChain chunk structure
-        
-        # Group chunks by index to handle multiple tool calls
-        tool_calls_by_index = {}
-        
-        for chunk in chunks:
-            if hasattr(chunk, "index"):
-                idx = chunk.index
-                if idx not in tool_calls_by_index:
-                    tool_calls_by_index[idx] = {"name": "", "args": ""}
-                
-                if hasattr(chunk, "name") and chunk.name:
-                    tool_calls_by_index[idx]["name"] += chunk.name
-                if hasattr(chunk, "args") and chunk.args:
-                    tool_calls_by_index[idx]["args"] += chunk.args
-        
-        for idx, call_data in tool_calls_by_index.items():
-            name = call_data["name"]
-            args_str = call_data["args"]
-            
-            # Find matching tool
-            tool = next((t for t in tools if t.name == name), None)
-            if tool:
-                try:
-                    # Update status to "Executing tool..."
-                    if current_message:
-                        tool_msg = ""
-                        if lang_manager:
-                            # Try to get specific message for this tool
-                            tool_key = name
-                            # Handle some common variations or mapping if needed, but for now direct mapping
-                            
-                            msg = lang_manager.translate(
-                                str(message.guild.id) if message.guild else "0",
-                                "system", "chat_bot", "responses", "tools", tool_key
-                            )
-                            
-                            # Check if translation was found (LanguageManager returns error string if not)
-                            if "Translation not found" in msg or "TRANSLATION_ERROR" in msg:
-                                # Fallback to default tool message
-                                tool_msg = lang_manager.translate(
-                                    str(message.guild.id) if message.guild else "0",
-                                    "system", "chat_bot", "responses", "tools", "default",
-                                    tool_name=name
-                                )
-                            else:
-                                tool_msg = msg
-                        else:
-                            tool_msg = f"🛠️ 正在執行工具: {name}..."
-                        
-                        await safe_edit_message(current_message, tool_msg)
+    finish_reason: Optional[str] = None  # As reported by the model server, for the empty-reply log
+    output_tokens: Optional[int] = None
+    # Calls of these tools written as text ("[add_reaction: 👍]") are never shown.
+    tool_names = tuple(name for name in (getattr(tool, 'name', '') for tool in tools or ()) if name)
+    last_shown = ''  # What the current Discord message shows now
+    committed_chars = 0  # Rendered characters in completed Discord messages.
 
-                    # Parse args if needed, but most tools accept string or dict
-                    # If args_str is JSON, we might need to parse it, but LangChain tools often handle it
-                    # For simplicity, we try to parse as JSON if it looks like it
-                    import json
-                    try:
-                        args = json.loads(args_str)
-                    except:
-                        args = args_str
-                        
-                    _logger.info(f"Executing tool {name} with args: {args}")
-                    
-                    # Execute tool with timeout
-                    try:
-                        # Use ainvoke if available (standard in modern LangChain)
-                        if hasattr(tool, "ainvoke"):
-                            await asyncio.wait_for(tool.ainvoke(args), timeout=10.0)
-                        elif asyncio.iscoroutinefunction(tool.invoke) or asyncio.iscoroutinefunction(tool._run):
-                             await asyncio.wait_for(tool.invoke(args), timeout=10.0)
-                        else:
-                             # Run sync tool in thread to avoid blocking loop and allow timeout
-                             await asyncio.wait_for(asyncio.to_thread(tool.invoke, args), timeout=10.0)
-                    except asyncio.TimeoutError:
-                        _logger.warning(f"Tool {name} timed out after 10 seconds")
-                        if current_message:
-                             # Optional: Update message to show timeout
-                             pass
-                    except Exception as e:
-                        raise e # Re-raise to be caught by outer except
-                except Exception as e:
-                    _logger.error(f"Failed to execute tool {name}: {e}")
-            else:
-                _logger.warning(f"Tool {name} not found in provided tools list")
-    
+    def render(block: str, final: bool) -> str:
+        """Turns a block of reply text into what Discord shows."""
+        shown = strip_tool_text(block, tool_names, partial=not final)
+        return converter.convert(shown) if converter else shown
+
     async def should_update() -> bool:
         """Check if enough time has passed since last update."""
         return time.time() - last_update_time >= update_interval
     
-    async def update_message():
-        """Update Discord message with current content."""
-        nonlocal last_update_time, pending_content, current_block, current_message
+    async def continue_in_new_message() -> None:
+        """Send the next reply message and track it for cleanup on failure."""
+        nonlocal current_message, last_shown
+        current_message = await _safe_send_message(
+            channel, _get_processing_message(message, lang_manager, 'continuation')
+        )
+        if continuations is not None:
+            continuations.append(current_message)
+        last_shown = ''
+
+    async def update_message(final: bool = False) -> None:
+        """Update Discord message with current content.
+
+        Args:
+            final: True for the last update: text held back while streaming (an open
+                bracket that could still become a tool call) is settled now.
+        """
+        nonlocal last_update_time, pending_content, current_block, last_shown, committed_chars
         
-        if not pending_content:
+        if not pending_content and not final:
             return
         
         current_block += pending_content
-        converted = (converter.convert(current_block)
-                    if converter else current_block)
+        pending_content = ''
+        # Render before splitting, so a tool call spanning a message boundary stays hidden.
+        converted = render(current_block, final)[committed_chars:]
         
         # Ensure converted content is not empty after sanitization
         if not converted or not converted.strip():
@@ -380,35 +404,30 @@ async def _process_token_stream(
             _logger.info('Update message skipped - converted content is empty')
             pending_content = ''
             return
+
+        # A reply that is only dots so far is not posted: the placeholder stays until real
+        # text arrives. The whole reply is judged, so a continuation block may end in dots.
+        if is_filler_only(strip_tool_text(display_content, tool_names)):
+            pending_content = ''
+            return
         
         # Check if message exceeds Discord limit
-        if len(converted) > _HARD_LIMIT:
-            # Send continuation message
-            processing_msg = _get_processing_message(
-                message, lang_manager, 'continuation'
-            )
-            try:
-                current_message = await _safe_send_message(
-                    channel, processing_msg
-                )
-                current_block = pending_content  # Start new block with pending content
-                converted = (converter.convert(current_block)
-                            if converter else current_block)
-                # Re-check converted content after language conversion
-                if not converted or not converted.strip():
-                    _logger.info('Continuation message skipped - converted content is empty')
-                    pending_content = ''
-                    return
-            except Exception as e:
-                _logger.error(f'Failed to send continuation message: {e}')
-                pending_content = ''
-                return
+        while len(converted) > _HARD_LIMIT:
+            head, converted = _split_block(converted)
+            committed_chars += len(head)
+            if head.strip():
+                if not await safe_edit_message(current_message, head):
+                    raise RuntimeError('Could not edit reply message before sending a continuation')
+                if converted.strip():
+                    await continue_in_new_message()
         
-        # Update the message only if we have valid content
-        if converted and converted.strip():
+        # Update the message only if we have valid content that changed
+        if converted and converted.strip() and converted != last_shown:
             success = await safe_edit_message(current_message, converted)
-            if not success:
-                _logger.warning('Failed to edit message with current content')
+            if success:
+                last_shown = converted
+            else:
+                raise RuntimeError('Could not edit reply message')
         
         pending_content = ''
         last_update_time = time.time()
@@ -442,24 +461,13 @@ async def _process_token_stream(
             if current_str[i] == '<':
                 # Check if it's a complete tag
                 remaining = current_str[i:]
-                # Thinking block tags — always suppress content inside them
-                if remaining.startswith('<thinking>'):
-                    is_in_thinking = True
-                    i += 10
+                # Reasoning and tool-call blocks are never shown, wherever they appear.
+                hidden_tag = next((tag for tag in _HIDDEN_TAGS if remaining.startswith(tag)), None)
+                if hidden_tag is not None:
+                    is_in_thinking = _HIDDEN_TAGS[hidden_tag]
+                    i += len(hidden_tag)
                     continue
-                elif remaining.startswith('</thinking>'):
-                    is_in_thinking = False
-                    i += 11
-                    continue
-                elif remaining.startswith('<think>'):
-                    is_in_thinking = True
-                    i += 7
-                    continue
-                elif remaining.startswith('</think>'):
-                    is_in_thinking = False
-                    i += 8
-                    continue
-                elif remaining.startswith('<som>'):
+                if remaining.startswith('<som>'):
                     markers_detected = True
                     # Reset thinking state — <som> always starts the displayable response
                     is_in_thinking = False
@@ -487,8 +495,7 @@ async def _process_token_stream(
                     continue
 
                 # Check if it could be a partial tag (e.g., "<s" as prefix of "<som>")
-                potential_tags = ['<thinking>', '</thinking>', '<think>', '</think>', '<som>', '</som>', '<eom>', '</eom>']
-                if any(tag.startswith(remaining) for tag in potential_tags):
+                if any(tag.startswith(remaining) for tag in _ALL_TAGS):
                     # If the start of a tag is detected but not yet complete, buffer it
                     tag_buffer = remaining
                     break
@@ -517,29 +524,37 @@ async def _process_token_stream(
     shown_marks: List[int] = []  # len(display_content) after the same token
     output_cut = False
 
+    def trim_display(keep: int) -> None:
+        """Discard visible characters past the retained prefix."""
+        nonlocal display_content, pending_content, current_block
+        excess = len(display_content) - keep
+        display_content = display_content[:keep]
+        from_pending = min(excess, len(pending_content))
+        pending_content = pending_content[:len(pending_content) - from_pending]
+        from_block = min(excess - from_pending, len(current_block))
+        current_block = current_block[:len(current_block) - from_block]
+
     def cut_output_after(raw_keep: int) -> None:
         """Drops everything the model produced after ``raw_keep`` raw characters.
 
         The cut falls on the end of the token that contains ``raw_keep``, so the text
         already shown in Discord is trimmed by whole tokens.
         """
-        nonlocal message_result, display_content, pending_content, current_block
+        nonlocal message_result
         mark = min(bisect.bisect_left(raw_marks, raw_keep), len(raw_marks) - 1)
-        excess = len(display_content) - shown_marks[mark]
         message_result = message_result[:raw_marks[mark]]
-        display_content = display_content[:shown_marks[mark]]
-        from_pending = min(excess, len(pending_content))
-        pending_content = pending_content[:len(pending_content) - from_pending]
-        from_block = min(excess - from_pending, len(current_block))
-        current_block = current_block[:len(current_block) - from_block]
+        trim_display(shown_marks[mark])
 
     try:
         # Wrap the async iterator with inactivity timeout
         async def _stream_with_timeout(it, timeout):
+            limit = min(first_token_timeout, timeout) if first_token_timeout > 0 else timeout
             while True:
                 try:
                     # wait_for works on the coroutine returned by __anext__
-                    yield await asyncio.wait_for(it.__anext__(), timeout=timeout)
+                    item = await asyncio.wait_for(it.__anext__(), timeout=limit)
+                    limit = timeout
+                    yield item
                 except StopAsyncIteration:
                     break
 
@@ -568,6 +583,17 @@ async def _process_token_stream(
             from langchain_core.messages import AIMessageChunk as _AIMessageChunk
             if not isinstance(token_obj, _AIMessageChunk):
                 continue
+            # A tool that calls a model itself (a writer, a judge) streams its tokens
+            # through the same "messages" stream, tagged with the tool node. Only the
+            # reply model's own node is the reply.
+            if not _is_reply_model_token(metadata):
+                continue
+
+            reported_finish = (token_obj.response_metadata or {}).get('finish_reason')
+            if reported_finish:
+                finish_reason = reported_finish
+            if token_obj.usage_metadata:
+                output_tokens = token_obj.usage_metadata.get('output_tokens', output_tokens)
 
             # Extract text token
             if hasattr(token_obj, "content") and token_obj.content:
@@ -605,6 +631,9 @@ async def _process_token_stream(
                         f'Model reply exceeds {MAX_REPLY_CHARS} characters; cutting it'
                     )
                     cut_output_after(raw_marks[-2] if len(raw_marks) > 1 else 0)
+                    # A single oversized chunk has no preceding token boundary to cut at.
+                    if len(display_content) >= MAX_REPLY_CHARS:
+                        trim_display(MAX_REPLY_CHARS - 1)
                     output_cut = True
                     break
 
@@ -633,13 +662,9 @@ async def _process_token_stream(
             if '<som>' in message_result and '<eom>' not in message_result:
                 message_result += '<eom>'
 
-        # Execute any captured tool calls
-        if tool_call_chunks:
-            await _execute_tool_calls(tool_call_chunks)
-        
-        # Send any remaining content
-        if pending_content:
-            await update_message()
+        # Send any remaining content and settle what was held back while streaming
+        if pending_content or current_block:
+            await update_message(final=True)
             
         # Fallback: If no content was displayed but we have raw result, the model
         # ignored the <som>/<eom> protocol (e.g. forgot "<som>" or appended metadata
@@ -651,27 +676,44 @@ async def _process_token_stream(
             else:
                 _logger.warning("Model output without <som>/<eom> markers. Applying fallback with cleanup.")
 
-            fallback_text = sanitize_reply(message_result)
+            fallback_text = sanitize_reply(message_result, tool_names=tool_names)
+            if is_filler_only(fallback_text):
+                fallback_text = ''
             if not fallback_text:
-                _logger.warning("Model output had nothing postable after sanitising; nothing is sent from it.")
+                _logger.warning(
+                    "Model output had nothing postable after sanitising; nothing is sent from it. "
+                    f"Raw output (first {_RAW_LOG_CHARS} chars): {message_result[:_RAW_LOG_CHARS]!r}"
+                )
             else:
-                # Truncate to the hard limit in the fallback path.
-                # The fallback only fires when the model ignores the <som>/<eom> format.
-                # Creating continuation messages here would spam the channel — a single
-                # (possibly truncated) message is far better than multiple partial ones.
-                if len(fallback_text) > _HARD_LIMIT:
-                    fallback_text = fallback_text[: _HARD_LIMIT - 1] + "…"
+                if len(fallback_text) > MAX_REPLY_CHARS:
+                    fallback_text = fallback_text[:MAX_REPLY_CHARS - 1] + _CUT_NOTICE
                 pending_content = fallback_text
-                await update_message()
+                await update_message(final=True)
 
         # Check if we have any content after all processing
         # Allow either text content OR tool calls (or both)
-        has_text_content = bool(display_content.strip() or fallback_text.strip())
+        visible_text = strip_tool_text(display_content, tool_names).strip()
+        if is_filler_only(visible_text):
+            _logger.warning(f"Model reply was only dots; not posted: {visible_text[:_RAW_LOG_CHARS]!r}")
+            visible_text = ''
+        has_text_content = bool(visible_text or fallback_text.strip())
         has_tool_calls = len(tool_call_chunks) > 0
         
         if not has_text_content and not has_tool_calls:
+            if not empty_fallback:
+                # Nothing was posted (all text was hidden); the caller asks the model again.
+                _logger.warning(
+                    f"Generated response is empty and no tools were called (finish_reason={finish_reason}, "
+                    f"output_tokens={output_tokens}). Raw output (first {_RAW_LOG_CHARS} chars): "
+                    f"{message_result[:_RAW_LOG_CHARS]!r}"
+                )
+                raise EmptyReplyError(finish_reason, output_tokens, message_result)
             # Instead of raising ValueError (which triggers crash loops), provide a silent fallback
-            _logger.warning("Generated response is empty and no tools were called. Applying fallback.")
+            _logger.warning(
+                "Generated response is empty and no tools were called. Applying fallback. "
+                f"(finish_reason={finish_reason}, output_tokens={output_tokens}) "
+                f"Raw output (first {_RAW_LOG_CHARS} chars): {message_result[:_RAW_LOG_CHARS]!r}"
+            )
             
             # Fallback message content (localized if possible, otherwise simple)
             fallback = "..."
@@ -687,8 +729,11 @@ async def _process_token_stream(
                 except Exception:
                     fallback = "..."
             
+            # Whatever the block held was hidden (only tool text), so the fallback stands alone.
+            current_block = ''
+            display_content = ''
             pending_content = fallback
-            await update_message()
+            await update_message(final=True)
             message_result = fallback
         
         # If we only have tool calls but no text content, delete the "processing" message
@@ -702,14 +747,10 @@ async def _process_token_stream(
         
         return message_result, current_message
     
-    except Exception as exc:
-        _logger.error(f'Error in token stream processing: {exc}')
-        # Try to send any accumulated content before raising
-        if pending_content:
-            try:
-                await update_message()
-            except Exception as update_exc:
-                _logger.error(f'Failed to send final update: {update_exc}')
+    except EmptyReplyError:
+        raise
+    except Exception:
+        _logger.error('Error in token stream processing', exc_info=True)
         raise
 
 
@@ -722,7 +763,10 @@ async def send_message(
     update_interval: float = _UPDATE_INTERVAL,
     raise_exception: bool = False,
     tools: Optional[List[Any]] = None,
-    inactivity_timeout: float = 15.0
+    inactivity_timeout: float = 15.0,
+    empty_fallback: bool = True,
+    first_token_timeout: float = 0.0,
+    on_error: Optional[Callable[[Exception], None]] = None,
 ) -> str:
     """Consumes a token stream and updates Discord messages with time-based updates.
     
@@ -737,9 +781,19 @@ async def send_message(
         streamer: Token stream iterator (async or sync).
         update_interval: Time interval (seconds) between message updates.
         raise_exception: If True, raise exception on failure instead of sending error message.
+        tools: The tools the model was given (their written-out calls are hidden).
+        inactivity_timeout: Max seconds to wait between tokens.
+        empty_fallback: False makes an empty reply raise ``EmptyReplyError`` without posting
+            anything, so the caller can ask again.
+        first_token_timeout: Max seconds to wait for the first token; 0 means no separate limit.
+        on_error: Called with the error when it is answered with the error message
+            (``raise_exception`` False) instead of being raised.
         
     Returns:
         Full message result string.
+
+    Raises:
+        EmptyReplyError: The reply was empty and ``empty_fallback`` is False.
     """
     channel = message.channel
     
@@ -766,6 +820,8 @@ async def send_message(
         )
         current_message = await _safe_send_message(channel, processing_message)
     
+    continuations: List[discord.Message] = []
+    owned_messages = [current_message] if message_to_edit is None else []
     try:
         # Process token stream with time-based updates
         message_result, current_message = await _process_token_stream(
@@ -777,14 +833,26 @@ async def send_message(
             lang_manager,
             update_interval,
             tools,
-            inactivity_timeout
+            inactivity_timeout,
+            empty_fallback,
+            first_token_timeout,
+            continuations,
         )
+        remember = getattr(bot, 'remember_continuations', None)
+        if continuations and remember is not None:
+            remember(message.id, continuations)
 
         return message_result
 
+    except (EmptyReplyError, asyncio.CancelledError):
+        await _delete_messages(owned_messages + continuations)
+        raise
     except Exception as exc:
+        await _delete_messages(owned_messages + continuations)
         if raise_exception:
-            raise exc
+            raise
+        if on_error is not None:
+            on_error(exc)
             
         await func.report_error(exc, 'Error generating GPT response')
         _logger.error(f'Error generating GPT response: {exc}')

@@ -79,6 +79,7 @@ async def compose_announcement(
             breaker.record_failure(model_name, error)
             logger.error(f"Announcement model {model_name} failed", exc_info=True)
             continue
+        breaker.record_success(model_name)
         text = sanitize_reply(_content_text(reply.content))
         if not text:
             logger.warning(f"Announcement model {model_name} returned no usable text")

@@ -16,7 +16,7 @@ from discord import app_commands
 
 from addons.command_errors import describe_command_error
 from cogs import summarizer
-from cogs.channel_manager import ChannelManager
+from cogs.channel_manager import ChannelManager, log as channel_log
 from cogs.internet_search import InternetSearchCog
 from cogs.language_manager import LanguageManager
 from cogs.schedule import ScheduleManager
@@ -263,21 +263,25 @@ def test_server_only_commands_are_not_offered_in_direct_messages() -> None:
 
 @pytest.mark.asyncio
 async def test_a_failed_config_save_is_not_hidden(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    reports: List[str] = []
+    """An atomic config write failure is logged and propagated to the caller."""
+    reports: List[tuple[str, bool]] = []
 
-    async def record_report(error: Exception, details: str = "") -> None:
-        reports.append(details)
+    def record_report(message: str, *, exc_info: bool) -> None:
+        """Capture the error log and whether it includes exception information."""
+        reports.append((message, exc_info))
 
-    monkeypatch.setattr("cogs.channel_manager.func.report_error", record_report)
+    monkeypatch.setattr(channel_log, "error", record_report)
     blocker = tmp_path / "blocker"
     blocker.write_text("a file where a folder is needed", encoding="utf-8")
-    cog = SimpleNamespace(get_config_path=lambda guild_id: str(blocker / "config.json"))
+    cog = ChannelManager(SimpleNamespace())
+    cog.data_dir = str(blocker)
 
     with pytest.raises(NotADirectoryError, match="blocker"):
-        ChannelManager.save_config(cog, "1", {"mode": "unrestricted"})
-    await asyncio.sleep(0)
+        cog.save_config("1", {"mode": "unrestricted"})
 
-    assert reports == ["saving config for guild 1"]
+    assert reports == [("Failed to save configuration for guild 1", True)]
+    assert blocker.read_text(encoding="utf-8") == "a file where a folder is needed"
+    assert "1" not in cog._config_cache
 
 
 # ------------------------------------------------------------------ schedule

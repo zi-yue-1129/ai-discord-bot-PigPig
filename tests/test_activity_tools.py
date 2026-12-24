@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import discord
 import pytest
@@ -138,7 +138,7 @@ def _hold_chain(games: GamesCog, monkeypatch: pytest.MonkeyPatch) -> tuple:
     finish = asyncio.Event()
     played: list = []
 
-    async def run_chain(channel: Any, guild: Any, chain: Any, host_id: Any = None) -> Any:
+    async def run_chain(channel: Any, guild: Any, chain: Any, host_id: Any = None, **options: Any) -> Any:
         played.append(host_id)
         await finish.wait()
 
@@ -284,11 +284,41 @@ async def test_offer_options_are_kept_in_range(games: GamesCog) -> None:
     games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=None))
 
     await tool.coroutine(game="quiz", rounds=50, days=99999, this_channel=True)
-    assert channel.sent[-1][1]["view"].options == {"rounds": 10, "days": 3650, "this_channel": True}
+    assert channel.sent[-1][1]["view"].options == {
+        "rounds": 30, "days": 3650, "this_channel": True, "topic": "", "member_id": None,
+    }
     await tool.coroutine(game="quiz", rounds=1, days=0)
-    assert channel.sent[-1][1]["view"].options == {"rounds": 3, "days": None, "this_channel": False}
+    assert channel.sent[-1][1]["view"].options == {
+        "rounds": 3, "days": None, "this_channel": False, "topic": "", "member_id": None,
+    }
     await tool.coroutine(game="chain", rounds=7, homophones=True)
     assert channel.sent[-1][1]["view"].options == {"homophones": True}
+
+
+@pytest.mark.asyncio
+async def test_a_quiz_offer_can_name_a_topic_and_a_member(games: GamesCog) -> None:
+    channel = FakeChannel()
+    members = {
+        HOST_ID: _member(HOST_ID), 5: _member(5, name="小明"), 6: _member(6, name="機器人", bot=True), 7: _member(7, name="隱藏者"),
+    }
+    guild = SimpleNamespace(id=GUILD_ID, get_member=members.get, voice_client=None, members=list(members.values()))
+    for member in members.values():
+        member.name, member.global_name = member.display_name, None
+    tool = _tool(GameTools, _runtime({"GamesCog": games}, channel, members, guild))
+    games.bot.orchestrator = object()
+    games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=None))
+
+    games.store.set_optout(GUILD_ID, 7, True)  # creates the community database; member 7 is hidden
+    await tool.coroutine(game="quiz", rounds=5, topic=" 火鍋 ", about_member="<@5>")
+    assert channel.sent[-1][1]["view"].options["topic"] == "火鍋"
+    assert channel.sent[-1][1]["view"].options["member_id"] == 5
+    await tool.coroutine(game="quiz", rounds=5, about_member="小明")
+    assert channel.sent[-1][1]["view"].options["member_id"] == 5
+    posted = len(channel.sent)
+    # A bot, a stranger or an ambiguous name is refused without posting an offer.
+    for who in ("機器人", "nobody", "<@12345>", "<@7>"):
+        assert (await tool.coroutine(game="quiz", about_member=who)).startswith("The game could not start:")
+    assert len(channel.sent) == posted
 
 
 @pytest.mark.asyncio
@@ -334,6 +364,114 @@ async def test_a_game_cancelled_before_it_ran_frees_the_channel_and_host(games: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_generation", [False, True])
+async def test_unload_releases_the_quiz_and_cancels_its_writer(
+    games: GamesCog, monkeypatch: pytest.MonkeyPatch, during_generation: bool,
+) -> None:
+    """Wait for the quiz reservation and any model work to end before returning from unload."""
+    channel, host = FakeChannel(), _member(HOST_ID)
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    games.bot.orchestrator = object()
+
+    async def sample(*args: Any, **kwargs: Any) -> list[Any]:
+        """Return one eligible memory."""
+        return [SimpleNamespace(content="This memory mentions apples.", metadata={"channel_id": str(channel.id)})]
+
+    async def write(*args: Any, avoid: Sequence[str] = (), **_: Any) -> str:
+        """Hold the model call until the quiz cancels it."""
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+        raise AssertionError("The model should have been cancelled")
+
+    games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=sample))
+    monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
+    assert await games.start_game("quiz", SimpleNamespace(id=GUILD_ID), channel, host) is None
+    if during_generation:
+        await asyncio.wait_for(started.wait(), timeout=1)
+    await games.cog_unload()
+    assert not games._quizzes and not games.limits.running and not games.limits.hosts
+    assert cancelled.is_set() is during_generation
+
+
+@pytest.mark.asyncio
+async def test_play_again_is_single_use_and_charges_the_new_host(games: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Race two presses and verify only one new quiz is admitted with the same options."""
+    channel, first, next_host = FakeChannel(), _member(HOST_ID), _member(11)
+    members = {first.id: first, next_host.id: next_host}
+    guild = SimpleNamespace(id=GUILD_ID, get_member=members.get)
+    games.bot.orchestrator = object()
+    games.answer_seconds = games.pause_seconds = 0
+    charges: list[int] = []
+    samples: list[tuple] = []
+    games._now = lambda: 90000.0
+    games.bot.rate_limiter = SimpleNamespace(hit=lambda _bucket, host_id, _guild: charges.append(host_id) or 0)
+
+    async def sample(guild_id: str, limit: int, channel_id: str, since: float) -> list[Any]:
+        """Capture replay filters and return a single question candidate."""
+        samples.append((limit, channel_id, since))
+        return [SimpleNamespace(content="This memory mentions apples, bananas, cherries and dates.", metadata={"channel_id": str(channel.id)})]
+
+    async def write(orchestrator: Any, guild_id: str, memory: str, charge: Any, avoid: Sequence[str] = (), **_: Any) -> str:
+        """Charge the quiz host and return a grounded answer with real wrong options."""
+        charge()
+        return '{"question":"哪一種水果？", "options":["apples","bananas","cherries","dates"], "answer":0}'
+
+    games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=sample))
+    monkeypatch.setitem(GamesCog.make_questions.__globals__, "write_question", write)
+    assert await games.offer_game("quiz", guild, channel, first, rounds=50) is None
+    assert channel.sent[-1][1]["view"].options["rounds"] == 30
+    assert await games.start_game("quiz", guild, channel, first, rounds=50, days=1, this_channel=True) is None
+    await asyncio.gather(*games._tasks)
+    view = channel.sent[-1][1]["view"]
+
+    async def double_press() -> None:
+        """Let a mistakenly admitted duplicate finish before the first press resumes."""
+        await _press(view, "again_button", next_host)
+        await asyncio.gather(*games._tasks)
+
+    await _press(view, "again_button", next_host, on_defer=double_press)
+    await asyncio.gather(*games._tasks)
+    assert samples == [(90, "500", 3600.0)] * 2
+    assert charges == [10, 11]
+    assert view.is_finished()
+    assert channel.messages[-2].edits  # The replay posted and revealed its own question.
+
+
+@pytest.mark.asyncio
+async def test_quiz_bot_permissions_are_checked_before_an_offer(games: GamesCog) -> None:
+    """Report the bot's localized permission names without posting an offer."""
+    channel, host = FakeChannel(), _member(HOST_ID)
+    channel.type = discord.ChannelType.public_thread
+    channel.muted.add(99)
+    guild = SimpleNamespace(id=GUILD_ID, me=_member(99))
+    games.bot.orchestrator = object()
+    games.bot.vector_manager = SimpleNamespace(store=SimpleNamespace(sample_memories=None))
+    problem = await games.offer_game("quiz", guild, channel, host)
+    assert problem == "missing_permissions|permissions=perm_send_messages_in_threads|, perm_embed_links|"
+    assert channel.sent == []
+
+
+async def _fixed_pool(guild: Any, music: Any, here_id: int) -> list:
+    return [("a", "A")] * 3
+
+
+@pytest.mark.asyncio
+async def test_song_rounds_still_clamp_to_ten(games: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the song offer cap when the quiz cap increases."""
+    channel = FakeChannel()
+    host = _member(HOST_ID, voice=SimpleNamespace(channel=SimpleNamespace(id=1)))
+    guild = SimpleNamespace(id=GUILD_ID, voice_client=None)
+    music = SimpleNamespace(youtube=object(), queue_manager=SimpleNamespace(is_queue_empty=lambda guild_id: True))
+    games.bot.get_cog = lambda name: music if name == "YTMusic" else None
+    monkeypatch.setattr(games, "song_pool", _fixed_pool)
+    assert await games.offer_game("guess_song", guild, channel, host, rounds=99) is None
+    assert channel.sent[-1][1]["view"].options["rounds"] == 10
+
+
+@pytest.mark.asyncio
 async def test_round_two_game_regressions(games: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
     channel = FakeChannel()
     host = _member(HOST_ID)
@@ -356,7 +494,7 @@ async def test_round_two_game_regressions(games: GamesCog, monkeypatch: pytest.M
     members[HOST_ID] = now_host
     hosts: list = []
 
-    async def play_chain(guild: Any, channel: Any, host: Any, homophones: bool, announce: Any) -> None:
+    async def play_chain(guild: Any, channel: Any, host: Any, homophones: bool, announce: Any, into: Any = None) -> None:
         hosts.append(host)
 
     monkeypatch.setattr(games, "_play_chain", play_chain)
@@ -400,7 +538,7 @@ async def test_start_refuses_a_host_who_left_the_private_thread_meanwhile(games:
     games.bot.get_cog = lambda name: music if name == "YTMusic" else None
     reads: list = []
 
-    def song_pool(music: Any, guild_id: int) -> list:
+    async def song_pool(guild: Any, music: Any, here_id: int) -> list:
         reads.append(1)
         if len(reads) == 2:  # removed from the thread while Start reads the pool
             thread.members = []
@@ -460,17 +598,23 @@ async def test_the_song_pool_is_read_off_the_event_loop(games: GamesCog, monkeyp
     games.bot.get_cog = lambda name: music if name == "YTMusic" else None
     seen: list = []
 
-    def song_pool(music: Any, guild_id: int) -> list:
+    def plays_with_places(*args: Any) -> list:
         seen.append(threading.current_thread() is not loop_thread)
-        return [("a", "A"), ("b", "B"), ("c", "C")]
+        return []
 
-    monkeypatch.setattr(games, "song_pool", song_pool)
+    def read_optouts(guild_id: int) -> set:
+        seen.append(threading.current_thread() is not loop_thread)
+        return set()
+
+    music._taste_store = SimpleNamespace(plays_with_places=plays_with_places)
+    monkeypatch.setattr(games.store, "read_optouts", read_optouts)
     channel = FakeChannel()
     host = _member(HOST_ID, voice=SimpleNamespace(channel=SimpleNamespace(id=1, mention="#voice")))
-    tool = _tool(GameTools, _runtime({"GamesCog": games}, channel, {HOST_ID: host}))
+    guild = SimpleNamespace(id=GUILD_ID, get_member=lambda user_id: host, voice_client=None, get_channel={}.get)
+    tool = _tool(GameTools, _runtime({"GamesCog": games}, channel, {HOST_ID: host}, guild))
 
-    assert (await tool.coroutine(game="guess_song")).startswith("Posted a Start button")
-    assert seen == [True]
+    assert "song_not_enough|" in await tool.coroutine(game="guess_song")
+    assert seen == [True, True]
 
 
 @pytest.mark.asyncio
@@ -496,7 +640,7 @@ async def test_round_three_offer_regressions(games: GamesCog, monkeypatch: pytes
     games.bot.get_cog = lambda name: music if name == "YTMusic" else None
     reads: list = []
 
-    def song_pool(music: Any, guild_id: int) -> list:
+    async def song_pool(guild: Any, music: Any, here_id: int) -> list:
         reads.append(threading.current_thread())
         if len(reads) == 2:  # the read for Start
             channel.muted.add(HOST_ID)
@@ -516,7 +660,7 @@ async def test_slash_guess_song_waiting_on_its_pool_when_the_cog_unloads_starts_
     music = SimpleNamespace(youtube=object(), queue_manager=SimpleNamespace(is_queue_empty=lambda guild_id: True))
     games.bot.get_cog = lambda name: music if name == "YTMusic" else None
 
-    def song_pool(music: Any, guild_id: int) -> list:
+    async def song_pool(guild: Any, music: Any, here_id: int) -> list:
         games._unloaded = True  # cog_unload ran while this was read
         return [("a", "A"), ("b", "B"), ("c", "C")]
 

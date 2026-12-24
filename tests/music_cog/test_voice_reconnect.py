@@ -73,14 +73,29 @@ async def test_a_short_voice_reconnect_does_not_end_the_player_loop(
 
 
 @pytest.mark.asyncio
-async def test_a_connection_that_never_returns_ends_the_player_loop(
+async def test_a_slow_reconnect_does_not_end_the_player_loop(
     cog: YTMusic, ctx: PlaybackContext, guild: Any, after_play_calls: List[str]
 ) -> None:
+    # discord.py keeps the voice client for as long as it is still trying.
     guild.voice_client = _ReconnectingVoiceClient(
         object(), dropped_checks=VOICE_RECONNECT_GRACE_SECONDS + 5, playing_checks=2
     )
 
     await _run_loop(cog, ctx, make_song(1))
 
+    assert after_play_calls == ["v1"]
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_never_returns_ends_the_player_loop_and_cleans_up(
+    cog: YTMusic, ctx: PlaybackContext, guild: Any, after_play_calls: List[str]
+) -> None:
+    guild.voice_client = None
+    await cog.queue_manager.add_to_queue(GUILD_ID, make_song(2))
+
+    await _run_loop(cog, ctx, make_song(1))
+    await asyncio.gather(*cog._background_tasks)
+
     assert after_play_calls == []
-    assert guild.voice_client.dropped_checks > 0
+    assert cog.state_manager.get_state(GUILD_ID).current_song is None
+    assert cog.queue_manager.is_queue_empty(GUILD_ID)

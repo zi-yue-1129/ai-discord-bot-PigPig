@@ -11,8 +11,16 @@
         "your_rank": "あなたは {rank} 位です（{value}）。",
         "you_unranked": "あなたはまだこのランキングに入っていません。",
         "you_hidden": "ランキングに表示しない設定です（/leaderboard optout）。",
-        "hidden": "今後はランキング、週間まとめ、実績のお知らせに表示されません。自分の /profile と /achievements は引き続き見られます。",
+        "hidden": "今後はランキング、週間まとめ、実績のお知らせに表示されません。自分の /profile と /achievements は引き続き見られます。名言集にあるあなたの発言も取り下げます。",
         "shown": "ランキングに再び表示されます。",
+        "ask_hide": "{member}さん、ランキング・週間まとめ・実績のお知らせから非表示にしますか？名言集の発言も取り下げられます。",
+        "ask_confirm": "確認",
+        "ask_cancel": "キャンセル",
+        "ask_not_yours": "聞かれた本人だけが回答できます。",
+        "ask_done": "この質問は回答済みです。",
+        "ask_cancelled": "キャンセルしました。何も変わっていません。",
+        "ask_expired": "時間内に回答がなかったため、何も変わっていません。",
+        "ask_replaced": "新しい質問に置き換えられました。何も変わっていません。",
         "profile_hidden": "{name} さんはプロフィールを非公開にしています。",
         "no_stats": "{name} さんのこのサーバーでの統計はまだありません。",
         "profile_rank": "通算順位：{total} 人中 {rank} 位",
@@ -30,7 +38,16 @@
         "title_games_week": "🎮 **今週のゲームポイント**",
         "title_games_month": "🎮 **今月のゲームポイント**",
         "title_games_all": "🎮 **通算ゲームポイント**",
-        "value_points": "{count} ポイント"
+        "title_quiz_week": "🧠 **今週のクイズポイント**",
+        "title_quiz_month": "🧠 **今月のクイズポイント**",
+        "title_quiz_all": "🧠 **累計クイズポイント**",
+        "value_points": "{count} ポイント",
+        "needs_games_played": "{value} 回のゲームで得点",
+        "needs_quiz_games": "{value} 回のクイズで得点",
+        "needs_song_games": "{value} 回の曲当てで得点",
+        "needs_chain_games": "{value} 回のしりとりに参加",
+        "needs_events_joined": "他の人のイベントに {value} 回参加",
+        "needs_events_hosted": "参加者のいるイベントを {value} 回主催"
     },
     "achievements": {
         "msg_100": "おしゃべりさん",
@@ -41,6 +58,14 @@
         "night_owl": "夜ふかし",
         "diver": "潜水マスター",
         "revived": "よみがえり",
-        "veteran": "古参メンバー"
+        "veteran": "古参メンバー",
+        "game_first": "初参戦",
+        "game_50": "ゲームの常連",
+        "quiz_10": "クイズ好き",
+        "song_10": "いい耳",
+        "chain_10": "しりとり名人",
+        "party_1": "はじめての参加",
+        "party_10": "集まりの常連",
+        "host_5": "名幹事"
     }
 }

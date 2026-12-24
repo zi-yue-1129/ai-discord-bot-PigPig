@@ -67,3 +67,13 @@ def get_preset(name: Optional[str]) -> FilterPreset:
 def is_known(name: str) -> bool:
     """Tells whether ``name`` is a preset."""
     return name in _BY_NAME
+
+
+# Evens out how loud different uploads are (EBU R128, one pass).
+NORMALIZE_CHAIN = "loudnorm=I=-16:TP=-1.5:LRA=11"
+
+
+def filter_chain(name: Optional[str], normalize: bool) -> Optional[str]:
+    """The FFmpeg chain of the effect ``name``, followed by loudness normalisation when wanted."""
+    parts = [get_preset(name).chain, NORMALIZE_CHAIN if normalize else None]
+    return ",".join(part for part in parts if part) or None

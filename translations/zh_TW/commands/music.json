@@ -6,9 +6,15 @@
         "rewound": "倒轉 {seconds} 秒（{position} / {duration}）",
         "replayed": "從頭播放「{title}」",
         "previous": "回到上一首：「{title}」",
-        "history_title": "最近播放的 {count} 首歌"
+        "history_title": "最近播放的 {count} 首歌",
+        "top_plays": "{count} 次",
+        "top_title_week": "本週最常播放",
+        "top_title_month": "本月最常播放",
+        "top_title_all": "近半年最常播放"
     },
     "errors": {
-        "invalid_time": "時間格式不正確，請輸入例如 1:30 或 90。"
+        "invalid_time": "時間格式不正確，請輸入例如 1:30 或 90。",
+        "top_empty": "這段期間還沒有公開頻道的播放紀錄。",
+        "top_unavailable": "現在無法讀取排行，請稍後再試。"
     }
 }

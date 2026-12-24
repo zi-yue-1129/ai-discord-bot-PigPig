@@ -7,6 +7,7 @@ user_stats table, and migrates historical NDJSON logs in the background.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import time
@@ -17,6 +18,7 @@ from typing import Optional
 import discord
 from discord.ext import commands
 
+from addons.log_maintenance import has_log, iter_log_lines
 from addons.logging import get_logger
 from addons.visibility import audience_can_read
 from cogs.memory.db.stats_storage import StatsStorage
@@ -55,7 +57,7 @@ class StatsCog(commands.Cog):
         if procedural_storage:
             db_conn = getattr(procedural_storage, "db", None)
             if db_conn:
-                self.stats_storage = StatsStorage(db_conn)
+                self.stats_storage = StatsStorage(db_conn, bot=bot)
                 logger.info("StatsStorage initialized from procedural_storage.")
             else:
                 logger.warning(
@@ -361,7 +363,7 @@ class StatsCog(commands.Cog):
                 continue
 
             jsonl_path = date_dir / "info.jsonl"
-            if not jsonl_path.is_file():
+            if not has_log(jsonl_path):
                 continue
 
             logger.info(
@@ -373,8 +375,8 @@ class StatsCog(commands.Cog):
             batch_events = []
             
             try:
-                with open(jsonl_path, "r", encoding="utf-8") as fh:
-                    for line in fh:
+                with contextlib.closing(iter_log_lines(jsonl_path)) as log_lines:
+                    for line in log_lines:
                         line = line.strip()
                         if not line:
                             continue
@@ -412,6 +414,8 @@ class StatsCog(commands.Cog):
                         # Event stats record (for trends)
                         try:
                             dt = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
                             ts_float = dt.timestamp()
                         except Exception:
                             ts_float = time.time()

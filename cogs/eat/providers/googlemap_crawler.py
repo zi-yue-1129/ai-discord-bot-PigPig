@@ -1,3 +1,4 @@
+import os
 from time import sleep
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
@@ -38,9 +39,11 @@ class GoogleMapCrawler:
         chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
         chrome_options.add_experimental_option('useAutomationExtension', False)
         chrome_options.page_load_strategy = 'eager'
+        if os.getenv("CHROME_BIN"):
+            chrome_options.binary_location = os.environ["CHROME_BIN"]
 
         try:
-            self.webdriver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=chrome_options)
+            self.webdriver = webdriver.Chrome(service=Service(os.getenv('CHROMEDRIVER_PATH') or ChromeDriverManager().install()), options=chrome_options)
         except Exception as e:
             logger.error(f"WebDriver 初始化失敗：{e}")
             try:
@@ -115,7 +118,7 @@ class GoogleMapCrawler:
             self._lock.release()
 
     def fetch_detail(self, url: str, lang: str = "zh_TW") -> dict:
-        """導航至特定餐廳頁面，抓取詳盡資訊（地址、評分、照片等）。"""
+        """導航至特定餐廳頁面，抓取詳盡資訊（地址、評分、照片等）；抓不到時回傳空字典。"""
         lang_map = {
             "zh_TW": {"hl": "zh-TW", "menu": "菜單"},
             "zh_CN": {"hl": "zh-CN", "menu": "菜单"},
@@ -128,15 +131,7 @@ class GoogleMapCrawler:
 
         if not self._lock.acquire(timeout=LOCK_ACQUIRE_TIMEOUT_SECONDS):
             logger.error(f"fetch_detail 無法取得 webdriver 鎖（前一個請求可能已卡死），放棄本次抓取 ({url})。")
-            return {
-                "name": "無法抓取",
-                "rating": 0.0,
-                "category": "餐廳",
-                "address": "伺服器忙碌中",
-                "maps_url": url,
-                "photo_url": "",
-                "is_detailed": True
-            }
+            return {}
         try:
             if not url.startswith("http"):
                 return {}
@@ -150,15 +145,7 @@ class GoogleMapCrawler:
                 self.webdriver.get(fixed_url)
             except (TimeoutException, WebDriverException) as e:
                 logger.warning(f"fetch_detail 頁面載入逾時/失敗 ({url}): {e}")
-                return {
-                    "name": "無法抓取",
-                    "rating": 0.0,
-                    "category": "餐廳",
-                    "address": "連線逾時",
-                    "maps_url": url,
-                    "photo_url": "",
-                    "is_detailed": True
-                }
+                return {}
             try:
                 # 等待關鍵元件載入
                 WebDriverWait(self.webdriver, 12).until(
@@ -168,8 +155,10 @@ class GoogleMapCrawler:
                 selected = BeautifulSoup(html, "html.parser")
 
                 # 提取基本資訊
-                title_el = selected.find('h1', class_='DUwDvf lfPIob')
-                title = title_el.text.strip() if title_el else "未知"
+                title_el = selected.find('h1', class_='DUwDvf lfPIob') or selected.find(class_='DUwDvf')
+                title = title_el.text.strip() if title_el else ""
+                if not title:
+                    return {}
                 
                 rating_el = selected.find('span', class_='ceNzKf')
                 rating_str = rating_el['aria-label'] if rating_el else '0.0'
@@ -256,15 +245,7 @@ class GoogleMapCrawler:
                 }
             except Exception as e:
                 logger.warning(f"fetch_detail 失敗 ({url}): {e}")
-                return {
-                    "name": "無法抓取",
-                    "rating": 0.0,
-                    "category": "餐廳",
-                    "address": "連線逾時",
-                    "maps_url": url,
-                    "photo_url": "",
-                    "is_detailed": True
-                }
+                return {}
         finally:
             self._lock.release()
 
@@ -288,15 +269,7 @@ class GoogleMapCrawler:
             )
         except asyncio.TimeoutError:
             logger.error(f"async_fetch_detail 逾時（>{ASYNC_CALL_TIMEOUT_SECONDS}s），放棄本次抓取：{url}")
-            return {
-                "name": "無法抓取",
-                "rating": 0.0,
-                "category": "餐廳",
-                "address": "連線逾時",
-                "maps_url": url,
-                "photo_url": "",
-                "is_detailed": True
-            }
+            return {}
 
     def close(self):
         acquired = self._lock.acquire(timeout=LOCK_ACQUIRE_TIMEOUT_SECONDS)

@@ -30,10 +30,10 @@ from google import genai
 from google.genai import types
 from PIL import Image
 from typing import List, Optional, Dict
+from addons.settings import llm_config
 from addons.tokens import tokens
 from llm.utils.media import image_to_base64
 from .language_manager import LanguageManager
-from llm.utils.send_message import safe_edit_message
 from function import func
 from addons.rate_limiter import format_wait
 from addons.logging import get_logger
@@ -45,6 +45,11 @@ GEMINI_TIMEOUT_SECONDS = 90
 log = get_logger(server_id="Bot", source=__name__)
 
 
+def _is_quota_error(error: Exception) -> bool:
+    """True when Gemini refused the request for lack of quota (HTTP 429)."""
+    return getattr(error, "code", None) == 429
+
+
 class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
     def __init__(self, bot):
         self.bot = bot
@@ -52,7 +57,6 @@ class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
         self.session = aiohttp.ClientSession()
         self.tokens = tokens
         self.client = genai.Client(api_key=self.tokens.google_api_key)
-        self.model_id = "timbrooks/instruct-pix2pix"
         self.conversation_history: Dict[int, List[Dict]] = {}
         self.logger = get_logger(server_id="Bot", source="gen_img")
 
@@ -83,7 +87,6 @@ class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
         guild_id: str,
         channel_id: int,
         input_images: Optional[List[Image.Image]] = None,
-        channel: Optional[discord.TextChannel] = None
     ) -> Dict:
         """
         Core image generation logic.
@@ -147,39 +150,14 @@ class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
                     return {"error": error_message}
             except Exception as e:
                 await func.report_error(e, "Gemini generation process failed")
+                if _is_quota_error(e):
+                    return {"error": self.lang_manager.translate(
+                        guild_id, "commands", "generate_image", "responses", "quota_exhausted"
+                    )}
                 error_message = self.lang_manager.translate(
                     guild_id, "commands", "generate_image", "errors", "gemini_generation_error", error=str(e)
                 )
                 self.logger.error(error_message)
-
-            if channel:
-                image_buffer = await self.generate_with_local_model(channel, prompt, guild_id=guild_id)
-                if image_buffer:
-                    image_buffer.seek(0)
-                    try:
-                        raw = image_buffer.read()
-                        if not raw:
-                            self.logger.warning("image_buffer is empty (Local branch); treating as failure")
-                            raise ValueError("empty_image_buffer")
-                        b64 = base64.b64encode(raw).decode("utf-8")
-                    except Exception as enc_err:
-                        asyncio.create_task(func.report_error(enc_err, "Local model image encoding failed"))
-                        self.logger.error(f"Local model image encoding failed: {enc_err}")
-                        raise
-                    self.logger.info("Generation succeeded (Local branch); returning with attachment")
-                    return {
-                        "attachments": [
-                            {
-                                "type": "image",
-                                "filename": "generated_image.png",
-                                "mime_type": "image/png",
-                                "data_base64": b64,
-                                "caption": None
-                            }
-                        ]
-                    }
-                else:
-                    self.logger.warning("Local branch did not produce an image; returning error")
 
             error_message = self.lang_manager.translate(
                 guild_id, "commands", "generate_image", "responses", "all_methods_failed"
@@ -229,7 +207,6 @@ class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
             guild_id=guild_id,
             channel_id=channel_id,
             input_images=input_images,
-            channel=interaction.channel
         )
 
         # Slash command still uses immediate reply but supports attachments (base64 → discord.File)
@@ -261,7 +238,15 @@ class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
         return img_str
 
     async def generate_with_gemini(self, prompt: str, image_input: List[Image.Image], dialogue_history: List[Dict]) -> tuple[Optional[io.BytesIO], Optional[str]]:
-        """Generate images using the Gemini API"""
+        """Generate images using the Gemini API.
+
+        Returns ``(None, None)`` when the request fails, except for a quota error, which is raised
+        so the caller can tell the user that waiting a moment will not necessarily help.
+        """
+        model = llm_config.image_model
+        if not model:
+            self.logger.warning("Image generation is off: image_model is empty in llm.yaml")
+            return None, None
         try:
             content_parts = []
             if dialogue_history:
@@ -282,7 +267,7 @@ class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
             response = await asyncio.wait_for(
                 asyncio.to_thread(
                     lambda: self.client.models.generate_content(
-                        model="gemini-2.5-flash-image-preview",
+                        model=model,
                         contents=content_parts,
                         config=types.GenerateContentConfig(
                         response_modalities=['Text', 'Image']
@@ -328,6 +313,8 @@ class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
             return image_buffer, final_text or None
             
         except Exception as e:
+            if _is_quota_error(e):
+                raise
             await func.report_error(e, f"generate_with_gemini: {e}")
             if self.lang_manager:
                 error_msg = self.lang_manager.translate(
@@ -342,82 +329,6 @@ class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
             else:
                 self.logger.error(f"Gemini API generation error: {str(e)}")
             return None, None
-
-    async def generate_with_local_model(self, channel, prompt: str, n_steps: int = 10, message_to_edit: discord.Message = None, guild_id: str = None):
-        """Generate images using a local model"""
-        try:
-            if not hasattr(self, 'pipe') or self.pipe is None:
-                return None
-                
-            if message_to_edit:
-                processing_message = self.lang_manager.translate(
-                    guild_id,
-                    "commands",
-                    "generate_image",
-                    "responses",
-                    "local_model_processing"
-                )
-                await safe_edit_message(message_to_edit, processing_message, caller_name="ImageGenerationCog")
-            else:
-                processing_message = self.lang_manager.translate(
-                    guild_id,
-                    "commands",
-                    "generate_image",
-                    "responses",
-                    "local_model_processing"
-                )
-                message = await channel.send(processing_message)
-
-            if channel.last_message and channel.last_message.attachments:
-                for attachment in channel.last_message.attachments:
-                    if attachment.filename.lower().endswith(('.png', '.jpg', '.jpeg')):
-                        async with self.session.get(attachment.url) as response:
-                            image_data = await response.read()
-                        image = Image.open(io.BytesIO(image_data)).convert('RGB')
-                        break
-                else:
-                    image = Image.new("RGB", (512, 512), color="white")
-            else:
-                image = Image.new("RGB", (512, 512), color="white")
-
-            images = await asyncio.to_thread(
-                self.pipe,
-                prompt,
-                image=image,
-                num_inference_steps=n_steps,
-                image_guidance_scale=1
-            )
-            
-            image_buffer = io.BytesIO()
-            images[0].save(image_buffer, format="PNG")
-            image_buffer.seek(0)
-
-            if message_to_edit:
-                success_message = self.lang_manager.translate(
-                    guild_id,
-                    "commands",
-                    "generate_image",
-                    "responses",
-                    "local_model_complete"
-                )
-                await safe_edit_message(message_to_edit, success_message, caller_name="ImageGenerationCog")
-            return image_buffer
-
-        except Exception as e:
-            await func.report_error(e, f"generate_with_local_model: {e}")
-            if self.lang_manager:
-                error_msg = self.lang_manager.translate(
-                    guild_id or "0",
-                    "commands",
-                    "generate_image",
-                    "errors",
-                    "local_model_error",
-                    error=str(e)
-                )
-                self.logger.error(error_msg)
-            else:
-                self.logger.error(f"Local model generation error: {str(e)}")
-                return None
 
     async def cog_unload(self):
         """清理資源"""

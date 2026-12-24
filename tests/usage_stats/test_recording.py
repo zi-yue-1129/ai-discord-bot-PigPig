@@ -526,22 +526,26 @@ async def test_memory_group_records_structured_failure_and_raw_retry_with_guild(
         return True
 
     monkeypatch.setattr(stats_modules.model, "init_chat_model", offline_init)
+    succeeded: list[str] = []
+
     def circuit_breaker() -> types.SimpleNamespace:
-        return types.SimpleNamespace(is_available=available)
+        return types.SimpleNamespace(is_available=available, record_success=succeeded.append)
 
     monkeypatch.setattr(stats_modules.memory, "get_model_circuit_breaker", circuit_breaker)
     service = stats_modules.memory.EventSummarizationService.__new__(
         stats_modules.memory.EventSummarizationService
     )
+    service.bot = types.SimpleNamespace()
     service.settings = types.SimpleNamespace(vllm_url="http://memory-vllm.invalid")
     service.model_manager = types.SimpleNamespace(get_model_priority_list=priority_list)
     service._get_system_prompt = system_prompt
     message = types.SimpleNamespace(
-        guild=types.SimpleNamespace(id=123),
+        id=1, guild=types.SimpleNamespace(id=123),
         created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
-        author=types.SimpleNamespace(display_name="Alice"), content="hello",
+        author=types.SimpleNamespace(id=7, display_name="Alice"), content="hello",
     )
     assert await service._process_message_group([message]) == []
+    assert succeeded == ["vllm:local"]
     assert [(row[1], row[2], row[-1]) for row in read_rows(db_path, "llm_call_events")] == [
         ("123", "vllm:local", 0), ("123", "vllm:local", 1),
     ]

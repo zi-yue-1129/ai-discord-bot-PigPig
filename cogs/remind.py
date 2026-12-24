@@ -23,16 +23,20 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 import re
+import sqlite3
 import time
 import dateparser
 
 from typing import Any, Dict, Optional
+from .community_lib.dates import configured_timezone
 from .language_manager import LanguageManager
+from .remind_lib.timewords import parse_time_words
 from .remind_lib.store import REPEAT_CHOICES, Reminder, ReminderStore, next_occurrence
 from function import func
 from addons.confirm import ConfirmView, ask
+from addons.discord_text import split_for_discord
 from addons.rate_limiter import format_wait
 from llm.memory.privacy import hidden_in_guild_async
 from addons.settings import base_config
@@ -42,10 +46,34 @@ from llm.reminder_writer import LATE_THRESHOLD_SECONDS, ReminderRequest, compose
 REMINDER_DB_PATH = "data/reminders.db"
 # Longest part of a reminder's text quoted in the question to the member it is for.
 ASK_PREVIEW_CHARS = 500
+# Longest part of each reminder's text shown by /reminders, so every ID stays readable.
+LIST_PREVIEW_CHARS = 200
+# Longest text of one reminder: it must still fit in a message with the words around it.
+MAX_MESSAGE_CHARS = 1000
+DISCORD_MESSAGE_LIMIT = 2000
+# Longest "when" that is read: dateparser can take seconds to give up on a long text.
+MAX_TIME_CHARS = 60
+# Reminders written at once when many fall due together.
+DELIVERIES_AT_ONCE = 5
+# dateparser does not understand the "next" in "next monday at 9am".
+_NEXT_WEEKDAY = re.compile(r"\bnext\s+(?=(?:mon|tues|wednes|thurs|fri|satur|sun)day\b)", re.IGNORECASE)
+_LENGTH_UNITS = {
+    "second": 1, "sec": 1, "秒鐘": 1, "秒": 1, "minute": 60, "min": 60, "分鐘": 60, "hour": 3600, "hr": 3600,
+    "小時": 3600, "day": 86400, "天": 86400, "week": 604800, "週": 604800, "h": 3600, "m": 60,
+}
+_LENGTH_PART = re.compile(
+    r"(\d+(?:\.\d+)?|an?(?=\s))\s*(" + "|".join(sorted(_LENGTH_UNITS, key=len, reverse=True)) + r")s?", re.IGNORECASE
+)
+_LENGTH = re.compile(
+    rf"(?:in\s+)?({_LENGTH_PART.pattern}(?:(?:\s*,)?\s*(?:and\s+)?{_LENGTH_PART.pattern})*)\s*(?:later|from\s+now|後)?", re.IGNORECASE
+)
+_CLOCK_UNIT = re.compile(r"\dh|\dm|hour|hr|min|sec|時|分|秒", re.IGNORECASE)
+# "3日間" and "32日": dateparser reads any "N日" as N days from now.
+_LOOSE_DAY = re.compile(r"^[^月]*\d\s*[日號号]")
 
 
-def _shorten(text: str) -> str:
-    return text if len(text) <= ASK_PREVIEW_CHARS else text[:ASK_PREVIEW_CHARS].rstrip() + "…"
+def _shorten(text: str, limit: int = ASK_PREVIEW_CHARS) -> str:
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
 def _limit(config: Any, key: str, default: int) -> int:
@@ -132,8 +160,17 @@ class ReminderCog(commands.Cog):
 
     async def _deliver_due(self, now: float) -> None:
         """Delivers every reminder that is due at ``now``."""
-        for reminder in self.store.due(now):
-            await self._deliver_one(reminder, now)
+        slots = asyncio.Semaphore(DELIVERIES_AT_ONCE)
+
+        async def deliver(reminder: Reminder) -> None:
+            async with slots:
+                await self._deliver_one(reminder, now)
+
+        # Side by side: each may wait on the model, and many are often due at the same minute.
+        results = await asyncio.gather(*(deliver(r) for r in self.store.due(now)), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def _lookup_user(self, user_id: int) -> Any:
         """Returns a user object, or None when the user cannot be found."""
@@ -149,7 +186,8 @@ class ReminderCog(commands.Cog):
     def _fallback_text(self, reminder: Reminder, mention: str) -> str:
         """The fixed, translated reminder used when the model cannot write one."""
         return self.lang_manager.translate(
-            reminder.guild_id, "commands", "remind", "responses", "reminder_message", user=mention, message=reminder.message
+            reminder.guild_id, "commands", "remind", "responses", "reminder_message", user=mention,
+            message=_shorten(reminder.message, MAX_MESSAGE_CHARS),
         )
 
     async def _is_hidden_target_of_someone_else(self, reminder: Reminder) -> bool:
@@ -185,8 +223,8 @@ class ReminderCog(commands.Cog):
                 target_name=getattr(target, "display_name", None) or getattr(target, "name", None) or mention,
                 creator_name=getattr(creator, "display_name", None) or "someone",
                 text=reminder.message,
-                created_at=datetime.fromtimestamp(reminder.created_at),
-                now=datetime.fromtimestamp(now),
+                created_at=datetime.fromtimestamp(reminder.created_at, self.guild_zone(reminder.guild_id)),
+                now=datetime.fromtimestamp(now, self.guild_zone(reminder.guild_id)),
                 seconds_late=max(0.0, now - reminder.due_at),
             )
             try:
@@ -200,6 +238,10 @@ class ReminderCog(commands.Cog):
         if channel is not None and await self._is_hidden_target_of_someone_else(reminder):
             # Checked again: they may have opted out while the message was being written.
             channel = None
+        if not self.store.is_pending(reminder.id):
+            # Cancelled while the message was being written.
+            return
+        text = _shorten(text, DISCORD_MESSAGE_LIMIT - 1)
 
         # Only the target may be pinged, whatever the reminder text or the model wrote.
         allowed = discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(id=reminder.target_id)])
@@ -218,7 +260,7 @@ class ReminderCog(commands.Cog):
                 self.logger.warning(f"remind: could not DM reminder {reminder.id}", exc_info=True)
 
         anchor = reminder.anchor_at if reminder.anchor_at is not None else reminder.due_at
-        next_due = next_occurrence(anchor, reminder.repeat, now)
+        next_due = next_occurrence(anchor, reminder.repeat, now, self.guild_zone(reminder.guild_id))
         if delivered:
             if next_due is not None:
                 self.store.reschedule(reminder.id, next_due)
@@ -266,12 +308,14 @@ class ReminderCog(commands.Cog):
 
             if repeat not in REPEAT_CHOICES:
                 repeat = "none"
+            message = _shorten(str(message), MAX_MESSAGE_CHARS - 1)
 
-            reminder_time = self.parse_time(time_str, guild_id)
+            # Off the event loop: dateparser can take seconds on odd text.
+            reminder_time = await asyncio.to_thread(self.parse_time, time_str, guild_id)
             if reminder_time is None:
                 return await reply(self.lang_manager.translate(guild_id, "commands", "remind", "responses", "invalid_format"))
 
-            time_diff = reminder_time - datetime.now()
+            time_diff = timedelta(seconds=reminder_time.timestamp() - self._now())
             if time_diff.total_seconds() <= 0:
                 return await reply(self.lang_manager.translate(guild_id, "commands", "remind", "responses", "future_time_required"))
             if time_diff.total_seconds() > self.MAX_HORIZON_SECONDS:
@@ -326,6 +370,7 @@ class ReminderCog(commands.Cog):
             duration=self.format_timedelta(timedelta(seconds=max(due_at - self._now(), 0)), guild_id),
             user=getattr(target_user, "mention", None) or f"<@{target_user.id}>", message=message,
         )
+        confirmation += f" (<t:{int(due_at)}:F>)"
         if repeat != "none":
             confirmation += " " + self.lang_manager.translate(guild_id, "commands", "remind", "repeat", repeat)
         return confirmation
@@ -414,7 +459,10 @@ class ReminderCog(commands.Cog):
         app_commands.Choice(name="Every day", value="daily"),
         app_commands.Choice(name="Every week", value="weekly"),
     ])
-    async def remind(self, interaction: discord.Interaction, time: str, message: str, user: discord.User = None, repeat: Optional[app_commands.Choice[str]] = None):
+    async def remind(
+        self, interaction: discord.Interaction, time: app_commands.Range[str, 1, MAX_TIME_CHARS],
+        message: app_commands.Range[str, 1, MAX_MESSAGE_CHARS], user: discord.User = None, repeat: Optional[app_commands.Choice[str]] = None,
+    ):
         await interaction.response.defer(ephemeral=True, thinking=True)
 
         guild_id = str(interaction.guild_id)
@@ -450,7 +498,8 @@ class ReminderCog(commands.Cog):
                 for reminder in reminders:
                     line = self.lang_manager.translate(
                         guild_id, "commands", "remind", "responses", "list_item",
-                        id=reminder.id, time=f"<t:{int(reminder.due_at)}:R>", message=reminder.message,
+                        id=reminder.id, time=f"<t:{int(reminder.due_at)}:R>",
+                        message=_shorten(" ".join(reminder.message.split()), LIST_PREVIEW_CHARS),
                     )
                     if reminder.creator_id != interaction.user.id:
                         line += " " + self.lang_manager.translate(
@@ -460,7 +509,10 @@ class ReminderCog(commands.Cog):
                         line += " " + self.lang_manager.translate(guild_id, "commands", "remind", "repeat", reminder.repeat)
                     lines.append(line)
             text = "\n".join(lines)
-        await interaction.response.send_message(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        first, *rest = split_for_discord(text)
+        await interaction.response.send_message(first, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        for chunk in rest:
+            await interaction.followup.send(chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name="reminder_cancel", description="Cancels one of your reminders")
     @app_commands.describe(reminder_id="The ID shown by /reminders")
@@ -471,60 +523,69 @@ class ReminderCog(commands.Cog):
         text = self.lang_manager.translate(guild_id, "commands", "remind", "responses", key, id=reminder_id)
         await interaction.response.send_message(text, ephemeral=True)
 
-    def _parse_relative_time_regex(self, time_str: str) -> Optional[datetime]:
-        """使用正規表示式解析簡單的相對時間，例如 '10 分鐘後'"""
-        # 支援的單位及其對應的 timedelta
-        time_units = {
-            'seconds': timedelta(seconds=1), 'second': timedelta(seconds=1), '秒': timedelta(seconds=1),
-            'minutes': timedelta(minutes=1), 'minute': timedelta(minutes=1), '分鐘': timedelta(minutes=1),
-            'hours': timedelta(hours=1),   'hour': timedelta(hours=1),   '小時': timedelta(hours=1),
-            'days': timedelta(days=1),    'day': timedelta(days=1),    '天': timedelta(days=1),
-            'weeks': timedelta(weeks=1),   'week': timedelta(weeks=1),   '週': timedelta(weeks=1),
-        }
-        
-        # 正規表示式，匹配數字和單位
-        pattern = r"(\d+)\s*(" + "|".join(time_units.keys()) + r")"
-        match = re.search(pattern, time_str, re.IGNORECASE)
-        
-        if match:
-            value = int(match.group(1))
-            unit = match.group(2).lower()
-            
-            # 處理複數形式
-            if not unit.endswith('s') and value > 1:
-                unit += 's'
-            if unit not in time_units: # 修正單數詞如 'day'
-                 unit = unit.rstrip('s')
-
-            delta = time_units.get(unit)
-            if delta:
-                return datetime.now() + (delta * value)
-                
-        return None
-
-    def parse_time(self, time_str: str, guild_id: str = None) -> Optional[datetime]:
-        """
-        使用 dateparser 解析時間字串，並提供基於正規表示式的備用方案。
-        """
+    @staticmethod
+    def _parse_length(time_str: str) -> Optional[timedelta]:
+        """讀取整段文字都是時間長度的寫法，例如 '10 分鐘後'、'in 1.5 hours'、'1 hour 30 minutes'"""
+        match = _LENGTH.fullmatch(time_str.strip())
+        if not match:
+            return None
+        seconds = 0.0
+        for number, unit in _LENGTH_PART.findall(match.group(1)):
+            seconds += (1 if number.lower() in ("a", "an") else float(number)) * _LENGTH_UNITS[unit.lower()]
         try:
-            # 首先嘗試使用 dateparser
+            return timedelta(seconds=seconds)
+        except OverflowError:
+            return None
+
+    def guild_zone(self, guild_id: Any) -> tzinfo:
+        """Return the guild time zone, owner default, or Asia/Taipei."""
+        config = getattr(base_config, "community", {}) or {}
+        return configured_timezone(self.bot, guild_id, str(config.get("default_timezone") or ""))
+
+    def parse_time(self, time_str: str, guild_id: Any = None) -> Optional[datetime]:
+        """Reads when ``time_str`` means, on the clock of the server ``guild_id``.
+
+        Chinese and Japanese times are read first, then "N units", then dateparser.
+
+        Returns:
+            The aware moment in the applicable time zone, or None
+            when it cannot be read.
+        """
+        time_str = str(time_str or "").strip()
+        if not time_str or len(time_str) > MAX_TIME_CHARS:
+            return None
+        zone = self.guild_zone(guild_id)
+        timestamp = self._now()
+        now = datetime.fromtimestamp(timestamp, zone).replace(tzinfo=None)
+
+        def at(wall: datetime) -> datetime:
+            return wall.replace(tzinfo=zone) if wall.tzinfo is None else wall
+
+        words = parse_time_words(time_str, now)
+        if words is None:
+            words = self._parse_length(time_str)
+            if words is not None and not _CLOCK_UNIT.search(time_str):
+                # "1 day" keeps the clock time.
+                words = now + words if words < timedelta(days=3650) else None
+        if isinstance(words, timedelta):
+            try:
+                # Counted on the absolute clock, so a daylight saving change does not shift it.
+                return datetime.fromtimestamp(timestamp + words.total_seconds(), zone)
+            except (ValueError, OverflowError, OSError):
+                return None
+        if words is not None:
+            return at(words)
+        if _LOOSE_DAY.search(time_str):
+            return None
+        try:
             parsed_time = dateparser.parse(
-                time_str,
-                settings={'PREFER_DATES_FROM': 'future', 'RETURN_AS_TIMEZONE_AWARE': False}
+                _NEXT_WEEKDAY.sub("", time_str),
+                settings={'PREFER_DATES_FROM': 'future', 'RELATIVE_BASE': now}
             )
             if parsed_time:
-                return parsed_time
+                return at(parsed_time)
         except Exception as e:
-            # 如果 dateparser 失敗，繼續嘗試正規表示式
             self.logger.warning(f"Dateparser failed to parse '{time_str}': {e}")
-            pass
-
-        # 如果 dateparser 失敗或沒有回傳結果，嘗試使用正規表示式備用方案
-        parsed_time = self._parse_relative_time_regex(time_str)
-        if parsed_time:
-            return parsed_time
-
-        # 如果所有方法都失敗
         return None
 
     def format_timedelta(self, td: timedelta, guild_id: str = None) -> str:

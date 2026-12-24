@@ -1,0 +1,10 @@
+{
+    "remind_title": "提醒我这条消息",
+    "remind_when": "什么时候",
+    "remind_when_hint": "10分钟后、in 2 hours、2027-01-01 20:00",
+    "remind_note": "备注（选填）",
+    "unavailable": "这个功能现在无法使用。",
+    "nothing_to_explain": "这条消息没有可以读的内容。",
+    "timeout": "⌛ 花太久而超时了，请再试一次。",
+    "failed": "❌ 没办法解释这条消息，请稍后再试。"
+}

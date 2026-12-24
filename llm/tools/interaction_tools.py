@@ -2,7 +2,6 @@ from addons.logging import get_logger
 from typing import Optional, Any, TYPE_CHECKING, List
 
 import discord
-import asyncio
 from langchain_core.tools import tool
 
 if TYPE_CHECKING:
@@ -162,7 +161,10 @@ class DiscordInteractionTools:
                 return "No channel context available."
 
             sticker = None
-            sid = int(sticker_id)
+            try:
+                sid = int(sticker_id)
+            except (TypeError, ValueError):
+                return f"Error: {sticker_id!r} is not a sticker ID. Use a numeric ID from `get_guild_stickers`."
 
             # Try guild sticker first, then fall back to standard sticker
             if message.guild:
@@ -226,44 +228,21 @@ class DiscordInteractionTools:
                 return "Error: Channel context unavailable."
             
             try:
-                # Find the most recent message by the bot
-                async for msg in message.channel.history(limit=20):
-                    if msg.author.id == message.guild.me.id:
+                # Only messages from before the one being answered: the newest one is the placeholder
+                # this reply is being written into. "..." is another reply still being written, and
+                # a message with buttons is a game, a panel or an open question.
+                async for msg in message.channel.history(limit=20, before=message):
+                    if msg.author.id == message.guild.me.id and not msg.components and msg.content != "...":
                         await msg.delete()
                         return "Successfully retracted/deleted my previous message."
                 return "No visible recent messages from me to delete."
             except Exception as e:
                 return f"Error retracting message: {str(e)}"
 
-        @tool
-        async def dramatic_pause(seconds: int) -> str:
-            """
-            Pauses for a specified number of seconds BEFORE the text response appears,
-            while keeping the 'typing...' indicator active in Discord.
-
-            Use this to create comedic timing or suspense — the bot will appear to be
-            thinking, then the response will arrive after the pause.
-
-            Args:
-                seconds: Number of seconds to pause (maximum 10).
-            """
-            pause_time = min(max(1, seconds), 10)
-            message = getattr(runtime, "message", None)
-            
-            try:
-                if message and message.channel:
-                    async with message.channel.typing():
-                        await asyncio.sleep(pause_time)
-                else:
-                    await asyncio.sleep(pause_time)
-                return f"Paused dramatically for {pause_time} seconds."
-            except Exception as e:
-                return f"Pause failed: {str(e)}"
-
         # Mark action tools for the message agent.
         # Primary: set directly on the tool's __dict__ (readable via hasattr/getattr on Pydantic model).
         # Fallback: set on .coroutine or .func for older LangChain versions.
-        for _t in (add_reaction, send_sticker, change_own_nickname, delete_own_last_message, dramatic_pause):
+        for _t in (add_reaction, send_sticker, change_own_nickname, delete_own_last_message):
             try:
                 _t.__dict__["target_agent_mode"] = "message"
             except Exception:
@@ -271,4 +250,4 @@ class DiscordInteractionTools:
                 if fn is not None:
                     fn.target_agent_mode = "message"
 
-        return [get_guild_emojis, add_reaction, get_guild_stickers, send_sticker, change_own_nickname, delete_own_last_message, dramatic_pause]
+        return [get_guild_emojis, add_reaction, get_guild_stickers, send_sticker, change_own_nickname, delete_own_last_message]

@@ -14,6 +14,8 @@ from .language_manager import LanguageManager
 from llm.relevance_judge import judge_relevance
 from addons.tokens import tokens
 from addons.settings import base_config
+from dashboard.services.atomic_json import write_json_atomic
+from dashboard.services.guild_config import validate_guild_config
 from function import func
 import asyncio
 
@@ -132,6 +134,8 @@ class ChannelManager(commands.Cog):
         self.tokens = tokens
         # guild_id -> (file mtime, config); re-read only when the file changes (the dashboard writes it too).
         self._config_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        # Guilds whose file cannot be read right now; see load_config.
+        self._unreadable: set = set()
         # (channel_id, user_id) -> when the bot last replied to that user there.
         self._last_reply_at: Dict[Tuple[int, int], float] = {}
         # channel_id -> when the model last judged a message there ("relevant" mode).
@@ -150,23 +154,39 @@ class ChannelManager(commands.Cog):
         return os.path.join(self.data_dir, f"{guild_id}.json")
 
     def load_config(self, guild_id: str) -> Dict[str, Any]:
-        """Load configuration for a specific guild (cached until the file changes)."""
+        """Load configuration for a specific guild (cached until the file changes).
+
+        When the file is damaged the last good configuration stays in use. Without one, the bot
+        stays silent there (an empty whitelist) rather than answering in every channel.
+
+        Args:
+            guild_id: Discord guild ID.
+
+        Returns:
+            A copy of the current channel configuration.
+        """
         config_path = self.get_config_path(guild_id)
-        try:
-            mtime = os.path.getmtime(config_path)
-        except OSError:
-            self._config_cache.pop(guild_id, None)
-            return self._get_default_config()
-
         cached = self._config_cache.get(guild_id)
-        if cached and cached[0] == mtime:
-            return copy.deepcopy(cached[1])
-
         try:
+            try:
+                mtime = os.path.getmtime(config_path)
+            except FileNotFoundError:
+                self._config_cache.pop(guild_id, None)
+                self._unreadable.discard(guild_id)
+                return self._get_default_config()
+            if cached and cached[0] == mtime:
+                return copy.deepcopy(cached[1])
             with open(config_path, "r", encoding="utf-8") as f:
                 config = json.load(f)
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-            return self._get_default_config()
+            validate_guild_config(config)
+        except (ValueError, OSError) as e:
+            if guild_id not in self._unreadable:
+                self._unreadable.add(guild_id)
+                log.error(f"Config file of guild {guild_id} is unreadable: {e}")
+            if cached:
+                return copy.deepcopy(cached[1])
+            return {**self._get_default_config(), "mode": "whitelist"}
+        self._unreadable.discard(guild_id)
         # Ensure necessary keys exist
         config.setdefault("auto_response", {})
         config.setdefault("auto_response_settings", {})
@@ -186,16 +206,26 @@ class ChannelManager(commands.Cog):
             "channel_modes": {} # Per-channel mode overrides
         }
 
-    def save_config(self, guild_id: str, config: Dict[str, Any]):
-        """Save configuration for a specific guild."""
+    def save_config(self, guild_id: str, config: Dict[str, Any]) -> None:
+        """Save a guild's validated configuration atomically.
+
+        Args:
+            guild_id: Discord guild ID.
+            config: Channel configuration to persist.
+
+        Raises:
+            ValueError: The configuration is invalid or the existing file needs repair.
+        """
         config_path = self.get_config_path(guild_id)
         try:
-            with open(config_path, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=4, ensure_ascii=False)
+            if guild_id in self._unreadable and guild_id not in self._config_cache:
+                raise ValueError(f"the damaged file {config_path} must be repaired or removed first")
+            validate_guild_config(config)
+            write_json_atomic(config_path, config, indent=4)
+            self._unreadable.discard(guild_id)
             self._config_cache[guild_id] = (os.path.getmtime(config_path), copy.deepcopy(config))
-        except Exception as e:
-            # Report it, then let the command fail instead of telling the user the setting was saved.
-            asyncio.create_task(func.report_error(e, f"saving config for guild {guild_id}"))
+        except Exception:
+            log.error(f"Failed to save configuration for guild {guild_id}", exc_info=True)
             raise
 
     async def check_admin_permissions(self, interaction: discord.Interaction, *, defer: bool = False) -> bool:
@@ -521,9 +551,10 @@ class ChannelManager(commands.Cog):
         storage = getattr(stats_cog, "stats_storage", None)
         if storage is not None:
             from cogs.memory.db.stats_storage import week_start
+            from cogs.community_lib.dates import configured_timezone
 
             try:
-                terms = await storage.get_weekly_terms(str(guild.id), week_start(datetime.now()), "emoji", FAVOURITE_REACTIONS)
+                terms = await storage.get_weekly_terms(str(guild.id), week_start(datetime.now(configured_timezone(self.bot, guild.id))), "emoji", FAVOURITE_REACTIONS)
             except Exception:
                 log.warning(f"Could not look up favourite emojis in guild {guild.id}", exc_info=True)
                 terms = []
@@ -570,6 +601,10 @@ class ChannelManager(commands.Cog):
         """
         Determine if the bot is allowed to respond in a channel and get its effective mode.
 
+        Args:
+            channel: The channel where the bot would respond.
+            guild_id: Discord guild ID.
+
         Returns:
             A tuple of (is_allowed, auto_response_enabled, effective_mode).
         """
@@ -579,7 +614,9 @@ class ChannelManager(commands.Cog):
 
         # 1. Check for a channel-specific mode override
         channel_mode = config.get("channel_modes", {}).get(channel_id)
-        if channel_mode: # e.g., 'story'
+        if channel_mode == "disabled":
+            return False, False, channel_mode
+        if channel_mode == "story":
             return True, auto_response_enabled, channel_mode
 
         # 2. If no override, use the server-wide mode

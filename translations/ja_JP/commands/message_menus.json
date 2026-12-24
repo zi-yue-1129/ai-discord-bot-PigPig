@@ -1,0 +1,10 @@
+{
+    "remind_title": "このメッセージをリマインド",
+    "remind_when": "いつ",
+    "remind_when_hint": "in 2 hours、2027-01-01 20:00",
+    "remind_note": "メモ（任意）",
+    "unavailable": "この機能は現在使えません。",
+    "nothing_to_explain": "このメッセージには読める内容がありません。",
+    "timeout": "⌛ 時間がかかりすぎました。もう一度お試しください。",
+    "failed": "❌ このメッセージを解説できませんでした。後でもう一度お試しください。"
+}

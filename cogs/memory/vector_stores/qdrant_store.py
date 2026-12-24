@@ -7,12 +7,24 @@ Simplified implementation using langchain-qdrant package.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
-from typing import List, Optional
+from typing import Any, List, Optional, Tuple
 
 from qdrant_client import QdrantClient
 
-from qdrant_client.models import Distance, VectorParams, FieldCondition, MatchAny, MatchValue,Filter
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    MatchAny,
+    MatchText,
+    PayloadSchemaType,
+    TextIndexParams,
+    TextIndexType,
+    TokenizerType,
+    VectorParams,
+)
 from langchain_qdrant import QdrantVectorStore
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
@@ -25,8 +37,37 @@ from cogs.memory.interfaces.vector_store_interface import MemoryFragment, Vector
 logger = logging.getLogger(__name__)
 
 
+# Memory searches and writes call the embedding server and Qdrant from threads of their own: if
+# either stops answering, the stuck calls cannot use up the threads the rest of the bot needs.
+_SEARCH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="memory-search")
+_WRITE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="memory-write")
+
+
 class QdrantStore(VectorStoreInterface):
     """LangChain Qdrant vector store wrapper."""
+
+    # Most words of one keyword query that are matched; the model sometimes sends very long ones.
+    MAX_KEYWORD_QUERY_WORDS = 20
+
+    # True once ensure_storage built the keywords text index. Without it a text match is a
+    # case-sensitive substring scan that can crowd out exact hits (``SQL`` vs ``NoSQL``), so until
+    # then keyword search keeps its old exact lowercase match.
+    _keyword_index_ready: bool = False
+
+    # Payload indexes, on the paths the filters really use (the fields live under ``metadata``).
+    # Keywords are stored as the summarizer wrote them (``HAREKAZE``, ``PigPig``), so the text index
+    # lowercases both sides and a query matches whatever the letter case.
+    PAYLOAD_INDEXES: List[Tuple[str, Any]] = [
+        ("metadata.author_ids", PayloadSchemaType.KEYWORD),
+        ("metadata.channel_id", PayloadSchemaType.KEYWORD),
+        ("metadata.guild_id", PayloadSchemaType.KEYWORD),
+        (
+            "metadata.keywords",
+            # Whitespace tokens: keywords are whole tags (C++ and C# stay apart, foo does not match
+            # foo-bar); only the letter case is ignored.
+            TextIndexParams(type=TextIndexType.TEXT, tokenizer=TokenizerType.WHITESPACE, lowercase=True, min_token_len=1),
+        ),
+    ]
 
     def __init__(self, settings: MemoryConfig, embedding_model: Optional[Embeddings]) -> None:
         if not embedding_model:
@@ -98,27 +139,24 @@ class QdrantStore(VectorStoreInterface):
                 )
                 return
 
-            # Create payload indexes for filtering (idempotent)
-            from qdrant_client.models import PayloadSchemaType
-
-            try:
-                self.client.create_payload_index(
-                    collection_name=self.collection_name,
-                    field_name="author_ids",
-                    field_schema=PayloadSchemaType.KEYWORD,
-                )
-                self.client.create_payload_index(
-                    collection_name=self.collection_name,
-                    field_name="channel_id",
-                    field_schema=PayloadSchemaType.KEYWORD,
-                )
-                self.client.create_payload_index(
-                    collection_name=self.collection_name,
-                    field_name="keywords",
-                    field_schema=PayloadSchemaType.KEYWORD,
-                )
-            except Exception:
-                logger.debug("Payload indexes may already exist for collection %s", self.collection_name)
+            # Create payload indexes for filtering (idempotent). One refused index must not
+            # skip the others, but it is reported: searches still work without it, only slower
+            # (or, for keywords, case-sensitive).
+            self._keyword_index_ready = False
+            for field_name, field_schema in self.PAYLOAD_INDEXES:
+                try:
+                    # In a thread: on a large collection the server call can take many seconds.
+                    await asyncio.to_thread(
+                        self.client.create_payload_index,
+                        collection_name=self.collection_name,
+                        field_name=field_name,
+                        field_schema=field_schema,
+                    )
+                    if field_name == "metadata.keywords":
+                        self._keyword_index_ready = True
+                except Exception as index_error:  # keep creating the other indexes; the failure is logged below
+                    logger.error("Could not create payload index %s", field_name, exc_info=True)
+                    asyncio.create_task(self._report_error(index_error))
         except Exception as e:
             asyncio.create_task(self._report_error(e))
             raise VectorOperationError("Failed to ensure storage") from e
@@ -161,7 +199,7 @@ class QdrantStore(VectorStoreInterface):
 
             # Use LangChain's batch add
             await asyncio.get_event_loop().run_in_executor(
-                None,
+                _WRITE_EXECUTOR,
                 lambda: self.vector_store.add_documents(documents)
             )
 
@@ -216,12 +254,12 @@ class QdrantStore(VectorStoreInterface):
                 logger.info(f"🔍 Applying filter with {len(filter_conditions)} conditions")
                 
                 query_vector = await loop.run_in_executor(
-                    None,
+                    _SEARCH_EXECUTOR,
                     lambda: self.embedding_model.embed_query(query_text)
                 )
                 
                 search_results = await loop.run_in_executor(
-                    None,
+                    _SEARCH_EXECUTOR,
                     lambda: self.client.search(
                         collection_name=self.collection_name,
                         query_vector=query_vector,
@@ -253,7 +291,7 @@ class QdrantStore(VectorStoreInterface):
             else:
                 logger.info("🔍 No filter, using LangChain similarity_search")
                 docs = await loop.run_in_executor(
-                    None,
+                    _SEARCH_EXECUTOR,
                     lambda: self.vector_store.similarity_search(query_text, k=limit)
                 )
                 
@@ -286,6 +324,7 @@ class QdrantStore(VectorStoreInterface):
         limit: int,
         channel_id: Optional[str] = None,
         since: Optional[float] = None,
+        user_id: Optional[str] = None,
     ) -> List[MemoryFragment]:
         """Returns up to ``limit`` random memories of one guild (for quiz questions).
 
@@ -294,17 +333,18 @@ class QdrantStore(VectorStoreInterface):
             limit: How many to return.
             channel_id: Only memories from this channel.
             since: Only memories that started at or after this UNIX time.
+            user_id: Only memories this member took part in.
         """
         from qdrant_client.models import Range, Sample, SampleQuery
 
-        conditions = self._metadata_conditions(user_id=None, channel_id=channel_id, guild_id=guild_id)
+        conditions = self._metadata_conditions(user_id=user_id, channel_id=channel_id, guild_id=guild_id)
         if since is not None:
             conditions.append(FieldCondition(key="metadata.start_timestamp", range=Range(gte=float(since))))
         search_filter = Filter(must=conditions)
         try:
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(
-                None,
+                _SEARCH_EXECUTOR,
                 lambda: self.client.query_points(
                     collection_name=self.collection_name,
                     query=SampleQuery(sample=Sample.RANDOM),
@@ -332,6 +372,28 @@ class QdrantStore(VectorStoreInterface):
             )
         return fragments
 
+    @classmethod
+    def _keyword_filter(cls, query_text: str, text_index: bool = True) -> Optional[Filter]:
+        """Builds the "any of these words" condition for a keyword search.
+
+        Args:
+            query_text: Words separated by whitespace.
+            text_index: Whether the keywords text index exists. With it each word is a text match,
+                which ignores letter case; without it the words are matched exactly, lowercased,
+                as keyword search always did.
+
+        Returns:
+            A filter matching fragments whose keywords contain any of the words, or ``None`` when
+            the query has no words.
+        """
+        words = query_text.split()[: cls.MAX_KEYWORD_QUERY_WORDS]
+        if not words:
+            return None
+        if not text_index:
+            exact = [word.lower() for word in words]
+            return Filter(should=[FieldCondition(key="metadata.keywords", match=MatchAny(any=exact))])
+        return Filter(should=[FieldCondition(key="metadata.keywords", match=MatchText(text=word)) for word in words])
+
     async def search_memories_by_keyword(
         self,
         query_text: str,
@@ -343,30 +405,23 @@ class QdrantStore(VectorStoreInterface):
         """Keyword search using Qdrant query API with payload filtering."""
         try:
             
-            # Parse query keywords
-            keywords = [kw.strip().lower() for kw in query_text.split() if kw.strip()]
-            
-            # Build filter conditions
+            # Build filter conditions: any query word may match a stored keyword
             filter_conditions = []
-            
-            if keywords:
-                keyword_condition = FieldCondition(
-                    key="metadata.keywords",
-                    match=MatchAny(any=keywords)
-                )
-                filter_conditions.append(keyword_condition)
-            
+            keyword_filter = self._keyword_filter(query_text, text_index=self._keyword_index_ready)
+            if keyword_filter is not None:
+                filter_conditions.append(keyword_filter)
+
             filter_conditions.extend(
                 self._metadata_conditions(user_id=user_id, channel_id=channel_id, guild_id=guild_id)
             )
-            
+
             # Create filter with all conditions
             search_filter = Filter(must=filter_conditions) if filter_conditions else None
             
             # Execute query search with filter
             loop = asyncio.get_event_loop()
             query_results = await loop.run_in_executor(
-                None,
+                _SEARCH_EXECUTOR,
                 lambda: self.client.query_points(
                     collection_name=self.collection_name,
                     query=[0.0] * self.embedding_dim,  # Zero vector for filtering only
@@ -408,13 +463,18 @@ class QdrantStore(VectorStoreInterface):
         user_id: Optional[str] = None,
         channel_id: Optional[str] = None,
         guild_id: Optional[str] = None,
+        vector_k: Optional[int] = None,
+        keyword_k: Optional[int] = None,
     ) -> List[MemoryFragment]:
-        """Hybrid search combining vector and keyword results."""
+        """Hybrid search combining vector and keyword results.
+
+        ``vector_k`` and ``keyword_k`` override the configured result counts for this call.
+        """
         if not vector_query and not keyword_query:
             raise ValueError("At least one query type required")
 
-        vector_k = getattr(self.settings, "vector_search_k", 5)
-        keyword_k = getattr(self.settings, "keyword_search_k", 3)
+        vector_k = vector_k or getattr(self.settings, "vector_search_k", 5)
+        keyword_k = keyword_k or getattr(self.settings, "keyword_search_k", 3)
 
         if vector_query and not keyword_query:
             return await self.search_memories_by_vector(

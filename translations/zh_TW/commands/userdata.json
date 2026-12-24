@@ -19,11 +19,11 @@
             "data_not_found": "找不到用戶 <@{user_id}> 的資料。",
             "data_updated": "已更新用戶 <@{user_id}> 的資料：{data}",
             "data_created": "已為用戶 <@{user_id}> 創建資料：{data}",
-            "clear_success": "已清除用戶 <@{user_id}> 的個人資料。",
+            "clear_success": "已清除你的個人記憶。",
             "clear_failed": "清除用戶 <@{user_id}> 的資料失敗，或沒有資料可以清除。",
             "invalid_action": "無效的操作。請使用「讀取」、「保存」或「清除」。",
             "no_data_provided": "你沒有告訴我需要記住什麼。",
-            "clear_confirm": "這會永久刪除我記得的關於你的一切，確定要繼續嗎？",
+            "clear_confirm": "這會永久清除你的個人記憶（偏好、背景及個人的詞彙與表情符號統計）。社群資料及活動次數將保留。確定要繼續嗎？",
             "clear_confirm_button": "刪除",
             "clear_cancel_button": "取消",
             "clear_cancelled": "已取消，你的記憶沒有變動。",
@@ -50,6 +50,32 @@
             "ask_cancelled": "已拒絕，什麼都沒有記住。",
             "ask_expired": "太久沒有回答，什麼都沒有記住。",
             "ask_replaced": "已被新的請求取代，這則沒有記住。"
+        },
+        "ai_confirm": {
+            "clear_memory": "{member}，這會永久清除你的個人記憶（偏好、背景及個人的詞彙與表情符號統計）。社群資料及活動次數將保留。確定要繼續嗎？",
+            "update_guild": "{member}，要把這件事加進整個伺服器的知識嗎？",
+            "update_channel": "{member}，要把這件事加進這個頻道的知識嗎？",
+            "clear_guild": "{member}，要刪除整個伺服器的所有知識嗎？此動作無法復原。",
+            "clear_channel": "{member}，要刪除這個頻道的所有知識嗎？此動作無法復原。",
+            "no_permission": "你已經沒有權限這麼做，沒有任何變動。",
+            "ask_confirm": "確認",
+            "ask_cancel": "取消",
+            "ask_not_yours": "只有被詢問的人可以回答。",
+            "ask_done": "這個問題已經回答過了。",
+            "ask_cancelled": "已取消，沒有任何變動。",
+            "ask_expired": "太久沒有回答，沒有任何變動。",
+            "ask_replaced": "已被新的請求取代，沒有任何變動。"
+        },
+        "knowledge": {
+            "guild_only": "伺服器知識只能在伺服器裡使用。",
+            "not_initialized": "知識庫尚未初始化。",
+            "show_success": "目前的知識（{target_type}）：\n\n{content}",
+            "show_empty": "目前沒有儲存任何知識（{target_type}）。",
+            "show_error": "讀取知識失敗：{error}",
+            "save_error": "儲存知識失敗：{error}",
+            "clear_success": "已清除知識（{target_type}）。",
+            "clear_empty": "沒有可清除的知識（{target_type}），或清除時發生錯誤。",
+            "clear_error": "清除知識失敗：{error}"
         }
     }
 }

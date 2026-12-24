@@ -1,6 +1,7 @@
 {
     "responses": {
         "error": "Error uploading schedule file.",
-        "success": "Schedule file uploaded successfully."
+        "success": "Schedule file uploaded successfully.",
+        "too_large": "The schedule file is too large (at most {limit} KB)."
     }
 }

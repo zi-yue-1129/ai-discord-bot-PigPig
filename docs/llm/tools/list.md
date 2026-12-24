@@ -32,7 +32,6 @@ This list contains all the tools available to the PigPig Bot's LLM agents. Each 
 | `get_guild_stickers` | `interaction_tools.py` | Lists stickers available in the current server. |
 | `send_sticker` | `interaction_tools.py` | Sends a specific sticker to the channel. |
 | `change_own_nickname` | `interaction_tools.py` | Changes the bot's local nickname for roleplay. |
-| `dramatic_pause` | `interaction_tools.py` | Pauses briefly while showing the "typing..." indicator. |
 | `delete_own_last_message` | `interaction_tools.py` | Deletes the bot's most recent message in the channel. |
 
 ## Utilities & Actions

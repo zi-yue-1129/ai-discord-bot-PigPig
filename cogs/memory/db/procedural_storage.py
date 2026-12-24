@@ -24,15 +24,12 @@ class ProceduralStorage:
     """Handles users table and config storage."""
 
     def __init__(self, db: DatabaseConnection) -> None:
+        # Rows are not cached here: the dashboard edits and erases them through its own
+        # connection, and a stale copy would be merged back into the next save.
         self.db = db
-        self._user_cache: Dict[str, UserInfo] = {}
-        self._cache_size_limit = 1000
         self.logger = logger
 
     async def get_user_info(self, discord_id: str) -> Optional[UserInfo]:
-        if discord_id in self._user_cache:
-            return self._user_cache[discord_id]
-
         try:
             return await asyncio.to_thread(self._get_user_info_sync, discord_id)
         except Exception as e:
@@ -73,7 +70,7 @@ class ProceduralStorage:
                     except Exception:
                         created_at = None
 
-            user_info = UserInfo(
+            return UserInfo(
                 discord_id=str(row["discord_id"]),
                 discord_name=row["discord_name"] or "",
                 display_names=display_names,
@@ -82,13 +79,10 @@ class ProceduralStorage:
                 created_at=created_at,
             )
 
-            self._update_cache(discord_id, user_info)
-            return user_info
-
-    def _get_users_info_sync(self, missing_ids: List[str]) -> Dict[str, UserInfo]:
+    def _get_users_info_sync(self, discord_ids: List[str]) -> Dict[str, UserInfo]:
         results: Dict[str, UserInfo] = {}
         with self.db.get_connection() as conn:
-            placeholders = ",".join("?" * len(missing_ids))
+            placeholders = ",".join("?" * len(discord_ids))
             cursor = conn.execute(
                 f"""
                 SELECT discord_id, discord_name, display_names,
@@ -96,7 +90,7 @@ class ProceduralStorage:
                 FROM users
                 WHERE discord_id IN ({placeholders})
                 """,
-                tuple(missing_ids),
+                tuple(discord_ids),
             )
 
             rows = cursor.fetchall()
@@ -139,27 +133,11 @@ class ProceduralStorage:
         if not discord_ids:
             return {}
 
-        results: Dict[str, UserInfo] = {}
-        missing_ids = []
-
-        for discord_id in discord_ids:
-            if discord_id in self._user_cache:
-                results[discord_id] = self._user_cache[discord_id]
-            else:
-                missing_ids.append(discord_id)
-
-        if not missing_ids:
-            return results
-
         try:
-            fetched_results = await asyncio.to_thread(self._get_users_info_sync, missing_ids)
-            for discord_id, user_info in fetched_results.items():
-                self._update_cache(discord_id, user_info)
-                results[discord_id] = user_info
-
+            return await asyncio.to_thread(self._get_users_info_sync, discord_ids)
         except Exception as e:
-            await func.report_error(e, f"get_users_info failed for {len(missing_ids)} users")
-        return results
+            await func.report_error(e, f"get_users_info failed for {len(discord_ids)} users")
+            return {}
 
     async def update_user_data(
         self,
@@ -257,9 +235,6 @@ class ProceduralStorage:
                     ),
                 )
             conn.commit()
-
-            if discord_id in self._user_cache:
-                del self._user_cache[discord_id]
             return True
 
     async def delete_user_data(self, discord_id: str) -> bool:
@@ -287,9 +262,6 @@ class ProceduralStorage:
             )
             deleted = cursor.rowcount > 0 or deleted
             conn.commit()
-
-            if deleted and discord_id in self._user_cache:
-                del self._user_cache[discord_id]
             return deleted
 
     async def update_user_activity(self, discord_id: str, discord_name: str, nickname: Optional[str] = None) -> bool:
@@ -342,9 +314,6 @@ class ProceduralStorage:
                     (discord_id, discord_name or "", json.dumps(display_names, ensure_ascii=False), now_iso),
                 )
             conn.commit()
-
-            if discord_id in self._user_cache:
-                del self._user_cache[discord_id]
             return True
 
     async def get_all_users(self, limit: int = 500, offset: int = 0) -> List[UserInfo]:
@@ -436,14 +405,3 @@ class ProceduralStorage:
         with self.db.get_connection() as conn:
             conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", (key, value))
             conn.commit()
-
-    def _update_cache(self, user_id: str, user_info: UserInfo) -> None:
-        try:
-            if len(self._user_cache) >= self._cache_size_limit:
-                oldest = next(iter(self._user_cache))
-                del self._user_cache[oldest]
-            self._user_cache[user_id] = user_info
-        except Exception as e:
-            # This runs in a thread — cannot await or create tasks
-            import logging as _logging
-            _logging.getLogger(__name__).exception("cache update failed: %s", e)

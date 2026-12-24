@@ -26,11 +26,11 @@ This module provides LangChain-compatible tools for generating images
 using the ImageGenerationCog.
 """
 
+import asyncio
 import io
 from addons.logging import get_logger
 from typing import Optional, TYPE_CHECKING
 
-import aiohttp
 import base64
 import discord
 from PIL import Image
@@ -38,6 +38,8 @@ from langchain_core.tools import tool
 
 from function import func
 from addons.rate_limiter import format_wait
+from addons.settings import attachment_config
+from llm.utils.safe_media import FileTooLargeError, UnsafeUrlError, fetch_public, media_slots, open_picture
 
 if TYPE_CHECKING:
     from cogs.gen_img import ImageGenerationCog
@@ -46,6 +48,21 @@ if TYPE_CHECKING:
 
 # Module-level logger
 _logger = get_logger(server_id="Bot", source="llm.tools.image")
+
+
+# Limits for the picture a member asks to have edited.
+_INPUT_MAX_BYTES = 20 * 1024 * 1024
+_INPUT_TIMEOUT_SECONDS = 15.0
+# Longest prompt shown in the "please wait" message.
+_SHOWN_PROMPT_CHARS = 1500
+
+
+def _decode_input(data: bytes) -> Image.Image:
+    """The picture to edit, no larger than the pictures the models read; meant for a worker thread."""
+    longest = attachment_config.image.max_dimension
+    img = open_picture(data, longest).convert("RGBA")
+    img.thumbnail((longest, longest))
+    return img
 
 
 class ImageTools:
@@ -126,34 +143,23 @@ class ImageTools:
             # Download input image if URL is provided
             input_images = []
             if image_url:
+                # The answers never tell what the server said: that would reveal what runs there.
                 try:
-                    async with cog.session.get(image_url) as response:
-                        response.raise_for_status()
-                        data = await response.read()
-                        img = Image.open(io.BytesIO(data)).convert("RGBA")
-                        input_images.append(img)
-                except aiohttp.ClientResponseError as e:
-                    if getattr(e, "status", None) == 404:
-                        logger.warning(
-                            "Failed to download image (404).",
-                            extra={"url": image_url}
+                    async with media_slots("fast"):
+                        data = await fetch_public(
+                            image_url, max_bytes=_INPUT_MAX_BYTES, timeout=_INPUT_TIMEOUT_SECONDS
                         )
-                        return (
-                            "Error: The provided image URL is invalid or has "
-                            "expired (404 Not Found)."
-                        )
-                    await func.report_error(
-                        e, f"downloading image from '{image_url}'"
+                        input_images.append(await asyncio.to_thread(_decode_input, data))
+                except UnsafeUrlError:
+                    logger.warning("Refused an image URL.", extra={"url": image_url})
+                    return "Error: The image URL must be a public web address."
+                except FileTooLargeError:
+                    return "Error: The provided image is too large."
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to load the input image ({type(e).__name__}).", extra={"url": image_url}
                     )
-                    return (
-                        f"Error: Failed to download image. "
-                        f"Status: {getattr(e, 'status', 'unknown')}"
-                    )
-                except Exception as e:  # pragma: no cover - external IO
-                    await func.report_error(
-                        e, f"processing image from URL '{image_url}'"
-                    )
-                    return f"Error: Failed to process the provided image URL. {e}"
+                    return "Error: The provided image URL is invalid, has expired or is not a supported image."
 
             # Extract guild and channel information
             message_obj = getattr(runtime, "message", None)
@@ -169,7 +175,10 @@ class ImageTools:
             channel = getattr(message_obj, "channel", None)
             if channel:
                 try:
-                    transient_msg = await channel.send(f"🎨 Generating your image, please wait...\n> `{prompt}`")
+                    transient_msg = await channel.send(
+                        f"🎨 Generating your image, please wait...\n> `{prompt[:_SHOWN_PROMPT_CHARS]}`",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
                 except Exception:
                     pass
 
@@ -181,21 +190,20 @@ class ImageTools:
                     guild_id=guild_id,
                     channel_id=channel_id,
                     input_images=input_images,
-                    channel=getattr(message_obj, "channel", None),
                 )
             except Exception as e:
                 await func.report_error(
                     e, "calling ImageGenerationCog._generate_image_logic failed"
                 )
                 process_error = f"Error: Image generation failed: {e}"
+            finally:
+                # Also when the reply is cancelled, e.g. because it took too long
+                if transient_msg:
+                    try:
+                        await transient_msg.delete()
+                    except Exception:
+                        pass
 
-            # Cleanup transient message
-            if transient_msg:
-                try:
-                    await transient_msg.delete()
-                except Exception:
-                    pass
-                
             if process_error:
                 return process_error
 
@@ -261,7 +269,9 @@ class ImageTools:
                 content = result.get("content")
                 if files:
                     if channel:
-                        await channel.send(content=content, files=files)
+                        await channel.send(
+                            content=content, files=files, allowed_mentions=discord.AllowedMentions.none()
+                        )
                         return "Image sent successfully."
                     return "Error: No channel available to send the image."
 

@@ -34,6 +34,7 @@ from .community_lib.dates import (
     is_valid_birthday,
     local_now,
     parse_timezone,
+    resolve_timezone,
     upcoming_birthdays,
 )
 from .community_lib.joins import JoinTracker
@@ -171,10 +172,7 @@ class BirthdayProposalView(discord.ui.View):
         """Ends the proposal unanswered: "birthday_proposal_expired" or "birthday_proposal_replaced"."""
         if not self._finish() or self.message is None:
             return
-        try:
-            await self.message.edit(content=self.cog._t(self.guild_id, key), view=None)
-        except discord.HTTPException:
-            pass
+        await close_late(self.message, self.cog._t(self.guild_id, key))
 
     async def on_timeout(self) -> None:
         # Not answering is not a decline: later proposals are still asked.
@@ -380,10 +378,11 @@ class CommunityCog(commands.Cog):
             if settings.weekly_enabled:
                 monday = recap_week_due(local, settings.weekly_day, settings.weekly_hour)
                 if monday is not None:
-                    end = min(local, monday + timedelta(days=7))
+                    end = monday + timedelta(days=settings.weekly_day, hours=settings.weekly_hour)
+                    start = end - timedelta(days=7)
                     await self._run_job(
                         guild.id, "weekly", monday.date().isoformat(),
-                        lambda: self._weekly_job(guild, settings, monday, end),
+                        lambda: self._weekly_job(guild, settings, start, end),
                     )
             if local.hour < settings.birthday_hour:
                 continue
@@ -581,13 +580,20 @@ class CommunityCog(commands.Cog):
         Raises:
             discord.HTTPException: The recap could not be posted (so the scheduler retries it).
         """
-        recap = await RecapBuilder(self.bot, self.limits).build(guild, start, end, await self._hidden_members(guild))
+        target = self._channel_for(guild, settings, settings.weekly_channel_id)
+        # A preview shown elsewhere must not use what only the recap channel's readers may see.
+        here_id = None
+        if target is not None and (preview_channel is None or preview_channel.id == target.id):
+            here_id = target.id
+        recap = await RecapBuilder(self.bot, self.limits).build(
+            guild, start, end, await self._hidden_members(guild), here_id
+        )
         if recap is None:
             return None
         if preview_channel is None and recap.total < self.limits.weekly_min_messages:
             self.logger.info(f"community: skipping the weekly recap of guild {guild.id} ({recap.total} messages)")
             return None
-        channel = preview_channel or self._channel_for(guild, settings, settings.weekly_channel_id)
+        channel = preview_channel or target
         if channel is None:
             return None
         title_name = lambda title_id: self.title_name(guild.id, title_id)  # noqa: E731
@@ -624,7 +630,7 @@ class CommunityCog(commands.Cog):
         def on_off(value: bool) -> str:
             return self._t(guild.id, "on" if value else "off")
 
-        zone = settings.timezone or self.limits.default_timezone or self._t(guild.id, "host_timezone")
+        zone = resolve_timezone(settings.timezone, self.limits.default_timezone).key
         return self._t(
             guild.id,
             "status",
@@ -645,6 +651,10 @@ class CommunityCog(commands.Cog):
             playing=on_off(settings.playing_enabled),
             playing_channel=channel(settings.playing_channel_id),
             playing_min=settings.playing_min_players,
+            events=on_off(settings.event_sync_enabled),
+            quotes=on_off(settings.quotes_enabled),
+            quotes_threshold=settings.quotes_threshold,
+            quotes_channel=channel(settings.quotes_channel_id),
         )
 
     @community.command(name="status", description="Show which community features are on")
@@ -662,8 +672,8 @@ class CommunityCog(commands.Cog):
         self.store.update_settings(interaction.guild_id, announce_channel_id=channel.id)
         await interaction.response.send_message(self._t(interaction.guild_id, "channel_set", channel=channel.mention), ephemeral=True)
 
-    @community.command(name="timezone", description="Set this server's time zone for daily messages")
-    @app_commands.describe(name="An IANA time zone such as Asia/Taipei; leave empty to use the bot's default")
+    @community.command(name="timezone", description="Set this server's time zone for reminders, schedules and community features")
+    @app_commands.describe(name="An IANA time zone such as Asia/Taipei; leave empty for the owner default (Asia/Taipei unless configured)")
     async def set_timezone(self, interaction: discord.Interaction, name: Optional[str] = None) -> None:
         if not await self._can_manage(interaction):
             return
@@ -674,7 +684,7 @@ class CommunityCog(commands.Cog):
         settings = self.store.update_settings(interaction.guild_id, timezone=name or None)
         now = self._local_now(settings)
         await interaction.response.send_message(
-            self._t(interaction.guild_id, "timezone_set", name=name or "-", time=now.strftime("%Y-%m-%d %H:%M")),
+            self._t(interaction.guild_id, "timezone_set", name=resolve_timezone(settings.timezone, self.limits.default_timezone).key, time=now.strftime("%Y-%m-%d %H:%M")),
             ephemeral=True,
         )
 
@@ -876,15 +886,15 @@ class CommunityCog(commands.Cog):
             text = self._t(interaction.guild_id, "playing_off")
         await interaction.response.send_message(text, ephemeral=True)
 
-    @community.command(name="weekly_preview", description="Preview this week's recap so far (only you see it)")
+    @community.command(name="weekly_preview", description="Preview a recap of the past seven days (only you see it)")
     async def weekly_preview(self, interaction: discord.Interaction) -> None:
         if not await self._can_manage(interaction):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         settings = self.store.get_settings(interaction.guild_id)
         local = self._local_now(settings)
-        monday = local.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=local.weekday())
-        embed = await self.post_weekly_recap(interaction.guild, settings, monday, local, preview_channel=interaction.channel)
+        start = local - timedelta(days=7)
+        embed = await self.post_weekly_recap(interaction.guild, settings, start, local, preview_channel=interaction.channel)
         if embed is None:
             await interaction.followup.send(self._t(interaction.guild_id, "weekly_unavailable"), ephemeral=True)
         else:

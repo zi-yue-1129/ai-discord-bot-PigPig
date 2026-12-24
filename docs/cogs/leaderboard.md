@@ -21,6 +21,8 @@ Weeks start on Monday and months on the 1st, in the server's time zone (`/commun
 
 ## Achievements
 
+Besides message stats, achievements can count games the member scored in (`games_played`, `quiz_games`, `song_games`, `chain_games`) and events (`events_joined`, `events_hosted`). They are checked when a game ends and, at most every 10 minutes, after a message; progress from before is recorded quietly.
+
 After each message StatsCog dispatches `user_stats_updated` with the member's fresh stats, and the cog unlocks every achievement whose requirements are all met.
 
 | ID | Name (zh_TW) | Requirement |

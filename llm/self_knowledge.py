@@ -93,6 +93,10 @@ def _restriction(command: Any) -> str:
     parts = []
     if any(getattr(node, "guild_only", False) for node in chain):
         parts.append("server only")
+    # Command checks can't be introspected, so those commands declare it in ``extras``.
+    declared = (getattr(command, "extras", None) or {}).get("restriction")
+    if declared:
+        return "; ".join([*parts, declared])
     required = next((node.default_permissions for node in chain if getattr(node, "default_permissions", None)), None)
     if required is not None:
         names = sorted(name for name, enabled in required if enabled)
@@ -136,7 +140,9 @@ def collect_commands(bot: Any) -> List[CommandInfo]:
     found: List[CommandInfo] = []
     for cog in bot.cogs.values():
         notes = _clean(getattr(cog, "GUIDE_NOTES", ""))
-        for command in cog.get_app_commands():
+        # A GroupCog's commands hang off its group, which get_app_commands() leaves out.
+        group = getattr(cog, "app_command", None)
+        for command in [group] if group is not None else cog.get_app_commands():
             for name, leaf in _leaves(command):
                 found.append(_describe_command(cog.qualified_name, name, leaf, notes))
     return found
@@ -217,7 +223,7 @@ def _first_paragraph(text: str) -> str:
 
 def _describe_visible_content(history_limit: int) -> str:
     """Say which parts of a conversation the bot can and cannot see."""
-    seen = "text, replies and reactions"
+    seen = "text, replies, reactions, forwarded messages and stickers"
     if attachment_config.embeds.enabled:
         seen += ", and embeds (title, text, fields, link and images)"
     lines = [f"- The last {history_limit} messages of this channel: their {seen}."]
@@ -228,8 +234,8 @@ def _describe_visible_content(history_limit: int) -> str:
     else:
         lines.append("- You cannot open attachments; they reach you only as a placeholder.")
     lines.append(
-        "- You cannot see anything else: sound and voice messages, stickers, and other file types "
-        "(text, code, archives, office documents). They reach you as a placeholder or not at all. "
+        "- You cannot see anything else: sound and voice messages, animated vector (Lottie) stickers "
+        "(only their names), archives and office documents. They reach you as a placeholder or not at all. "
         "Say you cannot open them instead of guessing what they contain."
     )
     return "\n".join(lines)
@@ -261,6 +267,11 @@ def build_self_description(tools: Sequence[Any], history_limit: int) -> str:
     return "\n".join(lines)
 
 
+def _restriction_tag(command: CommandInfo) -> str:
+    """A short suffix for one-line listings, so a limited command isn't offered to everyone."""
+    return f" ({command.restriction})" if command.restriction else ""
+
+
 def _overview(commands: Sequence[CommandInfo], tools: Sequence[Any], history_limit: int) -> str:
     """Build the full overview of content, commands and abilities."""
     lines = ["## What I can see", _describe_visible_content(history_limit), "", "## Slash commands"]
@@ -269,7 +280,7 @@ def _overview(commands: Sequence[CommandInfo], tools: Sequence[Any], history_lim
         if command.cog != current_cog:
             current_cog = command.cog
             lines.append(f"### {current_cog}")
-        lines.append(render_command(command).split("\n")[0])
+        lines.append(render_command(command).split("\n")[0] + _restriction_tag(command))
     abilities = _ability_lines(tools)
     if abilities:
         lines += ["", "## Abilities I use while chatting (no command needed)", *(f"- {line}" for line in abilities)]
@@ -315,6 +326,11 @@ def _tool_matches(tool: Any, query: str) -> bool:
     return any(_mentions(text, query) for text in (tool.name, _ability_group(tool), tool.description or ""))
 
 
+def _named_first(commands: Sequence[CommandInfo], query: str) -> List[CommandInfo]:
+    """Put the command or command group called ``query`` ahead of mere mentions of the word."""
+    return sorted(commands, key=lambda command: not f"{command.name.lower()} ".startswith(f"{query} "))
+
+
 def _limited(items: List[str], noun: str) -> List[str]:
     """Keep the first ``MAX_MATCHES`` items and say how many were left out."""
     if len(items) <= MAX_MATCHES:
@@ -339,7 +355,7 @@ def build_guide(topic: str, commands: Sequence[CommandInfo], tools: Sequence[Any
     query = topic.strip().lstrip("/").lower()
     if not query:
         return _overview(commands, tools, history_limit)
-    matched = [command for command in commands if _command_matches(command, query)]
+    matched = _named_first([command for command in commands if _command_matches(command, query)], query)
     matched_commands = [render_command(command) for command in matched]
     matched_tools = [
         f"{tool.name} ({_ability_group(tool)}): {_first_paragraph(tool.description)}"
@@ -352,7 +368,11 @@ def build_guide(topic: str, commands: Sequence[CommandInfo], tools: Sequence[Any
         )
     sections = []
     if matched_commands:
-        body = "\n\n".join(_limited(matched_commands, "commands"))
+        body = "\n\n".join(matched_commands[:MAX_MATCHES])
+        if len(matched) > MAX_MATCHES:
+            # Named in full, so no subcommand of a large group goes unmentioned.
+            rest = ", ".join(f"/{command.name}{_restriction_tag(command)}" for command in matched[MAX_MATCHES:])
+            body += f"\n\n…and {len(matched) - MAX_MATCHES} more commands: {rest}"
         notes: Dict[str, str] = {}
         for command in matched[:MAX_MATCHES]:
             if command.notes:

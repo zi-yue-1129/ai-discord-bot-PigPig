@@ -1,0 +1,32 @@
+{
+    "responses": {
+        "off": "這個伺服器還沒開啟名言堂（管理員可用 /setup 開啟）。",
+        "unavailable": "現在讀不到名言堂，請稍後再試。",
+        "empty": "名言堂裡還沒有可以顯示的內容。在公開頻道幫喜歡的訊息按 ⭐ 就能加進來。",
+        "too_few": "名言堂至少要有 {count} 則才能玩。",
+        "jump": "看原訊息",
+        "guess_title": "🤔 這句話誰說的？",
+        "guess_footer": "{seconds} 秒內作答",
+        "guess_recorded": "收到你的答案了。",
+        "guess_once": "你已經回答過了。",
+        "guess_author": "這句是你說的，不能作答喔。",
+        "guess_busy": "這個頻道剛玩過或正在玩，等一下再開。",
+        "guess_answer": "答案是 {name}",
+        "guess_winners": "🎉 猜對的人：{users}",
+        "guess_nobody": "沒有人猜對。",
+        "withdrawn": "這則名言已經撤下，答案不公開。",
+        "not_quoted": "名言堂裡找不到這則訊息。",
+        "not_yours": "只有原作者或能管理該頻道訊息的人可以撤下。",
+        "ask_confirm": "確認",
+        "ask_cancel": "取消",
+        "ask_not_yours": "只有被詢問的人可以回答。",
+        "ask_done": "這個問題已經回答過了。",
+        "ask_cancelled": "已取消，什麼都沒有變。",
+        "ask_expired": "太久沒有回答，什麼都沒有變。",
+        "ask_replaced": "已被新的詢問取代，什麼都沒有變。",
+        "ask_guess": "{member}，要開始一局「這是誰說的？」嗎？",
+        "guess_started": "開始囉！",
+        "cannot_post": "你不能在這個頻道發言，所以無法在這裡開始遊戲。",
+        "removed": "已從名言堂撤下。"
+    }
+}

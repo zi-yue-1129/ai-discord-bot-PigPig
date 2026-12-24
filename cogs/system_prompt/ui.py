@@ -60,52 +60,21 @@ class SystemPromptModal(discord.ui.Modal):
         self.guild_id = guild_id
         self.logger = get_logger(server_id="system", source=__name__)
         
-        # 如果沒有提供初始值且需要顯示預設內容，嘗試載入完整有效提示
-        if not initial_value and show_default_content and manager and channel_id and guild_id:
-            try:
-                # 先嘗試從配置中取得原始提示（保留變數占位符）
-                config = manager._load_guild_config(guild_id)
-                system_prompts = config.get('system_prompts', {})
-                
-                if channel_id:
-                    # 頻道特定提示
-                    channels = system_prompts.get('channels', {})
-                    if channel_id in channels:
-                        initial_value = channels[channel_id].get('prompt', '')
-                        if initial_value and manager.language_manager:
-                            prompt_placeholder = manager.language_manager.translate(guild_id, "commands", "system_prompt", "user_experience", "editing", "channel_specific_edit")
-                        self.logger.info(f"已載入頻道提示作為預設內容，長度: {len(initial_value)}")
-                
-                # 如果還沒有內容，嘗試伺服器級別提示
-                if not initial_value:
-                    server_level = system_prompts.get('server_level', {})
-                    if server_level.get('prompt'):
-                        initial_value = server_level['prompt']
-                        if manager.language_manager:
-                            prompt_placeholder = manager.language_manager.translate(guild_id, "commands", "system_prompt", "user_experience", "editing", "server_default_edit")
-                        self.logger.info(f"已載入伺服器提示作為預設內容，長度: {len(initial_value)}")
-                
-                # 最後降級到有效提示，但要還原變數占位符
-                if not initial_value:
-                    effective_prompt = manager.get_effective_full_prompt(channel_id, guild_id)
-                    if effective_prompt:
-                        # 還原變數占位符
-                        initial_value = self._restore_variable_placeholders(effective_prompt, manager)
-                        if manager.language_manager:
-                            prompt_placeholder = manager.language_manager.translate(guild_id, "commands", "system_prompt", "user_experience", "editing", "current_effective_edit")
-                        self.logger.info(f"已載入有效提示並還原變數格式，長度: {len(initial_value)}")
-                        
-            except Exception as e:
-                asyncio.create_task(func.report_error(e, "Error loading default content"))
-                self.logger.warning(f"載入預設內容時發生錯誤: {e}")
-        
+        # The editor accepts only editable personality text, with raw placeholders intact.
+        if not initial_value and show_default_content and manager and guild_id:
+            initial_value = manager.get_personality_prompt(guild_id, channel_id or None)
+
         # 檢查並處理初始值的長度限制
         if initial_value and len(initial_value) > 4000:
             self.logger.warning(f"Initial content too long ({len(initial_value)} chars), truncating to 4000 chars")
+            original_length = len(initial_value)
             initial_value = initial_value[:4000]
             if manager and hasattr(manager, 'language_manager') and manager.language_manager and guild_id:
-                truncation_warning = manager.language_manager.translate(guild_id, "commands", "system_prompt", "errors", "content_too_long")
-                prompt_placeholder = f"{prompt_placeholder} ({truncation_warning.format(length='4000', max='4000')})"
+                truncation_warning = manager.language_manager.translate(
+                    guild_id, "commands", "system_prompt", "errors", "content_too_long",
+                    length=original_length, max=4000,
+                )
+                prompt_placeholder = f"{prompt_placeholder} ({truncation_warning})"
             else:
                 prompt_placeholder += " (內容已截斷以符合 Discord 限制)"
         
@@ -120,47 +89,8 @@ class SystemPromptModal(discord.ui.Modal):
         )
         self.add_item(self.prompt_input)
     
-    def _restore_variable_placeholders(self, prompt: str, manager) -> str:
-        """
-        還原變數占位符格式
-        
-        Args:
-            prompt: 已替換變數的提示
-            manager: SystemPromptManager 實例
-            
-        Returns:
-            還原變數占位符的提示
-        """
-        try:
-            if not manager or not hasattr(manager, '_get_system_variables'):
-                return prompt
-                
-            # 獲取當前的變數值
-            variables = manager._get_system_variables()
-            
-            # 反向替換：將實際值替換回占位符
-            restored_prompt = prompt
-            for var_name, var_value in variables.items():
-                if str(var_value) in prompt:
-                    # 使用更精確的替換，避免誤替換
-                    if var_name == 'bot_id' and f"<@{var_value}>" in prompt:
-                        restored_prompt = restored_prompt.replace(f"<@{var_value}>", f"<@{{bot_id}}>")
-                    elif var_name == 'bot_owner_id' and f"<@{var_value}>" in prompt:
-                        restored_prompt = restored_prompt.replace(f"<@{var_value}>", f"<@{{bot_owner_id}}>")
-                    else:
-                        # 對於其他變數，使用一般替換
-                        restored_prompt = restored_prompt.replace(str(var_value), f"{{{var_name}}}")
-            
-            self.logger.debug(f"🔄 UI 模組變數占位符還原完成")
-            return restored_prompt
-            
-        except Exception as e:
-            asyncio.create_task(func.report_error(e, "Error restoring variable placeholders in UI"))
-            self.logger.warning(f"UI 模組還原變數占位符時發生錯誤: {e}")
-            return prompt
-    
-    async def on_submit(self, interaction: discord.Interaction):
-        """處理 Modal 提交"""
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        """Validate and submit edited system prompt content."""
         try:
             prompt_content = self.prompt_input.value.strip()
             
@@ -193,15 +123,16 @@ class SystemPromptModal(discord.ui.Modal):
                 
         except Exception as e:
             await func.report_error(e, "Error processing Modal submission")
-            self.logger.error(f"處理 Modal 提交時發生錯誤: {e}")
+            self.logger.error("Failed to submit system prompt modal", exception=e, exc_info=True)
             if not interaction.response.is_done():
                 # Get language manager for error messages
                 guild_id = str(interaction.guild.id) if interaction.guild else "system"
                 lang_manager = interaction.client.get_cog("LanguageManager") if hasattr(interaction.client, 'get_cog') else None
                 
                 if lang_manager:
-                    error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "modal_error")
-                    formatted_error = error_msg.format(error=str(e))
+                    formatted_error = lang_manager.translate(
+                        guild_id, "commands", "system_prompt", "errors", "modal_error", error=str(e),
+                    )
                 else:
                     formatted_error = f"❌ 處理請求時發生錯誤: {str(e)}"
                 
@@ -317,8 +248,8 @@ class SystemPromptModuleModal(discord.ui.Modal):
             # 讓說明框只讀（雖然Discord不直接支持，但可以在提交時忽略）
             self.add_item(self.description_display)
     
-    async def on_submit(self, interaction: discord.Interaction):
-        """處理模組 Modal 提交"""
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        """Validate and submit edited system prompt module content."""
         try:
             module_content = self.module_input.value.strip()
             
@@ -328,8 +259,10 @@ class SystemPromptModuleModal(discord.ui.Modal):
                 lang_manager = interaction.client.get_cog("LanguageManager") if hasattr(interaction.client, 'get_cog') else None
                 
                 if lang_manager:
-                    error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "validation", "module_empty")
-                    formatted_error = error_msg.format(module=self.module_name)
+                    formatted_error = lang_manager.translate(
+                        guild_id, "commands", "system_prompt", "messages", "validation", "module_empty",
+                        module=self.module_name,
+                    )
                 else:
                     formatted_error = f"❌ {self.module_name} 模組內容不能為空"
                 
@@ -344,8 +277,7 @@ class SystemPromptModuleModal(discord.ui.Modal):
                 lang_manager = interaction.client.get_cog("LanguageManager") if hasattr(interaction.client, 'get_cog') else None
                 
                 if lang_manager:
-                    success_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "messages", "success", "set")
-                    formatted_success = success_msg.format(scope=f"{self.module_name} 模組")
+                    formatted_success = lang_manager.translate(guild_id, "commands", "system_prompt", "messages", "success", "set")
                 else:
                     formatted_success = f"✅ {self.module_name} 模組已設定"
                 
@@ -353,15 +285,16 @@ class SystemPromptModuleModal(discord.ui.Modal):
                 
         except Exception as e:
             await func.report_error(e, "Error processing module Modal submission")
-            self.logger.error(f"處理模組 Modal 提交時發生錯誤: {e}")
+            self.logger.error("Failed to submit system prompt module modal", exception=e, exc_info=True)
             if not interaction.response.is_done():
                 # Get language manager for error messages
                 guild_id = str(interaction.guild.id) if interaction.guild else "system"
                 lang_manager = interaction.client.get_cog("LanguageManager") if hasattr(interaction.client, 'get_cog') else None
                 
                 if lang_manager:
-                    error_msg = lang_manager.translate(guild_id, "commands", "system_prompt", "errors", "operation_failed")
-                    formatted_error = error_msg.format(error=str(e))
+                    formatted_error = lang_manager.translate(
+                        guild_id, "commands", "system_prompt", "errors", "operation_failed", error=str(e),
+                    )
                 else:
                     formatted_error = f"❌ 設定模組時發生錯誤: {str(e)}"
                 

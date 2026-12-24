@@ -13,6 +13,7 @@ from typing import Any, List, Optional, Tuple
 
 import discord
 
+from llm.memory.source_label import render_sources
 from function import func
 from llm.memory.procedural import ProceduralMemoryProvider
 from llm.memory.short_term import ShortTermMemoryProvider
@@ -133,7 +134,9 @@ class ContextManager:
 
             additional_ids = [uid for uid in extracted_ids if uid not in author_ids]
             guild = getattr(message, "guild", None)
-            if additional_ids and guild is not None and self.bot is not None:
+            # Memories are global: only this server's members' are used here.
+            additional_ids = [uid for uid in additional_ids if guild is not None and guild.get_member(int(uid)) is not None]
+            if additional_ids and self.bot is not None:
                 # Other people's personal memory is not used if they are hidden (or it is unknown who is).
                 hidden = await hidden_in_guild_async(self.bot, guild.id)
                 additional_ids = [] if hidden is None else [uid for uid in additional_ids if not is_hidden_id(uid, hidden)]
@@ -190,7 +193,8 @@ class ContextManager:
                 timestamp, 
                 episodic_str=episodic_str, 
                 human_time=human_time,
-                knowledge=knowledge
+                knowledge=knowledge,
+                guild_id=str(message.guild.id) if getattr(message, "guild", None) else None,
             )
         except Exception as e:
             asyncio.create_task(
@@ -201,10 +205,10 @@ class ContextManager:
         return procedural_str, short_term_msgs
 
     def _extract_user_ids_from_messages(self, messages: List[BaseMessage], message: discord.Message) -> List[str]:
-        """Extract unique user ids from short-term messages and include message author.
+        """The ids of the people who really wrote the short-term messages, of the message's author and of
+        the people it mentions or replies to.
 
-        ShortTerm messages may not include explicit user ids. We attempt a best-effort
-        extraction by parsing numeric ids in leading bracketed segments like "[123456]".
+        Ids written in a message's text are not used: anyone can type "UserID:..." there.
         """
         ids = set()
 
@@ -220,42 +224,15 @@ class ContextManager:
                                   "ContextManager._extract_user_ids_from_messages/author")
             )
 
-        # attempt to parse ids from BaseMessage.content
-        try:
-            for m in messages or []:
-                try:
-                    msg_name = getattr(m, "name", None)
-                    if isinstance(msg_name, str):
-                        for match in re.findall(r"(\d{4,})", msg_name):
-                            ids.add(match)
+        replied = getattr(getattr(message, "reference", None), "resolved", None)
+        people = list(getattr(message, "mentions", None) or []) + [getattr(replied, "author", None)]
+        ids.update(str(person.id) for person in people if person is not None and not getattr(person, "bot", False))
 
-                    content = getattr(m, "content", None)
-                    candidate_texts: List[str] = []
-                    if isinstance(content, str):
-                        candidate_texts.append(content)
-                    elif isinstance(content, list):
-                        for part in content:
-                            if isinstance(part, dict):
-                                text_val = part.get("text")
-                                if isinstance(text_val, str):
-                                    candidate_texts.append(text_val)
-                            elif isinstance(part, str):
-                                candidate_texts.append(part)
-
-                    for text in candidate_texts:
-                        for match in re.findall(r"UserID:(\d+)", text):
-                            ids.add(match)
-                        bracket_match = re.match(r"^\[(?P<id>\d{4,})\]", text.strip())
-                        if bracket_match:
-                            ids.add(bracket_match.group("id"))
-                except Exception:
-                    # tolerate single message parse errors
-                    continue
-        except Exception as e:
-            asyncio.create_task(
-                func.report_error(e, "ContextManager._extract_user_ids_from_messages/iter")
-            )
-            _LOGGER.debug("Failed to iterate messages for id extraction", exception=e)
+        # ShortTermMemoryProvider names each turn "<account name>_<author id>".
+        for m in messages or []:
+            match = re.search(r"_(\d+)$", getattr(m, "name", None) or "")
+            if match:
+                ids.add(match.group(1))
 
         return list(ids)
 
@@ -267,6 +244,7 @@ class ContextManager:
         episodic_str: Optional[str] = None,
         human_time: Optional[str] = None,
         knowledge: Optional[KnowledgeMemory] = None,
+        guild_id: Optional[str] = None,
     ) -> str:
         """Format procedural memory and current state into a single string.
  
@@ -282,9 +260,9 @@ class ContextManager:
             for uid, uinfo in user_info_map.items():
                 sub_lines: List[str] = [f"User: {uid}"]
                 if getattr(uinfo, "user_background", None):
-                    sub_lines.append(f"Background: {uinfo.user_background}")
+                    sub_lines.append(f"Background: {render_sources(uinfo.user_background, guild_id)}")
                 if getattr(uinfo, "procedural_memory", None):
-                    sub_lines.append(f"Preferences: {uinfo.procedural_memory}")
+                    sub_lines.append(f"Preferences: {render_sources(uinfo.procedural_memory, guild_id)}")
                 parts.append("\n".join(sub_lines))
         except Exception as e:
             asyncio.create_task(

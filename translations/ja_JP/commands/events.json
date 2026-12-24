@@ -25,6 +25,7 @@
         "guild_limit": "このサーバーには開始前のイベントがすでに {limit} 件あります。",
         "none_upcoming": "このサーバーには予定されているイベントがありません。",
         "list_line": "#{id}「{title}」{when}・参加 {going} 人・[移動]({link})",
+        "list_line_uncounted": "#{id}「{title}」{when}・[移動]({link})",
         "post_failed": "イベントを作成できませんでした。もう一度コマンドを実行してください。",
         "not_found": "そのイベントが見つかりません。",
         "not_yours": "中止できるのは主催者か「イベントの管理」権限を持つ人だけです。",
@@ -43,6 +44,7 @@
         "hidden_host": "あるメンバー",
         "draft_replaced": "同じ主催者の新しい提案に置き換えられたため、このイベントは作成されていません。",
         "draft_limit": "このサーバーには確認待ちのイベント提案がすでに {limit} 件あります。しばらくしてからお試しください。",
+        "ask_move": "{member}さん、{title}を {when} に変更しますか？",
         "ask_going": "{member} さん、{title}に参加登録しますか？",
         "ask_maybe": "{member} さん、{title}を「たぶん」にしますか？",
         "ask_leave": "{member} さん、{title}の名簿から外しますか？",
@@ -53,6 +55,12 @@
         "ask_done": "この質問にはすでに回答済みです。",
         "ask_cancelled": "キャンセルしました。何も変わっていません。",
         "ask_expired": "時間内に回答がなかったため、何も変わっていません。",
-        "ask_replaced": "新しい質問に置き換えられました。何も変わっていません。"
+        "ask_replaced": "新しい質問に置き換えられました。何も変わっていません。",
+        "native_description": "参加はイベントのメッセージのボタンから：{link}",
+        "cannot_post": "このチャンネルに投稿できないため、ここではイベントを作成できません。",
+        "not_yours_move": "時間を変更できるのは主催者か「イベントの管理」権限を持つ人だけです。",
+        "moved_recently": "このイベントは時間を変更したばかりです。10 分後にもう一度お試しください。",
+        "rescheduled": "{when} に変更しました。",
+        "moved_notice": "📢 「{title}」は {when} に変更されました："
     }
 }

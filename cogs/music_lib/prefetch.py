@@ -217,7 +217,10 @@ class Prefetcher:
         # shield: a cancelled waiter must not abort a download someone else needs.
         info, error = await asyncio.shield(task)
         if not error and info:
+            # The download is made with whoever was playing then; the song stays its requester's.
+            kept = {key: song[key] for key in ("requester", "user_avatar", "added_by") if song.get(key) is not None}
             song.update(info)
+            song.update(kept)
         return info, error
 
     def _forget(self, key: Tuple[int, str], finished: asyncio.Task) -> None:

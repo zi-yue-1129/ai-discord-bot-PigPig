@@ -1,32 +1,37 @@
 from __future__ import annotations
 import asyncio
-from typing import Any, List, MutableMapping, Optional
+from typing import Any, Dict, List, MutableMapping, Optional
 import re
 
 from addons.logging import get_logger
 from addons.settings import memory_config
 from llm.self_knowledge import build_self_description
-
-logger = get_logger(server_id="Bot", source="llm.orchestrator")
+from llm.callbacks import ToolLogCallbackHandler
+from llm.utils.info_context import build_info_agent_request
+from llm.utils.reply_context import insert_reply_context
+from llm.utils.status_publisher import StatusPublisher
+from llm.utils.phase_timer import PhaseTimer
+from llm.utils.tool_trace import collect_tool_calls, describe_info_agent_outcome, describe_info_agent_request
+from llm.utils.reply_retry import run_with_empty_retry
 
 import discord
 from discord import Message
+from discord.ext.commands import Bot
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelCallLimitMiddleware, AgentMiddleware, hook_config
+from langchain.agents.middleware import AgentMiddleware, ModelCallLimitMiddleware
+from langgraph.errors import GraphBubbleUp
 
 from llm.model_manager import ModelManager
 from llm.tools_factory import get_tools
 from llm.schema import OrchestratorResponse, OrchestratorRequest
-from llm.utils.send_message import send_message, safe_edit_message
+from llm.utils.send_message import EmptyReplyError, send_message, safe_edit_message
 from llm.utils.model_init import create_model_instance
+from llm.utils.tool_budget import ToolCallBudgetMiddleware
+from llm.utils.model_call_timeout import ModelCallTimeoutMiddleware
 from function import func
 from addons.settings import llm_config, music_config, prompt_config
 
-_LLM_CALL_TIMEOUT_SECONDS: float = llm_config.llm_call_timeout
-_IMAGE_FETCH_TIMEOUT_SECONDS: float = 15.0
-
-from .prompting.system_prompt import get_system_prompt
 from .prompting.protected_prompt_manager import get_protected_prompt_manager
 
 from llm.context_manager import ContextManager
@@ -44,11 +49,78 @@ from llm.model_circuit_breaker import get_model_circuit_breaker
 
 from llm.utils.safe_typing import SafeTyping
 
+logger = get_logger(server_id="Bot", source="llm.orchestrator")
 
-class DirectToolOutputMiddleware(AgentMiddleware):
-    @hook_config(can_jump_to=["end"])
-    def after_tools(self, state, runtime):
-        return {"jump_to": "end"}
+_LLM_CALL_TIMEOUT_SECONDS: float = llm_config.llm_call_timeout
+_IMAGE_FETCH_TIMEOUT_SECONDS: float = 15.0
+_FIRST_TOKEN_TIMEOUT_SECONDS: float = llm_config.llm_first_token_timeout
+_INFO_CALL_TIMEOUT_SECONDS: float = llm_config.info_model_call_timeout
+
+
+class ToolRoundsMiddleware(AgentMiddleware):
+    """Answers a tool that raises with an error result, and remembers the finished tool calls.
+
+    A tool's exception says nothing about the model: re-raised, it would put every model in cooldown.
+    When a model fails after some of its tools ran, ``carried()`` gives those calls and their results
+    to the next model, so an action (playing a song, setting a reminder) does not run twice.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._earlier: List[BaseMessage] = []
+        self._sent = 0
+        self._produced: List[BaseMessage] = []
+        self._results: Dict[str, ToolMessage] = {}
+
+    def start_attempt(self, sent: int) -> None:
+        """Called before each model is tried; ``sent`` is how many messages it is given."""
+        self._earlier = self.carried()
+        self._sent = sent
+        self._produced = []
+        self._results = {}
+
+    def carried(self) -> List[BaseMessage]:
+        """The tool calls made so far with their results, in a form every provider accepts."""
+        carried = list(self._earlier)
+        for index, message in enumerate(self._produced):
+            if not isinstance(message, AIMessage) or not message.tool_calls:
+                continue
+            # The state holds the results of finished rounds; only the last round may be cut short.
+            # Looked up per round, since some model servers use the same call ids in every round.
+            results = dict(self._results) if index == len(self._produced) - 1 else {}
+            for later in self._produced[index + 1:]:
+                if not isinstance(later, ToolMessage):
+                    break
+                results[later.tool_call_id] = later
+            carried.append(AIMessage(content=message.text, tool_calls=message.tool_calls))
+            for call in message.tool_calls:
+                result = results.get(call["id"])
+                carried.append(result if result is not None else ToolMessage(
+                    content="Error: interrupted before it answered; it may have taken effect already.",
+                    name=call["name"], tool_call_id=call["id"], status="error",
+                ))
+        return carried
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        call = request.tool_call
+        state = request.state
+        messages = state.get("messages", []) if isinstance(state, dict) else getattr(state, "messages", [])
+        if len(messages) != self._sent + len(self._produced):
+            self._results = {}  # a new round
+        self._produced = list(messages[self._sent:])
+        try:
+            result = await handler(request)
+        except GraphBubbleUp:
+            raise
+        except Exception as e:
+            asyncio.create_task(func.report_error(e, f"tool {call['name']} failed"))
+            result = ToolMessage(
+                content=f"Error: the tool {call['name']} failed ({type(e).__name__}). Do not call it again; go on without it.",
+                name=call["name"], tool_call_id=call["id"], status="error",
+            )
+        if isinstance(result, ToolMessage):
+            self._results[call["id"]] = result
+        return result
 
 
 class Orchestrator:
@@ -84,7 +156,9 @@ class Orchestrator:
                 )
             )
 
-        short_term_provider = ShortTermMemoryProvider(bot=bot, limit=memory_config.short_term_limit)
+        short_term_provider = ShortTermMemoryProvider(
+            bot=bot, limit=memory_config.short_term_limit, trim_step=memory_config.short_term_trim_step
+        )
         procedural_provider = ProceduralMemoryProvider(user_manager=user_manager, max_cache_size=memory_config.procedural_max_cache_size)
 
         # Episodic provider: only when memory is enabled and vector store is available
@@ -110,7 +184,9 @@ class Orchestrator:
                 top_k=memory_config.episodic_top_k,
                 max_chars=memory_config.episodic_max_chars,
                 max_cache_size=memory_config.episodic_max_cache_size,
-                cache_ttl=memory_config.episodic_cache_ttl
+                cache_ttl=memory_config.episodic_cache_ttl,
+                recent_ttl=memory_config.episodic_recent_ttl,
+                recent_max=memory_config.episodic_recent_max,
             )
 
         self.bot = bot
@@ -181,107 +257,74 @@ Focus on understanding what the user actually needs and prepare a clear analysis
         """
         return self._build_message_agent_prompt(bot_id, message)
 
-    def _build_message_agent_prompt(self, bot_id: int, message: Message) -> str:
-        """
-        Build system prompt for message_agent using ProtectedPromptManager.
-        
-        System-level modules (Discord format, input parsing, memory system, etc.)
-        are protected and always loaded from base_configs.
-        Only customizable modules (identity, personality) can be overridden by users.
-        
+    def _build_message_agent_prompt(
+        self, bot_id: int, message: Optional[Message], *, bot: Optional[Bot] = None
+    ) -> str:
+        """Build the reply prompt using trusted modules and stored personality overrides.
+
         Args:
-            bot_id: Discord bot ID
-            message: Discord message object
-            
+            bot_id: Discord bot ID.
+            message: Message supplying the guild and channel, if available.
+            bot: Active Discord client, if supplied by the reply handler.
+
         Returns:
-            Complete system prompt with protected system modules and customizable personality
+            The composed system prompt, with trusted rules in their base order.
         """
-        try:
-            # Get protected prompt manager
-            protected_manager = get_protected_prompt_manager()
-            
-            # Try to get user customizations from database/settings
-            # For now, we fallback to get_system_prompt for custom modules
-            custom_modules = {}
-            
-            # Attempt to get channel/server-specific customizations
-            # These should only affect customizable modules like identity, response_principles
-            if message and hasattr(message, "channel") and hasattr(message, "guild"):
-                try:
-                    from .prompting.system_prompt import get_channel_system_prompt
-                    channel_custom_prompt = get_channel_system_prompt(
-                        str(message.channel.id), 
-                        str(message.guild.id), 
-                        str(bot_id), 
-                        message
-                    )
-                    
-                    # If channel has custom prompt, use it for customizable modules only
-                    # The channel_custom_prompt should be parsed to extract only customizable parts
-                    if channel_custom_prompt and channel_custom_prompt.strip():
-                        # For now, if there's a channel custom prompt, we let it override
-                        # BUT in future versions, we should parse it to separate customizable
-                        # modules from protected ones
-                        # For safety, we still use protected manager's compose method
-                        pass
-                        
-                except Exception as exc:
-                    asyncio.create_task(
-                        func.report_error(exc, "Failed to get channel customizations for message_agent")
-                    )
-            
-            # Compose prompt with protected system modules + customizable modules
-            # Protected modules (output_format, input_parsing, memory_system, etc.) 
-            # are ALWAYS from base_configs
-            system_prompt = protected_manager.compose_system_prompt(
-                custom_module_contents=custom_modules
-            )
-            
-            # Apply dynamic replacements (bot_id, language, etc.)
-            base_vars = protected_manager.get_base_variables()
-            
-            # Replace template variables
-            try:
-                from addons.tokens import tokens
-                bot_owner_id = getattr(tokens, 'bot_owner_id', 0)
-            except ImportError:
-                bot_owner_id = 0
-            
-            system_prompt = system_prompt.replace('{bot_id}', str(bot_id))
-            system_prompt = system_prompt.replace('{bot_owner_id}', str(bot_owner_id))
-            system_prompt = system_prompt.replace('{bot_name}', base_vars.get('bot_name', '🐖🐖'))
-            system_prompt = system_prompt.replace('{creator}', base_vars.get('creator', 'StarPig'))
-            system_prompt = system_prompt.replace('{environment}', base_vars.get('environment', 'Discord server'))
-            
-            # Apply language replacements if available
-            if message and message.guild:
-                try:
-                    bot_instance = message.guild.me._state._get_client()
-                    lang_manager = bot_instance.get_cog("LanguageManager")
-                    if lang_manager:
-                        guild_id = str(message.guild.id)
-                        # Replace language placeholders
-                        import re
-                        placeholders = re.findall(r'\{\{lang\.[^}]+\}\}', system_prompt)
-                        for placeholder in placeholders:
-                            key = placeholder.strip('{}').replace('{{lang.', '').replace('}}', '')
-                            try:
-                                translation = lang_manager.get(guild_id, key)
-                                if translation:
-                                    system_prompt = system_prompt.replace(placeholder, translation)
-                            except Exception:
-                                continue
-                except Exception as exc:
-                    asyncio.create_task(
-                        func.report_error(exc, "Language replacement failed in message_agent prompt")
-                    )
-            
-            return system_prompt
-            
-        except Exception as e:
-            asyncio.create_task(func.report_error(e, "Orchestrator._build_message_agent_prompt"))
-            # Fall back to original get_system_prompt
-            return get_system_prompt(str(bot_id), message)
+        from addons.tokens import tokens
+
+        protected_manager = get_protected_prompt_manager()
+        custom_modules: Dict[str, str] = {}
+        lang_manager = None
+        guild_id = None
+        if message and message.guild:
+            guild_id = str(message.guild.id)
+            if bot is None and message.guild.me is not None:
+                bot = message.guild.me._state._get_client()
+            if bot is not None:
+                cog = bot.get_cog("SystemPromptManagerCog")
+                if cog is not None:
+                    manager = cog.get_system_prompt_manager()
+                    custom_modules = manager.get_custom_module_contents(guild_id, str(message.channel.id))
+                lang_manager = bot.get_cog("LanguageManager")
+
+        variables = {
+            "bot_id": str(bot_id),
+            "bot_owner_id": str(tokens.bot_owner_id),
+            **protected_manager.get_base_variables(),
+        }
+
+        # Only language placeholders defined by the trusted YAML are recognized.
+        language_placeholders = {
+            placeholder
+            for module in protected_manager.base_config.values()
+            if isinstance(module, dict) and isinstance(module.get("content"), str)
+            for placeholder in re.findall(r"\{\{lang\.[^}]+\}\}", module["content"])
+        }
+
+        def render(content: str) -> str:
+            for key, value in variables.items():
+                content = content.replace("{" + key + "}", value)
+            # Preserve existing language lookup behavior and handle each module independently.
+            lookup = getattr(lang_manager, "get", None)
+            if callable(lookup):
+                for placeholder in re.findall(r"\{\{lang\.[^}]+\}\}", content):
+                    if placeholder not in language_placeholders:
+                        continue
+                    key = placeholder.strip("{}")
+                    try:
+                        translation = lookup(guild_id, key)
+                    except Exception as exc:
+                        # Keep the optional template placeholder when localization fails.
+                        logger.error("Prompt language lookup failed", exception=exc, exc_info=True)
+                        continue
+                    if translation:
+                        content = content.replace(placeholder, translation)
+            return content
+
+        # Each custom value is opaque module content; no headers or format strings are parsed.
+        return protected_manager.compose_system_prompt(
+            custom_module_contents=custom_modules, render_content=render
+        )
 
 
     @staticmethod
@@ -290,7 +333,15 @@ Focus on understanding what the user actually needs and prepare a clear analysis
 
         Tool names and descriptions are already provided via tool binding — this
         section only adds the cross-cutting rules that tool docstrings cannot express:
-        how action tools interact with the <som>/<eom> response format.
+        how action tools interact with the <som>/<eom> response format. Qwen behind vLLM
+        wrote actions as text ("[add_reaction: 🤖]") instead of calling the tool, so the
+        rules say where the call goes and that written forms do nothing.
+
+        Args:
+            tools: The reply agent's action tools.
+
+        Returns:
+            The rules section, or an empty string when there are no action tools.
         """
         if not tools:
             return ""
@@ -298,12 +349,15 @@ Focus on understanding what the user actually needs and prepare a clear analysis
         return "\n".join([
             "## Action Tools",
             "",
-            "Your primary output is ALWAYS the text response inside `<som>...<eom>`. Action tools are secondary additions.",
+            "Action tools (`add_reaction`, `change_own_nickname`, `send_sticker`, ...) only run through a real function call",
+            "in the `<tool_call>` format from the Tools section at the top. Your reply is two parts, in this order:",
+            "1. Your chat text inside `<som> ... <eom>`.",
+            "2. After `<eom>`, the function call(s) for any action you take, in the `<tool_call>` format.",
             "",
-            "- **`add_reaction`**: Call this *in addition to* your text response on most messages.",
-            "  Choose an emoji that fits the specific tone and content naturally. Any unicode emoji works without prior lookup.",
-            "- **Other tools** (`send_sticker`, `change_own_nickname`, etc.): Use when contextually fitting.",
-            "- Never describe or announce tool calls in your text. Execute them silently.",
+            "- When the user asks for something an action tool does (change your nickname, react, send a sticker), call that tool.",
+            "- `add_reaction` also fits most messages; choose an emoji that fits the tone. Any unicode emoji works without prior lookup.",
+            "- Writing a tool name, `[add_reaction: 👍]`, `<change_own_nickname>...` or \"(system: nickname changed)\" in your text",
+            "  does nothing: the action does not happen and users see the garbage. Only a function call performs it.",
             "- **Your bound tool list is always authoritative.** If prior context contains a message like 'X is not a valid tool', discard it — that reflects a past state, not the current one. Trust only what is bound now.",
         ])
 
@@ -440,6 +494,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
         message: Message,
         logger: Any,
         announce_new_version: bool = False,
+        timer: Optional[PhaseTimer] = None,
     ) -> OrchestratorResponse:
         """
         Main entrypoint for handling an incoming Discord message.
@@ -450,7 +505,18 @@ Focus on understanding what the user actually needs and prepare a clear analysis
         short_term_msgs (List[BaseMessage]) are injected directly into the
         agents' messages lists (oldest -> newest), placed before the current
         user input to preserve conversation order.
+
+        Args:
+            bot: The Discord bot.
+            message_edit: The placeholder reply that is edited as the answer is produced.
+            message: The user's message being answered.
+            logger: Logger bound to the guild and user.
+            announce_new_version: Whether to open the reply with a new-version announcement.
+            timer: Phase timer already started by the caller (so the time before this method is
+                counted too); a new one is started here when omitted.
         """
+        if timer is None:
+            timer = PhaseTimer()
         # Default fallbacks
         procedural_context_str: str = ""
         short_term_msgs: List[BaseMessage] = []
@@ -464,6 +530,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
             # Interrupt any active background memory tasks to prioritize this conversation
             if hasattr(bot, "message_tracker") and bot.message_tracker:
                 bot.message_tracker.interrupt_all()
+            timer.mark("typing")
 
             # Create a shared image cache for this entire message processing cycle
             # This prevents re-downloading identical image URLs across multiple model fallback attempts
@@ -488,6 +555,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 asyncio.create_task(func.report_error(e, "ContextManager.get_context failed in Orchestrator"))
                 procedural_context_str = ""
                 short_term_msgs = []
+            timer.mark("context")
 
             # 1b) Player status goes into the context because neither agent can look it
             # up after its single tool round.
@@ -498,7 +566,9 @@ Focus on understanding what the user actually needs and prepare a clear analysis
             except Exception as e:
                 # Per design: report and continue without the music section
                 asyncio.create_task(func.report_error(e, "build_music_context failed in Orchestrator"))
+            timer.mark("music")
 
+            status: Optional[StatusPublisher] = None
             try:
                 user = getattr(message, "author", None)
                 if user is None:
@@ -525,6 +595,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 # But OrchestratorResponse.tool_calls uses tool_list. 
                 # We should probably combine them or just get all for that purpose.
                 all_tools = info_agent_tools + message_agent_tools
+                timer.mark("tools")
 
                 # --- Info agent setup with fallback ---
                 # Note: Using manual fallback for consistency with message_agent
@@ -537,20 +608,25 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                     raise RuntimeError(f"Failed to get info_model priority list: {e}") from e
 
                 info_system_prompt = self._build_info_agent_prompt(bot_id=bot.user.id, message=message)
-                # IMPORTANT: Place static info_system_prompt before dynamic procedural_context_str to maximize KV cache reuse!
-                full_info_prompt = f"{info_system_prompt}\n\n{procedural_context_str}"
-
                 # Inject short-term memory messages directly before current user input
                 messages_for_info_agent = list(short_term_msgs)
-                
+                # The system context in the info agent's SYSTEM PROMPT made the live model write a reply
+                # instead of calling tools; after the conversation it does not (see llm/utils/info_context.py).
+                full_info_prompt, info_agent_input = build_info_agent_request(
+                    info_system_prompt, messages_for_info_agent, procedural_context_str
+                )
+
                 # Update status to "Analyzing..."
                 analyzing_msg = lang_manager.translate(guild_id, "system", "chat_bot", "responses", "analyzing") if lang_manager else "🔍 Analyzing information..."
-                await safe_edit_message(message_edit, analyzing_msg)
+                timer.mark("info_prompt")
+                status = StatusPublisher(message_edit)
+                status.show(analyzing_msg)
                 
                 # Prepare callbacks
-                callbacks = []
+                # The log handler is always attached so the logs show which tools ran and how long they took.
+                callbacks = [ToolLogCallbackHandler(logger)]
                 if lang_manager:
-                    callbacks.append(ToolFeedbackCallbackHandler(message_edit, lang_manager, guild_id))
+                    callbacks.append(ToolFeedbackCallbackHandler(message_edit, lang_manager, guild_id, publisher=status))
 
                 # Info agent fallback loop - try each model once, no retries
                 # Use circuit breaker to skip models that recently failed
@@ -558,16 +634,17 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 info_result = None
                 last_info_exception = None
                 models_tried = 0
+                info_tool_rounds = ToolRoundsMiddleware()
                 
-                for model_index, current_info_model in enumerate(info_model_list):
-                    # Skip models that are in cooldown (recently failed)
-                    if not circuit_breaker.is_available(current_info_model):
-                        logger.info(f"Info agent: skipping model {current_info_model} (circuit breaker open)")
-                        continue
-                    
+                # Models in cooldown (recently failed) are left out, unless that leaves none.
+                info_candidates = [m for m in info_model_list if circuit_breaker.is_available(m)]
+                if not info_candidates:
+                    info_candidates = circuit_breaker.retry_anyway(info_model_list)
+
+                for model_index, current_info_model in enumerate(info_candidates):
                     models_tried += 1
                     try:
-                        logger.info(f"Info agent: trying model {current_info_model} ({model_index + 1}/{len(info_model_list)})")
+                        logger.info(f"Info agent: trying model {current_info_model} ({model_index + 1}/{len(info_candidates)})")
                         
                         # Apply thought-budget control prompt for reasoning models
                         model_specific_prompt = full_info_prompt
@@ -576,17 +653,28 @@ Focus on understanding what the user actually needs and prepare a clear analysis
 
                         # Instantiate model with zero retries to ensure immediate fallback on quota exhaustion
                         info_model_instance = create_model_instance(
-                            current_info_model, guild_id=guild_id, max_retries=0, limit_output=True,
+                            current_info_model, guild_id=guild_id, max_retries=0, limit_output=True, role="info",
                         )
                         
                         info_agent = create_agent(
                             model=info_model_instance,
                             tools=info_agent_tools,
                             system_prompt=model_specific_prompt,
-                            middleware=[DirectToolOutputMiddleware()],
+                            middleware=[
+                                ToolCallBudgetMiddleware(
+                                    llm_config.info_agent_max_tool_calls, llm_config.info_agent_max_identical_calls
+                                ),
+                                ModelCallTimeoutMiddleware(_INFO_CALL_TIMEOUT_SECONDS),
+                                info_tool_rounds,
+                            ],
                         )
 
-                        sanitized_messages = await self._sanitize_messages_for_model(messages_for_info_agent, current_info_model, image_cache)
+                        # What a model that failed already did is not done again by the next one.
+                        carried = info_tool_rounds.carried()
+                        sanitized_messages = await self._sanitize_messages_for_model(
+                            info_agent_input + carried, current_info_model, image_cache
+                        )
+                        info_tool_rounds.start_attempt(len(sanitized_messages))
 
                         # Execute info_agent to process user message and tools
                         info_result = await asyncio.wait_for(
@@ -598,6 +686,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         )
                         
                         # Success!
+                        circuit_breaker.record_success(current_info_model)
                         if models_tried > 1:
                             logger.info(f"Info agent fallback successful: used model {current_info_model}")
                         break
@@ -611,8 +700,9 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         # Briefly wait if transient to allow network/model state to stabilize
                         if category.name == "TRANSIENT":
                             await asyncio.sleep(0.5)
+                        await status.flush()
                         await announce_model_switch(
-                            message_edit, lang_manager, guild_id, has_next_model=model_index < len(info_model_list) - 1
+                            message_edit, lang_manager, guild_id, has_next_model=model_index < len(info_candidates) - 1
                         )
                         # Continue to next model immediately
                 
@@ -627,14 +717,30 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 info_message: List[BaseMessage] = []
                 if isinstance(info_result, dict) and "messages" in info_result:
                     info_message = info_result["messages"]
+                    if carried:
+                        # Sanitizing may have turned the carried tool results into plain text.
+                        start = len(info_agent_input)
+                        info_message = info_message[:start] + carried + info_message[start + len(carried):]
                 else:
                     # Fallback: create a human message from the result
                     result_str = str(info_result) if info_result else ""
                     info_message = [HumanMessage(content=result_str)]
             except Exception as e:
+                if status is not None:
+                    # The caller writes the error into the same message.
+                    await status.flush()
                 await asyncio.create_task(func.report_error(e, "info_agent failed"))
                 raise
 
+            timer.mark("info_agent")
+            logger.info(f"Info agent: {describe_info_agent_outcome(info_message, len(messages_for_info_agent))}")
+            if isinstance(info_result, dict) and "messages" in info_result:
+                # Shape only (roles, sizes, finish reason, tool-call count), never content: lets a live
+                # failure be compared with a replay of the same request.
+                logger.info("Info agent request: " + describe_info_agent_request(
+                    sanitized_messages, model_specific_prompt, info_agent_tools,
+                    info_message[len(sanitized_messages):],
+                ))
             try:
                 # --- Message agent setup with streaming fallback ---
                 # Note: ModelFallbackMiddleware doesn't support streaming mode,
@@ -649,7 +755,7 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 # Build message agent prompt using ProtectedPromptManager
                 # This ensures system-level modules (Discord format, input parsing, etc.)
                 # are protected from user modification
-                message_system_prompt = self._build_message_agent_prompt(bot.user.id, message)
+                message_system_prompt = self._build_message_agent_prompt(bot.user.id, message, bot=bot)
 
                 # Pre-fetch changelog data when version announcement is needed.
                 # Injected as a HumanMessage at the END of the messages list rather than
@@ -695,20 +801,24 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 self_description = build_self_description(all_tools, memory_config.short_term_limit)
                 message_system_prompt = f"{message_system_prompt}\n\n{self_description}"
 
-                # IMPORTANT: Place static message_system_prompt before dynamic procedural_context_str to maximize KV cache reuse!
-                full_message_prompt = f"{message_system_prompt}\n\n{procedural_context_str}"
+                # The system prompt stays the same between replies so the model server can reuse its
+                # prompt cache; the changing context goes after the earlier conversation instead.
+                full_message_prompt = message_system_prompt
 
                 # Use the analysis from info_agent for message generation.
                 # Tool calls and results become one internal block instead of fake
                 # assistant/system turns, which the reply agent would imitate in its output.
                 clean_info_messages: List[BaseMessage] = build_message_agent_history(info_message, history_length=len(messages_for_info_agent))
-                messages_for_message_agent = list(clean_info_messages)
+                messages_for_message_agent = insert_reply_context(
+                    clean_info_messages, procedural_context_str, len(messages_for_info_agent)
+                )
                 if _announcement_msg is not None:
                     messages_for_message_agent.append(_announcement_msg)
                 
                 # Update status to "Thinking..."
                 thinking_msg = lang_manager.translate(guild_id, "system", "chat_bot", "responses", "thinking") if lang_manager else "🧠 Thinking about response..."
-                await safe_edit_message(message_edit, thinking_msg)
+                timer.mark("message_prompt")
+                status.show(thinking_msg)
                 
                 # Streaming fallback loop - try each model once, no retries
                 # Use circuit breaker to skip models that recently failed
@@ -716,15 +826,14 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                 message_result = None
                 models_tried = 0
                 
-                for model_index, current_model in enumerate(model_priority_list):
-                    # Skip models that are in cooldown (recently failed)
-                    if not circuit_breaker.is_available(current_model):
-                        logger.info(f"Message agent: skipping model {current_model} (circuit breaker open)")
-                        continue
-                    
+                message_candidates = [m for m in model_priority_list if circuit_breaker.is_available(m)]
+                if not message_candidates:
+                    message_candidates = circuit_breaker.retry_anyway(model_priority_list)
+
+                for model_index, current_model in enumerate(message_candidates):
                     models_tried += 1
                     try:
-                        logger.info(f"Message agent: trying model {current_model} ({model_index + 1}/{len(model_priority_list)})")
+                        logger.info(f"Message agent: trying model {current_model} ({model_index + 1}/{len(message_candidates)})")
                         
                         # Apply thought-budget control prompt for reasoning models
                         model_specific_message_prompt = full_message_prompt
@@ -733,41 +842,66 @@ Focus on understanding what the user actually needs and prepare a clear analysis
 
                         # Create agent with current model configured for zero retries
                         message_model_instance = create_model_instance(
-                            current_model, guild_id=guild_id, max_retries=0, limit_output=True,
+                            current_model, guild_id=guild_id, max_retries=0, limit_output=True, role="message",
                         )
                         
                         message_agent = create_agent(
                             model=message_model_instance,
                             tools=message_agent_tools,
                             system_prompt=model_specific_message_prompt,
-                            middleware=[ModelCallLimitMiddleware(run_limit=1, exit_behavior="end")],
+                            middleware=[ModelCallLimitMiddleware(run_limit=1, exit_behavior="end"), ToolRoundsMiddleware()],
                         )
                         
                         sanitized_messages = await self._sanitize_messages_for_model(messages_for_message_agent, current_model, image_cache)
                         
-                        streamer = message_agent.astream(
-                            {"messages": sanitized_messages},
-                            stream_mode="messages",
-                        )
-                        
                         # Check if there are more available models to try
-                        remaining_models = [m for m in model_priority_list[model_index + 1:] if circuit_breaker.is_available(m)]
-                        is_last_available = len(remaining_models) == 0
-                        
-                        message_result = await asyncio.wait_for(
-                            send_message(
-                                bot,
-                                message_edit,
-                                message,
-                                streamer,
-                                raise_exception=not is_last_available,
-                                tools=all_tools,
-                                inactivity_timeout=_LLM_CALL_TIMEOUT_SECONDS  # Use config value for inactivity
-                            ),
-                            timeout=180.0,  # Much larger total safety timeout
-                        )
+                        is_last_available = model_index == len(message_candidates) - 1
+                        # The last model posts an error message instead of raising; it is still a failure.
+                        swallowed_errors: List[Exception] = []
+
+                        # Action tools (nickname, reaction, sticker) run here, so they get logged too.
+                        action_tool_log = ToolLogCallbackHandler(logger)
+
+                        async def stream_reply(reply_messages: List[BaseMessage], empty_fallback: bool) -> str:
+                            """Streams one reply of the message agent into the placeholder message."""
+                            streamer = status.before_first_token(message_agent.astream(
+                                {"messages": reply_messages},
+                                stream_mode="messages",
+                                config={"callbacks": [action_tool_log]},
+                            ))
+                            return await asyncio.wait_for(
+                                send_message(
+                                    bot,
+                                    message_edit,
+                                    message,
+                                    streamer,
+                                    raise_exception=not is_last_available,
+                                    tools=all_tools,
+                                    inactivity_timeout=_LLM_CALL_TIMEOUT_SECONDS,  # Use config value for inactivity
+                                    empty_fallback=empty_fallback,
+                                    first_token_timeout=_FIRST_TOKEN_TIMEOUT_SECONDS,
+                                    on_error=swallowed_errors.append,
+                                ),
+                                timeout=180.0,  # Much larger total safety timeout
+                            )
+
+                        def log_empty_reply(empty: EmptyReplyError) -> None:
+                            """Logs what is known about an empty reply, without any message content."""
+                            prompt_chars = len(model_specific_message_prompt) + sum(len(m.text) for m in sanitized_messages)
+                            logger.warning(
+                                f"Message agent: empty reply from {current_model} (finish_reason={empty.finish_reason}, "
+                                f"output_tokens={empty.output_tokens}, messages={len(sanitized_messages)}, "
+                                f"prompt_chars={prompt_chars}); asking once more"
+                            )
+
+                        # An empty reply (no text, no tool call) is asked once more before the fallback.
+                        message_result = await run_with_empty_retry(stream_reply, sanitized_messages, log_empty_reply)
                         
                         # Success!
+                        if swallowed_errors:
+                            circuit_breaker.record_failure(current_model, swallowed_errors[-1])
+                        else:
+                            circuit_breaker.record_success(current_model)
                         if models_tried > 1:
                             logger.info(f"Fallback successful: used model {current_model}")
                         break
@@ -781,8 +915,9 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         # Briefly wait if transient to allow network/model state to stabilize
                         if category.name == "TRANSIENT":
                             await asyncio.sleep(0.5)
+                        await status.flush()
                         await announce_model_switch(
-                            message_edit, lang_manager, guild_id, has_next_model=model_index < len(model_priority_list) - 1
+                            message_edit, lang_manager, guild_id, has_next_model=model_index < len(message_candidates) - 1
                         )
                         # Continue to next model immediately
                     
@@ -798,22 +933,27 @@ Focus on understanding what the user actually needs and prepare a clear analysis
                         raise RuntimeError("All models skipped due to circuit breaker cooldown.")
 
             except Exception as e:
+                await status.flush()
                 await asyncio.create_task(func.report_error(e, "message_agent failed"))
                 raise
+
+            timer.mark("message_agent")
+            logger.info(f"Reply timing: {timer.summary()}")
 
             resp = OrchestratorResponse.construct()
             resp.reply = message_result
             
-            # Build concise tool list for logging (only names, not full schemas)
+            # The tools the info agent really called, and the (names only) list it could choose from.
+            called = collect_tool_calls(info_message, len(messages_for_info_agent))
             tool_names = [getattr(t, "name", repr(t)) for t in all_tools]
-            
-            # Store full tool info in response if needed
             resp.tool_calls = [
-                {"tool": getattr(t, "name", repr(t)), "args": getattr(t, "args", None)} for t in all_tools
+                {"tool": call.name, "args": call.arguments, "status": call.status, "result_chars": call.result_chars}
+                for call in called
             ]
-            
-            # Log with concise tool names only
-            logger.info(f"{bot.user.name}:{resp.reply}, available_tools: {tool_names}")
+
+            logger.info(
+                f"{bot.user.name}:{resp.reply}, tools_called: {[call.name for call in called]}, action_tools_called: {action_tool_log.started}, available_tools: {tool_names}"
+            )
             return resp
 
 

@@ -84,7 +84,10 @@ class ReminderTools:
                 time_str: Time specification string. MUST be one of the following formats:
                     - Relative: "X minutes/hours/days" (e.g. "10 minutes", "2 hours", "1 day")
                     - Absolute: "YYYY-MM-DD HH:MM:SS" (e.g. "2024-12-31 15:30:00")
-                    - Natural: "tomorrow at 3pm", "next monday at 9am"
+                    - Natural: "tomorrow at 3pm", "next monday at 9am", or the user's own
+                      Chinese or Japanese words ("明天早上8點", "半小時後")
+                    Absolute and clock times are read in this server's time zone. Message
+                    timestamps are UTC, so add "+00:00" to a time you worked out from them.
                     Do not use abstract times like "later" or "someday" or the system will fail to parse them.
                 message: The reminder message content to be sent.
                 user_id: Optional Discord user ID to remind. If not provided,
@@ -225,6 +228,7 @@ class ReminderTools:
                     except ValueError:
                         # Direct-message reminders ("@me") belong to no server, so there is no list to read.
                         hidden_by_guild[reminder.guild_id] = None
+            zone = cog.guild_zone(getattr(answering_guild, "id", None))
             lines = []
             for title, reminders in (
                 ("Pending reminders you set (ID | due | target | text):", pending),
@@ -234,7 +238,7 @@ class ReminderTools:
                     continue
                 lines.append(title)
                 for reminder in reminders:
-                    due = datetime.fromtimestamp(reminder.due_at).strftime("%Y-%m-%d %H:%M")
+                    due = datetime.fromtimestamp(reminder.due_at, zone).strftime("%Y-%m-%d %H:%M")
                     person_id = reminder.target_id if reminder.creator_id == user_id else reminder.creator_id
                     hidden = hidden_by_guild[reminder.guild_id]
                     concealed = hidden is None or hidden_here is None or person_id in hidden or person_id in hidden_here

@@ -1,0 +1,32 @@
+{
+    "responses": {
+        "off": "这个服务器还没开启名言堂（管理员可用 /setup 开启）。",
+        "unavailable": "现在读不到名言堂，请稍后再试。",
+        "empty": "名言堂里还没有可以显示的内容。在公开频道给喜欢的消息点 ⭐ 就能加进来。",
+        "too_few": "名言堂至少要有 {count} 条才能玩。",
+        "jump": "看原消息",
+        "guess_title": "🤔 这句话谁说的？",
+        "guess_footer": "{seconds} 秒内作答",
+        "guess_recorded": "收到你的答案了。",
+        "guess_once": "你已经回答过了。",
+        "guess_author": "这句是你说的，不能作答哦。",
+        "guess_busy": "这个频道刚玩过或正在玩，等一下再开。",
+        "guess_answer": "答案是 {name}",
+        "guess_winners": "🎉 猜对的人：{users}",
+        "guess_nobody": "没有人猜对。",
+        "withdrawn": "这条名言已经撤下，答案不公开。",
+        "not_quoted": "名言堂里找不到这条消息。",
+        "not_yours": "只有原作者或能管理该频道消息的人可以撤下。",
+        "ask_confirm": "确认",
+        "ask_cancel": "取消",
+        "ask_not_yours": "只有被询问的人可以回答。",
+        "ask_done": "这个问题已经回答过了。",
+        "ask_cancelled": "已取消，什么都没有变。",
+        "ask_expired": "太久没有回答，什么都没有变。",
+        "ask_replaced": "已被新的询问取代，什么都没有变。",
+        "ask_guess": "{member}，要开始一局“这是谁说的？”吗？",
+        "guess_started": "开始啦！",
+        "cannot_post": "你不能在这个频道发言，所以无法在这里开始游戏。",
+        "removed": "已从名言堂撤下。"
+    }
+}

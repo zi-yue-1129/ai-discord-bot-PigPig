@@ -4,12 +4,14 @@ from addons.logging import get_logger
 log = get_logger(source=__name__, server_id="system")
 logger = log
 import random
+import re
 import asyncio
 import itertools
 from typing import Dict, List, Optional, Any, cast, TypeVar, Type
 import aiohttp
 from pydantic import BaseModel
 from function import func
+from addons.rate_limiter import format_wait
 
 from llm.model_manager import ModelManager
 from langchain.agents import create_agent
@@ -46,6 +48,39 @@ MAX_PENDING_DICE = 5
 # How long a GM turn waits for a /roll reply that is still being sent.
 ROLL_REPLY_WAIT_SECONDS = 5.0
 _ROLL_ORDER = itertools.count()
+
+# Discord refuses a whole embed when one part is too long (or it holds over 6000 characters in all).
+EMBED_DESCRIPTION_CHARS = 4000
+EMBED_FIELD_CHARS = 1000
+EMBED_STATE_CHARS = 200
+WEBHOOK_REQUEST_TIMEOUT_SECONDS = 15
+_WEBHOOK_ID = re.compile(r"/webhooks/(\d+)/")
+
+
+def _clip(text: Any, limit: int) -> str:
+    text = str(text or "")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _history_line(message: Any, bot_user_id: int, characters: List[StoryCharacter]) -> Dict[str, str]:
+    """One channel message as a dialogue entry; the story's own lines are in embeds, sent by the bot
+    or through a character's webhook."""
+    content = message.content or ""
+    role = "user"
+    embed_text = (message.embeds[0].description or "") if getattr(message, "embeds", None) else ""
+    webhook_id = getattr(message, "webhook_id", None)
+    if message.author.id == bot_user_id:
+        if embed_text:
+            content = embed_text
+            role = "assistant"
+    elif webhook_id is not None and embed_text:
+        for character in characters:
+            found = _WEBHOOK_ID.search(character.webhook_url or "")
+            if found and int(found.group(1)) == webhook_id:
+                content = f"{getattr(message.author, 'name', None) or character.name}: {embed_text}"
+                role = "assistant"
+                break
+    return {"role": role, "content": content}
 
 
 class PendingRoll:
@@ -388,10 +423,8 @@ class StoryManager:
         character: Optional[StoryCharacter],
         story_instance: StoryInstance,
         content: str | CharacterAction,
-    ):
-        """
-        Constructs and sends the story response as an embed, using a webhook if available.
-        """
+    ) -> None:
+        """Send the story response as an embed through a verified channel webhook."""
         db = self._get_db(channel.guild.id)
         
         description = ""
@@ -406,28 +439,31 @@ class StoryManager:
         else:
             description = content
 
-        embed = discord.Embed(description=description, color=discord.Color.blurple())
+        embed = discord.Embed(description=_clip(description, EMBED_DESCRIPTION_CHARS), color=discord.Color.blurple())
 
         if isinstance(content, CharacterAction):
             # For character actions, set the footer with their specific time and location
-            footer_text = f"📍 {content.location}  |  📅 {content.date}  |  ⏰ {content.time}"
+            footer_text = "  |  ".join(
+                f"{icon} {_clip(value, EMBED_STATE_CHARS)}"
+                for icon, value in (("📍", content.location), ("📅", content.date), ("⏰", content.time))
+            )
             embed.set_footer(text=footer_text)
         else:
             # For narrations, use the general story instance state in fields
             guild_id_str = str(channel.guild.id)
             embed.add_field(
                 name=self.language_manager.translate(guild_id_str, "story", "labels", "location"), 
-                value=story_instance.current_location or "Unknown", 
+                value=_clip(story_instance.current_location, EMBED_STATE_CHARS) or "Unknown", 
                 inline=True
             )
             embed.add_field(
                 name=self.language_manager.translate(guild_id_str, "story", "labels", "date"), 
-                value=story_instance.current_date or "Unknown", 
+                value=_clip(story_instance.current_date, EMBED_STATE_CHARS) or "Unknown", 
                 inline=True
             )
             embed.add_field(
                 name=self.language_manager.translate(guild_id_str, "story", "labels", "time"), 
-                value=story_instance.current_time or "Unknown", 
+                value=_clip(story_instance.current_time, EMBED_STATE_CHARS) or "Unknown", 
                 inline=True
             )
 
@@ -436,12 +472,14 @@ class StoryManager:
         if relationships:
             relationship_lines = []
             for rel in relationships:
+                if sum(len(line) + 1 for line in relationship_lines) >= EMBED_FIELD_CHARS:
+                    break
                 char = self.character_db.get_character(rel.character_id)
                 try:
                     user = await self.bot.fetch_user(rel.user_id)
                     user_name = user.display_name
                 except discord.NotFound:
-                    user_name = self.language_manager.translate("0", "system", "user", "id_format", id=rel.user_id)
+                    user_name = self.language_manager.translate("0", "system", "user", "id_format", user_id=rel.user_id)
 
                 if char:
                     relationship_lines.append(
@@ -451,7 +489,7 @@ class StoryManager:
             if relationship_lines:
                 embed.add_field(
                     name=self.language_manager.translate("0", "story", "labels", "relationships"),
-                    value="\n".join(relationship_lines),
+                    value=_clip("\n".join(relationship_lines), EMBED_FIELD_CHARS),
                     inline=False,
                 )
 
@@ -460,17 +498,26 @@ class StoryManager:
             try:
                 async with aiohttp.ClientSession() as session:
                     webhook = discord.Webhook.from_url(character.webhook_url, session=session)
+                    # The URL is whatever the character's creator typed: a webhook of another channel
+                    # would carry this story there (and leave this channel empty).
+                    verified = await asyncio.wait_for(webhook.fetch(), timeout=WEBHOOK_REQUEST_TIMEOUT_SECONDS)
+                    if verified.channel_id != channel.id:
+                        raise ValueError("the webhook belongs to another channel")
                     avatar_url = character.attributes.get("image_url")
-                    await webhook.send(
-                        embed=embed,
-                        username=character.name,
-                        avatar_url=avatar_url,
-                        allowed_mentions=_ALLOWED_MENTIONS,
+                    await asyncio.wait_for(
+                        webhook.send(
+                            embed=embed,
+                            username=character.name,
+                            avatar_url=avatar_url,
+                            allowed_mentions=_ALLOWED_MENTIONS,
+                        ),
+                        timeout=WEBHOOK_REQUEST_TIMEOUT_SECONDS,
                     )
-            except Exception as e:
+            except Exception:
+                # The story can continue through the bot's own channel if its optional webhook fails.
                 self.logger.error(
-                    f"Webhook send failed for character {character.name}: {e}. "
-                    f"Falling back to channel.send."
+                    f"Webhook send failed for character {character.name}. Falling back to channel.send.",
+                    exc_info=True,
                 )
                 await channel.send(embed=embed, allowed_mentions=_ALLOWED_MENTIONS)
         else:
@@ -516,6 +563,8 @@ class StoryManager:
             f"V5 Orchestrator: Processing message in c:{channel_id} w:{world.world_name}"
         )
 
+        # Changes when the story ends or another one starts here while the models run.
+        generation = self.dice_generation.get(channel_id, 0)
         pending_rolls: List[PendingRoll] = []
         rolls_used = True
         async with SafeTyping(message.channel):
@@ -586,8 +635,14 @@ class StoryManager:
                     return
 
                 rolls_used = True
+                if self.dice_generation.get(channel_id, 0) != generation:
+                    return
                 # --- Step 3: Execute the plan (NARRATE or DIALOGUE) ---
                 event_text_for_log = ""
+                if gm_plan.state_update:
+                    story_instance.current_location = gm_plan.state_update.location or story_instance.current_location
+                    story_instance.current_date = gm_plan.state_update.date or story_instance.current_date
+                    story_instance.current_time = gm_plan.state_update.time or story_instance.current_time
                 latest_location = story_instance.current_location
                 latest_date = story_instance.current_date
                 latest_time = story_instance.current_time
@@ -617,19 +672,13 @@ class StoryManager:
                         # --- Step 3B: Loop Through and Call Character Agents ---
                         full_event_text = []
                         
-                        assert gm_plan.state_update is not None, "GMActionPlan.state_update required for DIALOGUE"
-                        assert gm_plan.dialogue_context is not None, "GMActionPlan.dialogue_context required for DIALOGUE"
-                        
-                        latest_location = gm_plan.state_update.location
-                        latest_date = gm_plan.state_update.date
-                        latest_time = gm_plan.state_update.time
-
                         for dialogue_ctx in gm_plan.dialogue_context:
                             speaker_name = dialogue_ctx.speaker_name
                             speaking_character = await self._find_speaking_character(
                                 speaker_name, 
                                 characters, 
-                                message.channel
+                                message.channel,
+                                story_instance
                             )
                             
                             if not speaking_character:
@@ -651,20 +700,9 @@ class StoryManager:
                                     })
 
                             for msg in history_messages:
-                                content = msg.content
-                                role = "user"
-                                author = cast(discord.abc.User, msg.author)
-                                assert getattr(author, "id", None) is not None, "message author id must not be None"
-                                author_id = cast(int, author.id)
-                                
-                                if author_id == bot_user_id and msg.embeds:
-                                    content = msg.embeds[0].description or ""
-                                    role = "assistant"
-                                elif author_id != bot_user_id:
-                                    role = "user"
-                                
-                                if content.strip():
-                                    dialogue_history.append({"role": role, "content": content})
+                                line = _history_line(msg, bot_user_id, characters)
+                                if line["content"].strip():
+                                    dialogue_history.append(line)
 
                             # Build character prompt
                             char_system_prompt, char_user_prompt = await self.prompt_engine.build_character_prompt(
@@ -725,6 +763,8 @@ class StoryManager:
                                 f"Character Agent ({speaker_name})"
                             )
 
+                            if self.dice_generation.get(channel_id, 0) != generation:
+                                return
                             if character_action:
                                 await self._send_story_response(
                                     channel=cast(discord.TextChannel, message.channel),
@@ -755,6 +795,8 @@ class StoryManager:
                         )
 
                 # --- Step 4: Update World State & Relationships ---
+                if self.dice_generation.get(channel_id, 0) != generation:
+                    return
                 story_instance.current_location = latest_location
                 story_instance.current_date = latest_date
                 story_instance.current_time = latest_time
@@ -787,9 +829,9 @@ class StoryManager:
                         f"Message counter reached {updated_instance.message_counter}, "
                         f"generating summary for story {updated_instance.channel_id}"
                     )
-                    await self._generate_and_save_summary(updated_instance)
+                    await self._generate_and_save_summary(updated_instance, generation)
                 else:
-                    db.save_story_instance(updated_instance)
+                    self._save_turn(db, updated_instance, generation)
 
             except Exception as e:
                 # A turn that failed before the GM planned it never used the rolls.
@@ -809,17 +851,28 @@ class StoryManager:
                     allowed_mentions=_ALLOWED_MENTIONS
                 )
 
+    def _save_turn(self, db: StoryDB, instance: StoryInstance, generation: int) -> None:
+        """Saves what a turn changed on the story as it is now: it may have been paused, joined or had its
+        narration switched while the models ran. Nothing is saved when it ended or another story started."""
+        if self.dice_generation.get(instance.channel_id, 0) != generation:
+            return
+        current = db.get_story_instance(instance.channel_id)
+        if current is None or not (current.is_active or current.is_paused):
+            return
+        for name in ("current_location", "current_date", "current_time", "message_counter", "summaries", "outlines"):
+            setattr(current, name, getattr(instance, name))
+        db.save_story_instance(current)
+
     async def _find_speaking_character(
         self, 
         speaker_name: Optional[str], 
         characters: List[StoryCharacter],
-        channel: discord.abc.Messageable
+        channel: discord.abc.Messageable,
+        story_instance: StoryInstance
     ) -> Optional[StoryCharacter]:
         """
         Unified character lookup logic, supports multiple matching methods.
         """
-        import re
-        
         speaking_character = None
 
         # 1) Try to match by mention (e.g. <@12345>)
@@ -871,8 +924,8 @@ class StoryManager:
                 await self._send_story_response(
                     channel=cast(discord.TextChannel, channel),
                     character=None,
-                    story_instance=None,  # type: ignore
-                    content=self.language_manager.translate("0", "story", "dialogue", "no_substitute", speaker=speaker_name)
+                    story_instance=story_instance,
+                    content=self.language_manager.translate(str(story_instance.guild_id), "story", "dialogue", "no_substitute", speaker=speaker_name)
                 )
                 return None
 
@@ -882,7 +935,7 @@ class StoryManager:
     # Summary and Outline Generation (using structured output)
     # ========================================================================
 
-    async def _generate_and_save_summary(self, story_instance: StoryInstance):
+    async def _generate_and_save_summary(self, story_instance: StoryInstance, generation: int):
         """
         Generates a summary of the last 20-40 messages and saves it.
         Uses structured output (StorySummary).
@@ -904,31 +957,19 @@ class StoryManager:
                 in cast(discord.TextChannel, channel).history(limit=30)
             ]
             history_messages.reverse()
+            characters = self.character_db.get_characters_by_ids(story_instance.active_character_ids)
             assert self.bot.user is not None, "bot.user must not be None"
             bot_user_id = cast(int, self.bot.user.id)
 
             # Format history
             dialogue_history = []
             for msg in history_messages:
-                content = msg.content
-                role = "user"
-                author = cast(discord.abc.User, msg.author)
-                assert getattr(author, "id", None) is not None, "message author id must not be None"
-                author_id = cast(int, author.id)
-                
-                if author_id == bot_user_id and msg.embeds:
-                    content = msg.embeds[0].description or ""
-                    role = "assistant"
-                elif author_id != bot_user_id:
-                    role = "user"
-                
-                if content.strip():
-                    dialogue_history.append({"role": role, "content": content})
+                line = _history_line(msg, bot_user_id, characters)
+                if line["content"].strip():
+                    dialogue_history.append(line)
             
             if not dialogue_history:
                 self.logger.info("No content to summarize.")
-                story_instance.message_counter = 0
-                db.save_story_instance(story_instance)
                 return
 
             summary_system_prompt = (
@@ -998,7 +1039,7 @@ class StoryManager:
             )
         finally:
             story_instance.message_counter = 0
-            db.save_story_instance(story_instance)
+            self._save_turn(db, story_instance, generation)
 
     async def _generate_and_save_outline(self, story_instance: StoryInstance):
         """
@@ -1092,18 +1133,25 @@ class StoryManager:
         initial_date: Optional[str],
         initial_time: Optional[str],
         initial_location: str
-    ):
+    ) -> None:
         """
         Handles the logic of starting a new story, creating the instance,
         and generating the first scene.
         """
         assert interaction.guild_id is not None, "interaction.guild_id must not be None"
         assert interaction.channel_id is not None, "interaction.channel_id must not be None"
-        # Rolls made before this story belong to no story of it.
-        self.clear_dice_results(cast(int, interaction.channel_id))
         db = self._get_db(cast(int, interaction.guild_id))
+        # Even a stale selection of a deleted world must leave the running story alone.
+        existing = db.get_story_instance(cast(int, interaction.channel_id))
+        if existing and (existing.is_active or existing.is_paused):
+            key = "story_already_active" if existing.is_active else "story_paused_resume_first"
+            await interaction.followup.send(
+                self.language_manager.translate(str(interaction.guild_id), "story", "views", key), ephemeral=True
+            )
+            return
         world = db.get_world(world_name)
         if not world:
+            self.clear_dice_results(cast(int, interaction.channel_id))
             self.logger.error(f"FATAL: Could not find world '{world_name}' during story start.")
             await interaction.edit_original_response(
                 content=self.language_manager.translate(str(interaction.guild_id), "story", "errors", "world_load_failed", world_name=world_name),
@@ -1112,6 +1160,19 @@ class StoryManager:
                 allowed_mentions=_ALLOWED_MENTIONS
             )
             return
+
+        # The first scene is a model call, so it counts like a chat message.
+        limiter = getattr(self.bot, "rate_limiter", None)
+        wait = limiter.hit("chat", interaction.user.id, interaction.guild_id) if limiter is not None else 0
+        if wait:
+            await interaction.followup.send(
+                self.language_manager.translate(str(interaction.guild_id), "errors", "rate_limited", retry_after=format_wait(wait)),
+                ephemeral=True,
+            )
+            return
+        # Rolls and relationships of the story before this one do not carry over.
+        self.clear_dice_results(cast(int, interaction.channel_id))
+        db.delete_relationships_for_story(cast(int, interaction.channel_id))
 
         if use_narrator:
             self.logger.info(f"Starting story '{world_name}' with narrator.")
@@ -1145,16 +1206,12 @@ class StoryManager:
                 self.logger.error(
                     "Error: No character objects were fetched despite receiving IDs."
                 )
-                try:
-                    await interaction.edit_original_response(
-                        content=self.language_manager.translate(str(interaction.guild_id), "story", "errors", "characters_load_failed"),
-                        embed=None,
-                        view=None,
-                        allowed_mentions=_ALLOWED_MENTIONS
-                    )
-                except Exception:
-                    # Best-effort: ensure we report the error
-                    pass
+                await interaction.edit_original_response(
+                    content=self.language_manager.translate(str(interaction.guild_id), "story", "errors", "characters_load_failed"),
+                    embed=None,
+                    view=None,
+                    allowed_mentions=_ALLOWED_MENTIONS
+                )
                 return
 
             director_character = all_selected_chars[0]
@@ -1205,6 +1262,7 @@ class StoryManager:
         db = self._get_db(cast(int, interaction.guild.id))
         world = db.get_world(story_instance.world_name)
         assert world is not None, "world must be found for story start"
+        generation = self.dice_generation.get(story_instance.channel_id, 0)
 
         async with SafeTyping(interaction.channel):
             try:
@@ -1256,6 +1314,16 @@ class StoryManager:
                     )
                     return
 
+                if self.dice_generation.get(story_instance.channel_id, 0) != generation:
+                    # Ended while the scene was being written.
+                    await interaction.edit_original_response(
+                        content=self.language_manager.translate(str(interaction.guild_id), "story", "views", "instance_not_found"),
+                        embed=None,
+                        view=None,
+                        allowed_mentions=_ALLOWED_MENTIONS
+                    )
+                    return
+
                 # Update World State & Relationships
                 updated_instance = await self.state_manager.update_state_from_gm_plan(
                     story_instance, 
@@ -1277,7 +1345,7 @@ class StoryManager:
                 )
                 
                 # Save the final state
-                db.save_story_instance(updated_instance)
+                self._save_turn(db, updated_instance, generation)
  
                 # Send the opening narration
                 await self._send_story_response(
@@ -1301,11 +1369,11 @@ class StoryManager:
                     value=world_background[:800] + ("..." if len(world_background) > 800 else ""),
                     inline=False
                 )
-                embed.add_field(name=self.language_manager.translate(str(interaction.guild_id), "story", "labels", "date"), value=updated_instance.current_date, inline=True)
-                embed.add_field(name=self.language_manager.translate(str(interaction.guild_id), "story", "labels", "time"), value=updated_instance.current_time, inline=True)
+                embed.add_field(name=self.language_manager.translate(str(interaction.guild_id), "story", "labels", "date"), value=_clip(updated_instance.current_date, EMBED_STATE_CHARS) or "—", inline=True)
+                embed.add_field(name=self.language_manager.translate(str(interaction.guild_id), "story", "labels", "time"), value=_clip(updated_instance.current_time, EMBED_STATE_CHARS) or "—", inline=True)
                 embed.add_field(
                     name=self.language_manager.translate(str(interaction.guild_id), "story", "labels", "location"),
-                    value=updated_instance.current_location,
+                    value=_clip(updated_instance.current_location, EMBED_STATE_CHARS) or "—",
                     inline=False
                 )
                 
@@ -1317,7 +1385,7 @@ class StoryManager:
                     selected_npcs = [char.name for char in characters if char]
                     embed.add_field(
                         name=self.language_manager.translate(str(interaction.guild_id), "story", "start_scene", "participants"),
-                        value=", ".join(selected_npcs) if selected_npcs else self.language_manager.translate(str(interaction.guild_id), "story", "start_scene", "none"),
+                        value=_clip(", ".join(selected_npcs), EMBED_FIELD_CHARS) if selected_npcs else self.language_manager.translate(str(interaction.guild_id), "story", "start_scene", "none"),
                         inline=False
                     )
     

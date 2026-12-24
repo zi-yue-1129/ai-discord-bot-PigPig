@@ -156,7 +156,7 @@ class UpdateManagerCog(commands.Cog):
             await interaction.edit_original_response(embed=embed)
     
     @app_commands.default_permissions(administrator=True)
-    @app_commands.command(name="update_now", description="Update now (owner only)")
+    @app_commands.command(name="update_now", description="Update now (owner only)", extras={"restriction": "bot owner only"})
     async def update_now(self, interaction: discord.Interaction, force: bool = False):
         """
         立即更新命令
@@ -210,7 +210,7 @@ class UpdateManagerCog(commands.Cog):
                 view = UpdateConfirmView(self.update_manager, check_result, guild_id, self._get_translation, is_owner=self.permission_checker.check_update_permission)
                 confirm_title = self._get_translation(guild_id, "commands", "update_manager", "commands", "update_now", "confirm", "title")
                 confirm_desc = self._get_translation(
-                    guild_id, "commands", "update_now", "confirm", "description",
+                    guild_id, "commands", "update_manager", "commands", "update_now", "confirm", "description",
                     current_version=check_result['current_version'],
                     latest_version=check_result['latest_version']
                 )
@@ -285,7 +285,7 @@ class UpdateManagerCog(commands.Cog):
             await interaction.response.send_message(embed=embed)
     
     @app_commands.default_permissions(administrator=True)
-    @app_commands.command(name="update_config", description="Configure automatic updates (owner only)")
+    @app_commands.command(name="update_config", description="Configure automatic updates (owner only)", extras={"restriction": "bot owner only"})
     async def configure_update(self, interaction: discord.Interaction):
         """更新配置命令"""
         guild_id = str(interaction.guild_id) if interaction.guild_id else "0"

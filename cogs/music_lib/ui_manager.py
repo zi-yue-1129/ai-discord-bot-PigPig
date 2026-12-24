@@ -106,6 +106,7 @@ class UIManager:
             if guild_id in self.views:
                 old_view = self.views[guild_id]
                 old_view.stop_progress_updater()
+                old_view.stop()
 
             view = MusicControlView(ctx, song_info=item, **callbacks)
             self.views[guild_id] = view
@@ -124,8 +125,8 @@ class UIManager:
             for old_message in state.ui_messages:
                 try:
                     await old_message.delete()
-                except (discord.errors.NotFound, discord.errors.Forbidden):
-                    pass
+                except discord.HTTPException as error:
+                    log.warning(f"Failed to remove old player panel in guild {guild_id}: {error}")
             state.ui_messages.clear()
 
             # Always send a new message to ensure it's at the bottom. It replaces the previous
@@ -135,6 +136,8 @@ class UIManager:
                 message = await ctx.channel.send(embed=embed, view=view, silent=True)
             except discord.errors.Forbidden:
                 log.warning(f"Failed to send player UI in guild {guild_id}: Forbidden (Missing Access). Music will play without UI.")
+            except discord.HTTPException as e:
+                log.warning(f"Failed to send player UI in guild {guild_id}: {e}. Music will play without UI.")
 
             if message:
                 # Track the new player message
@@ -148,7 +151,7 @@ class UIManager:
                 
                 # Only start progress updater if not live
                 if not item.get('is_live', False):
-                    view.start_progress_updater(item['duration'])
+                    view.start_progress_updater(item.get('duration') or 0)
             else:
                 state.current_message = None
             
@@ -191,7 +194,7 @@ class UIManager:
             live_text = self._translate_music(guild_id, "player", "live")
             embed.add_field(name=duration_text, value=f"**{live_text}** 🔴", inline=True)
         else:
-            minutes, seconds = divmod(item['duration'], 60)
+            minutes, seconds = divmod(item.get('duration') or 0, 60)
             embed.add_field(name=duration_text, value=f"{int(minutes):02d}:{int(seconds):02d}", inline=True)
 
         # Add views field
@@ -204,7 +207,7 @@ class UIManager:
         
         # Add progress bar only if not live
         if not is_live:
-            progress_bar = ProgressDisplay.create_progress_bar(0, item['duration'])
+            progress_bar = ProgressDisplay.create_progress_bar(0, item.get('duration') or 0)
             embed.add_field(name=progress_text, value=progress_bar, inline=False)
         
         
@@ -218,8 +221,9 @@ class UIManager:
         return embed
         
             
-    async def cleanup_view(self, guild_id: int):
+    async def cleanup_view(self, guild_id: int) -> None:
         """Clean up the view for a specific guild."""
         if guild_id in self.views:
             view = self.views.pop(guild_id)
             view.stop_progress_updater()
+            view.stop()
