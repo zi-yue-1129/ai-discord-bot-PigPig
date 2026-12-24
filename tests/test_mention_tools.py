@@ -15,7 +15,7 @@ from cogs.events_lib.store import CANCELLED, GOING
 from llm import tools_factory
 from llm.tools.catchup_tools import CatchupTools
 from llm.tools.community_tools import EventTools, QuoteTools
-from tests.test_action_tools import (  # noqa: F401  (fixtures)
+from test_action_tools import (  # noqa: F401  (fixtures)
     GUILD_ID, HOST_ID, NOW, FakeInteraction, _tools, public_flag, world,
 )
 
