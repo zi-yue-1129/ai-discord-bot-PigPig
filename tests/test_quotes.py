@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -192,11 +193,46 @@ async def test_guess_scores_only_right_answers_and_hides_the_author(world: World
 
         return SimpleNamespace(edit=edit)
 
-    interaction = SimpleNamespace(guild=world.guild, guild_id=GUILD_ID, channel_id=100, channel=world.public,
-                                  followup=SimpleNamespace(send=send))
-    await world.cog._play(interaction, world.guild)
+    await world.cog._play(world.guild, world.public, send)
 
     assert "<@" not in shown["question"]
     assert world.store.game_points(GUILD_ID) == [(13, 100)]
     assert shown["answer"].fields[-1].value == "guess_winners|users=<@13>"
     assert [event[0] for event in world.events] == ["game_scores_added"]
+
+
+@pytest.mark.asyncio
+async def test_the_ai_posts_one_quote_at_a_time_and_only_offers_a_round(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    for message_id, author in ((500, 10), (501, 11), (502, 12)):
+        world.message(world.public, message_id, author, [13, 14])
+        await world.star(world.public, message_id)
+
+    assert await world.cog.post_random(world.guild, world.public) == "posted"
+    assert await world.cog.post_random(world.guild, world.public) == "busy"
+
+    asker = world.members[13]
+    assert await world.cog.propose_guess(world.guild, world.public, asker) == "asked"
+    # Nothing starts until the member presses Confirm.
+    assert not world.cog._rounds and not world.cog._playing
+    view = world.cog._guess_asks[(GUILD_ID, 13)]
+
+    quotes_module = sys.modules[QuotesCog.__module__]
+    played: List[int] = []
+
+    async def current(guild: Any, user_id: int) -> Any:
+        return asker
+
+    async def play(guild: Any, channel: Any, send: Any) -> None:
+        played.append(channel.id)
+
+    monkeypatch.setattr(quotes_module, "current_member", current)
+    monkeypatch.setattr(quotes_module, "can_post", lambda channel, member: True)
+    world.cog._play = play
+
+    assert (await view.on_confirm()).startswith("guess_started")
+    await asyncio.gather(*world.cog._rounds)
+    await asyncio.sleep(0)
+    assert played == [100] and not world.cog._playing
+
+    world.store.update_settings(GUILD_ID, quotes_enabled=False)
+    assert await world.cog.propose_guess(world.guild, world.public, asker) == "off"

@@ -45,7 +45,9 @@ class SummarizerCog(commands.Cog):
     GUIDE_NOTES = (
         "Right-clicking (or long-pressing) a message and choosing Apps gives: Remind me (about that message), "
         "Translate or explain, and Summarize from here. Only the person who chose it sees the answer. "
-        "/missed summarizes, only for the asker, what was said since their last message in the channel."
+        "/missed summarizes, only for the asker, what was said since their last message in the channel. "
+        "Mentioning the bot and asking what was missed, or replying to a message with \"summarize from here\", "
+        "works too, but then everyone in the channel sees the answer."
     )
 
     def __init__(self, bot: commands.Bot):

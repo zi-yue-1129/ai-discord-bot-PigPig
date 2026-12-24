@@ -24,8 +24,9 @@ from discord import app_commands
 from discord.ext import commands
 
 from addons.logging import get_logger
+from addons.confirm import ConfirmView, ask
 from addons.settings import base_config
-from addons.visibility import is_public
+from addons.visibility import can_post, current_member, is_public
 from function import func
 
 from .community import COMMUNITY_DB_PATH
@@ -43,6 +44,10 @@ GUESS_SECONDS = 20
 GUESS_POINTS = 100
 # Pause between two rounds in one channel.
 GUESS_COOLDOWN_SECONDS = 30
+# Pause between two quotes the AI posts in one channel (/quote random has its own cooldown).
+RANDOM_COOLDOWN_SECONDS = 10
+# "Start a round?" questions from the AI that may wait in one server at once (one per member).
+MAX_PENDING_GUESS_ASKS = 5
 # Quotes tried before giving up, when some turn out to be deleted or no longer public.
 LOAD_ATTEMPTS = 5
 _USER_OR_ROLE_MENTION = re.compile(r"<@[!&]?\d+>")
@@ -99,6 +104,10 @@ class QuotesCog(commands.Cog):
         self._locks: Dict[int, asyncio.Lock] = {}
         self._playing: Set[int] = set()
         self._last_round: Dict[int, float] = {}
+        self._last_random: Dict[int, float] = {}
+        # Rounds the AI offered that wait for a member's button: (guild_id, member_id) -> view.
+        self._guess_asks: Dict[Tuple[int, int], ConfirmView] = {}
+        self._rounds: Set[asyncio.Task] = set()
         # Stops running rounds when the cog is unloaded.
         self._closing = asyncio.Event()
 
@@ -107,6 +116,8 @@ class QuotesCog(commands.Cog):
 
     async def cog_unload(self) -> None:
         self._closing.set()
+        for view in list(self._guess_asks.values()):
+            view.stop()
 
     def _t(self, guild_id: Any, key: str, **kwargs: Any) -> str:
         if self.lang_manager is None:
@@ -312,35 +323,113 @@ class QuotesCog(commands.Cog):
                 return quote, message
         return None
 
-    async def _open_quotes(self, interaction: discord.Interaction) -> Optional[Tuple[Set[int], List[Quote]]]:
-        """``(hidden members, quotes that may be shown)`` after answering the member when there are none."""
-        guild_id = interaction.guild_id
+    async def _open_quotes(self, guild_id: int) -> Tuple[Optional[str], Set[int], List[Quote]]:
+        """``(problem, hidden members, quotes that may be shown)``; ``problem`` is a response key."""
         if await self._settings(guild_id) is None:
-            await interaction.followup.send(self._t(guild_id, "off"))
-            return None
+            return "off", set(), []
         hidden = await self._hidden(guild_id)
         if hidden is None:
-            await interaction.followup.send(self._t(guild_id, "unavailable"))
-            return None
+            return "unavailable", set(), []
         quotes = [q for q in await asyncio.to_thread(self.store.read_quotes, guild_id) if q.author_id not in hidden]
-        return hidden, quotes
+        return None, hidden, quotes
+
+    async def _random_embed(self, guild: Any) -> Tuple[Optional[str], Optional[discord.Embed]]:
+        """A quote that may be shown now, or the response key saying why there is none."""
+        problem, hidden, quotes = await self._open_quotes(guild.id)
+        if problem is not None:
+            return problem, None
+        picked = await self._pick(guild, hidden, quotes)
+        hidden_now = await self._hidden(guild.id)
+        if picked is None or hidden_now is None or picked[0].author_id in hidden_now:
+            return "empty", None
+        return None, self.embed(guild.id, picked[1])
 
     @quote.command(name="random", description="Show a quote from the hall of fame")
     @app_commands.checks.cooldown(1, 10)
     async def random_quote(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)
-        opened = await self._open_quotes(interaction)
-        if opened is None:
+        problem, embed = await self._random_embed(interaction.guild)
+        if problem is not None:
+            await interaction.followup.send(self._t(interaction.guild_id, problem))
             return
-        hidden, quotes = opened
-        picked = await self._pick(interaction.guild, hidden, quotes)
-        hidden_now = await self._hidden(interaction.guild_id)
-        if picked is None or hidden_now is None or picked[0].author_id in hidden_now:
-            await interaction.followup.send(self._t(interaction.guild_id, "empty"))
-            return
-        await interaction.followup.send(
-            embed=self.embed(interaction.guild_id, picked[1]), allowed_mentions=discord.AllowedMentions.none()
+        await interaction.followup.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    async def post_random(self, guild: Any, channel: Any) -> str:
+        """Posts a random quote in ``channel`` for the AI's ``show_hall_of_fame_quote`` tool.
+
+        Returns:
+            "posted", or a response key: "off", "unavailable", "empty" or "busy".
+        """
+        now = self._now()
+        if now - self._last_random.get(channel.id, float("-inf")) < RANDOM_COOLDOWN_SECONDS:
+            return "busy"
+        # Claimed before the first await, so calls made at once post one quote.
+        self._last_random[channel.id] = now
+        problem, embed = await self._random_embed(guild)
+        if problem is not None:
+            self._last_random.pop(channel.id, None)
+            return problem
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        return "posted"
+
+    def _round_busy(self, channel_id: int) -> bool:
+        wait = GUESS_COOLDOWN_SECONDS - (self._now() - self._last_round.get(channel_id, float("-inf")))
+        return channel_id in self._playing or wait > 0
+
+    async def propose_guess(self, guild: Any, channel: Any, member: Any) -> str:
+        """Asks ``member``, with buttons, whether to start "who said this?" (the AI's
+        ``start_quote_guess`` tool): a round gives game points, so the model cannot start one itself.
+
+        Returns:
+            "asked", or a response key: "off", "unavailable", "too_few", "guess_busy" or "ask_limit".
+        """
+        problem, _, quotes = await self._open_quotes(guild.id)
+        if problem is not None:
+            return problem
+        if len(quotes) < MIN_GUESS_QUOTES:
+            return "too_few"
+        if self._round_busy(channel.id):
+            return "guess_busy"
+        others = sum(1 for (server, user) in self._guess_asks if server == guild.id and user != member.id)
+        if others >= MAX_PENDING_GUESS_ASKS:
+            return "ask_limit"
+
+        async def on_confirm() -> str:
+            # Checked as things are when the button is pressed.
+            presser = await current_member(guild, member.id)
+            if presser is None or not can_post(channel, presser):
+                return self._t(guild.id, "cannot_post")
+            if self._closing.is_set():
+                return self._t(guild.id, "unavailable")
+            if self._round_busy(channel.id):
+                return self._t(guild.id, "guess_busy")
+            self._playing.add(channel.id)
+            task = asyncio.create_task(self._offered_round(guild, channel))
+            self._rounds.add(task)
+
+            def done(finished: asyncio.Task) -> None:
+                # Also frees the channel when the task was cancelled before it ran.
+                self._rounds.discard(finished)
+                self._playing.discard(channel.id)
+
+            task.add_done_callback(done)
+            return self._t(guild.id, "guess_started")
+
+        view = ConfirmView(
+            member.id, lambda key: self._t(guild.id, key), on_confirm, self._guess_asks, (guild.id, member.id)
         )
+        await ask(channel, self._t(guild.id, "ask_guess", member=f"<@{member.id}>"), view)
+        return "asked"
+
+    async def _offered_round(self, guild: Any, channel: Any) -> None:
+        async def send(content: Optional[str] = None, **kwargs: Any) -> Any:
+            return await channel.send(content, **kwargs)
+
+        try:
+            await self._play(guild, channel, send)
+        except Exception as error:
+            self.logger.error("quotes: a round failed", exc_info=True)
+            await func.report_error(error, "quotes: a round")
 
     def _suspects(self, guild: Any, author: Any, hidden: Set[int], quotes: List[Quote]) -> List[Any]:
         """The author and up to three others: other quoted members first, then anyone else."""
@@ -360,34 +449,40 @@ class QuotesCog(commands.Cog):
     @quote.command(name="guess", description="Play: who said this?")
     async def guess(self, interaction: discord.Interaction) -> None:
         guild, guild_id, channel_id = interaction.guild, interaction.guild_id, interaction.channel_id
-        wait = GUESS_COOLDOWN_SECONDS - (self._now() - self._last_round.get(channel_id, float("-inf")))
-        if channel_id in self._playing or wait > 0:
+        if self._round_busy(channel_id):
             await interaction.response.send_message(self._t(guild_id, "guess_busy"), ephemeral=True)
             return
         self._playing.add(channel_id)
         try:
             await interaction.response.defer(thinking=True)
-            await self._play(interaction, guild)
+
+            async def send(content: Optional[str] = None, **kwargs: Any) -> Any:
+                if content is None:
+                    return await interaction.followup.send(wait=True, **kwargs)
+                return await interaction.followup.send(content, wait=True, **kwargs)
+
+            await self._play(guild, interaction.channel, send)
         finally:
             self._playing.discard(channel_id)
 
-    async def _play(self, interaction: discord.Interaction, guild: Any) -> None:
+    async def _play(self, guild: Any, channel: Any, send: Any) -> None:
+        """One round in ``channel``; ``send`` posts its messages."""
         guild_id = guild.id
-        opened = await self._open_quotes(interaction)
-        if opened is None:
+        problem, hidden, quotes = await self._open_quotes(guild_id)
+        if problem is not None:
+            await send(self._t(guild_id, problem))
             return
-        hidden, quotes = opened
         if len(quotes) < MIN_GUESS_QUOTES:
-            await interaction.followup.send(self._t(guild_id, "too_few", count=MIN_GUESS_QUOTES))
+            await send(self._t(guild_id, "too_few", count=MIN_GUESS_QUOTES))
             return
         picked = await self._pick(guild, hidden, quotes, text_only=True)
         author = guild.get_member(picked[0].author_id) if picked else None
         suspects = self._suspects(guild, author, hidden, quotes) if author else []
         if len(suspects) < 2:
-            await interaction.followup.send(self._t(guild_id, "empty"))
+            await send(self._t(guild_id, "empty"))
             return
         quote, message = picked
-        self._last_round[interaction.channel_id] = self._now()
+        self._last_round[channel.id] = self._now()
         # A mention in the text could give the author away (or name someone as a hint).
         text = _USER_OR_ROLE_MENTION.sub("@…", message.content)[:GUESS_CHARS]
         embed = discord.Embed(
@@ -396,7 +491,7 @@ class QuotesCog(commands.Cog):
         embed.set_footer(text=self._t(guild_id, "guess_footer", seconds=int(self.guess_seconds)))
         view = GuessView(self, guild_id, quote.author_id, suspects)
         quiet = discord.AllowedMentions.none()
-        sent = await interaction.followup.send(embed=embed, view=view, allowed_mentions=quiet, wait=True)
+        sent = await send(embed=embed, view=view, allowed_mentions=quiet)
         try:
             await asyncio.wait_for(self._closing.wait(), timeout=self.guess_seconds)
         except asyncio.TimeoutError:
@@ -426,7 +521,7 @@ class QuotesCog(commands.Cog):
         except discord.HTTPException:
             self.logger.warning("quotes: could not reveal the answer", exc_info=True)
         if winners:
-            self.bot.dispatch("game_scores_added", guild, interaction.channel, points, "who_said")
+            self.bot.dispatch("game_scores_added", guild, channel, points, "who_said")
 
     @quote.command(name="remove", description="Take a message out of the hall of fame")
     @app_commands.describe(message="Link to the message (or to its hall of fame post)")
