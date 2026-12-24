@@ -44,6 +44,7 @@
         "hidden_host": "あるメンバー",
         "draft_replaced": "同じ主催者の新しい提案に置き換えられたため、このイベントは作成されていません。",
         "draft_limit": "このサーバーには確認待ちのイベント提案がすでに {limit} 件あります。しばらくしてからお試しください。",
+        "ask_move": "{member}さん、{title}を {when} に変更しますか？",
         "ask_going": "{member} さん、{title}に参加登録しますか？",
         "ask_maybe": "{member} さん、{title}を「たぶん」にしますか？",
         "ask_leave": "{member} さん、{title}の名簿から外しますか？",

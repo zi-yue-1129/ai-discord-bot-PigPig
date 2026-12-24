@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import base64
 import itertools
 import random
@@ -91,6 +92,7 @@ class FakeInteraction:
         self.edits: List[dict] = []
         self.followups: List[dict] = []
         self.deferred: Optional[dict] = None
+        self.deleted = 0
         self.response = SimpleNamespace(
             send_message=self._send_message, defer=self._defer, edit_message=self._edit_message,
             is_done=lambda: self.deferred is not None,
@@ -109,8 +111,12 @@ class FakeInteraction:
     async def _followup(self, content: Any = None, **kwargs: Any) -> None:
         self.followups.append({"content": content, **kwargs})
 
-    async def edit_original_response(self, **kwargs: Any) -> None:
+    async def edit_original_response(self, **kwargs: Any) -> Any:
         self.edits.append(kwargs)
+        return self.message or SimpleNamespace(id=next(_MESSAGE_IDS))
+
+    async def delete_original_response(self) -> None:
+        self.deleted += 1
 
     async def original_response(self) -> Any:
         return SimpleNamespace(id=next(_MESSAGE_IDS))
@@ -452,7 +458,7 @@ async def test_creating_an_event_checks_the_time_and_limits(store: EventStore) -
         await EventsCog.create.callback(cog, FakeInteraction(), "開黑", "3600", 0, 15)
     interaction = FakeInteraction()
     await EventsCog.create.callback(cog, interaction, "開黑", "3600", 0, 15)
-    assert interaction.sent[0][0] == "user_limit|limit=5"
+    assert interaction.sent[0][0] == "user_limit|limit=5" and interaction.deferred is None
 
     event = store.upcoming(GUILD_ID, NOW)[0]
     assert event.message_id >= 700 and store.roster(event).going == [1]  # the host goes to their own event
@@ -1625,40 +1631,25 @@ async def test_starting_a_story_forgets_the_rolls_made_before_it(monkeypatch: py
 
 
 @pytest.mark.asyncio
-async def test_an_event_whose_message_cannot_be_found_is_taken_back(store: EventStore) -> None:
+async def test_an_event_whose_message_cannot_be_posted_is_taken_back(store: EventStore) -> None:
     from datetime import datetime
 
     cog = _events_cog(store, FakeChannel())
     cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
-    interaction = FakeInteraction(user_id=1)
-
-    async def posted(**kwargs: Any) -> Any:
-        return SimpleNamespace(message_id=4242)
-
-    interaction.response.send_message = posted
+    interaction = FakeInteraction(user_id=1, message=SimpleNamespace(id=4242))
     await EventsCog.create.callback(cog, interaction, "Valorant 五排", "7200", 0, 15)
     assert store.by_message(4242) is not None
 
     lost = FakeInteraction(user_id=2)
 
-    async def posted_without_id(**kwargs: Any) -> Any:
-        return None
-
-    async def lookup_fails() -> Any:
+    async def edit_fails(**kwargs: Any) -> Any:
         raise discord.HTTPException(SimpleNamespace(status=500, reason="boom"), "boom")
 
-    deleted: list = []
-
-    async def delete_original_response() -> None:
-        deleted.append(True)
-
-    lost.response.send_message = posted_without_id
-    lost.original_response = lookup_fails
-    lost.delete_original_response = delete_original_response
+    lost.edit_original_response = edit_fails
     await EventsCog.create.callback(cog, lost, "Apex", "10800", 0, 15)
     # Its buttons and reminder could never work: the post is removed and the host asked to try again.
     assert [event.title for event in store.upcoming(GUILD_ID, NOW)] == ["Valorant 五排"]
-    assert deleted == [True] and lost.followups[0]["content"] == "post_failed|"
+    assert lost.deleted == 1 and lost.followups == [{"content": "post_failed|", "ephemeral": True}]
 
 
 @pytest.mark.asyncio
@@ -1754,19 +1745,19 @@ async def test_an_announcement_that_cannot_be_removed_loses_its_buttons(store: E
     cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     interaction = FakeInteraction(user_id=2)
 
-    async def posted_without_id(**kwargs: Any) -> Any:
-        return None
-
     async def fails(*args: Any, **kwargs: Any) -> Any:
         raise discord.HTTPException(SimpleNamespace(status=500, reason="boom"), "boom")
 
-    interaction.response.send_message = posted_without_id
-    interaction.original_response = fails
+    def broken(*args: Any) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
     interaction.delete_original_response = fails
-    await EventsCog.create.callback(cog, interaction, "Apex", "10800", 0, 15)
+    store.set_message = broken
+    with pytest.raises(sqlite3.OperationalError):
+        await EventsCog.create.callback(cog, interaction, "Apex", "10800", 0, 15)
 
     assert store.upcoming(GUILD_ID, NOW) == []
-    assert interaction.edits == [{"content": "post_failed|", "embed": None, "view": None}]
+    assert interaction.edits[-1] == {"content": "post_failed|", "embed": None, "view": None}
 
 
 def test_a_refund_gives_back_exactly_the_failed_use_and_only_once() -> None:
@@ -1809,7 +1800,7 @@ async def _settle(condition: Any) -> None:
     for _ in range(200):
         if condition():
             break
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.01)  # some states are reached on a worker thread
     else:
         raise AssertionError("the awaited state was never reached")
 
@@ -1822,21 +1813,22 @@ async def test_a_press_while_the_event_is_still_being_created_keeps_the_buttons_
     cog = _events_cog(store, FakeChannel())
     cog.parse_time = lambda text, guild_id=None: datetime.fromtimestamp(NOW + float(text))
     posted = SimpleNamespace(id=next(_MESSAGE_IDS))
-    lookup_may_finish = asyncio.Event()
+    edit_may_finish = asyncio.Event()
 
-    class SlowLookup(FakeInteraction):
-        async def original_response(self) -> Any:
-            await lookup_may_finish.wait()
+    class SlowEdit(FakeInteraction):
+        async def edit_original_response(self, **kwargs: Any) -> Any:
+            self.edits.append(kwargs)
+            await edit_may_finish.wait()
             return posted
 
-    host = SlowLookup()
+    host = SlowEdit()
     creating = asyncio.create_task(EventsCog.create.callback(cog, host, "開黑", "3600", 0, 15))
-    await _settle(lambda: host.sent)
+    await _settle(lambda: host.edits)
     press = FakeInteraction(user_id=3, message=posted)
     pressing = asyncio.create_task(cog.answer(press, GOING))
     await _settle(lambda: press.deferred is not None)
 
-    lookup_may_finish.set()
+    edit_may_finish.set()
     await asyncio.wait_for(asyncio.gather(creating, pressing), timeout=5)
 
     # The press is answered like any other, which refreshes the message with its buttons still on it.

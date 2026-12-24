@@ -172,10 +172,7 @@ class BirthdayProposalView(discord.ui.View):
         """Ends the proposal unanswered: "birthday_proposal_expired" or "birthday_proposal_replaced"."""
         if not self._finish() or self.message is None:
             return
-        try:
-            await self.message.edit(content=self.cog._t(self.guild_id, key), view=None)
-        except discord.HTTPException:
-            pass
+        await close_late(self.message, self.cog._t(self.guild_id, key))
 
     async def on_timeout(self) -> None:
         # Not answering is not a decline: later proposals are still asked.
@@ -583,13 +580,20 @@ class CommunityCog(commands.Cog):
         Raises:
             discord.HTTPException: The recap could not be posted (so the scheduler retries it).
         """
-        recap = await RecapBuilder(self.bot, self.limits).build(guild, start, end, await self._hidden_members(guild))
+        target = self._channel_for(guild, settings, settings.weekly_channel_id)
+        # A preview shown elsewhere must not use what only the recap channel's readers may see.
+        here_id = None
+        if target is not None and (preview_channel is None or preview_channel.id == target.id):
+            here_id = target.id
+        recap = await RecapBuilder(self.bot, self.limits).build(
+            guild, start, end, await self._hidden_members(guild), here_id
+        )
         if recap is None:
             return None
         if preview_channel is None and recap.total < self.limits.weekly_min_messages:
             self.logger.info(f"community: skipping the weekly recap of guild {guild.id} ({recap.total} messages)")
             return None
-        channel = preview_channel or self._channel_for(guild, settings, settings.weekly_channel_id)
+        channel = preview_channel or target
         if channel is None:
             return None
         title_name = lambda title_id: self.title_name(guild.id, title_id)  # noqa: E731

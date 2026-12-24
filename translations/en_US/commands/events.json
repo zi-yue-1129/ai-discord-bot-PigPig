@@ -44,6 +44,7 @@
         "hidden_host": "a member",
         "draft_replaced": "Replaced by a newer proposal from the same host; this event was not made.",
         "draft_limit": "This server already has {limit} event proposals waiting for confirmation; try again later.",
+        "ask_move": "{member}, move {title} to {when}?",
         "ask_going": "{member}, sign you up for {title}?",
         "ask_maybe": "{member}, mark you as maybe for {title}?",
         "ask_leave": "{member}, take you off {title}?",

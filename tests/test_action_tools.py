@@ -65,7 +65,10 @@ class FakeChannel:
 
     def permissions_for(self, member: Any) -> Any:
         reads = self.readers is None or getattr(member, "id", None) in self.readers
-        return SimpleNamespace(view_channel=reads, read_message_history=reads, manage_threads=False)
+        return SimpleNamespace(
+            view_channel=reads, read_message_history=reads, manage_threads=False, send_messages=reads,
+            use_application_commands=reads,
+        )
 
     async def send(self, content: Any = None, **kwargs: Any) -> FakeMessage:
         if self.fail:
@@ -111,7 +114,10 @@ class FakeInteraction:
     def __init__(self, user_id: int, message: FakeMessage) -> None:
         self.user = SimpleNamespace(id=user_id)
         self.message = message
+        self.channel = message.channel
         self.channel_id = message.channel.id
+        self.guild = message.channel.guild
+        self.guild_id = GUILD_ID
         self.sent: List[tuple] = []
         self.edits: List[dict] = []
         self.deferred = False
@@ -208,18 +214,17 @@ async def test_a_press_while_a_draft_is_turning_into_an_event_keeps_the_buttons_
     posted = world.here.messages[-1]
     edit_may_finish = asyncio.Event()
     host = FakeInteraction(HOST_ID, posted)
-    edited = host._edit
+    edited = host.edit_original_response
 
     async def edit_then_wait(**kwargs: Any) -> None:
         await edited(**kwargs)
         await edit_may_finish.wait()
 
-    host.response.edit_message = edit_then_wait
+    host.edit_original_response = edit_then_wait
 
     class Press(FakeInteraction):
         def __init__(self, user_id: int, message: FakeMessage) -> None:
             super().__init__(user_id, message)
-            self.guild_id = GUILD_ID
             self.followups: List[dict] = []
             self.followup = SimpleNamespace(send=self._followup)
 
@@ -230,7 +235,7 @@ async def test_a_press_while_a_draft_is_turning_into_an_event_keeps_the_buttons_
     for _ in range(200):
         if host.edits:
             break
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.01)  # the opt-out list is read on a worker thread
     else:
         raise AssertionError("the draft was never edited")
     press = Press(3, posted)
@@ -341,7 +346,7 @@ async def test_an_event_in_a_channel_the_member_cannot_read_cannot_be_joined(wor
 def test_event_tools_never_take_another_member(world: SimpleNamespace) -> None:
     tools = _tools(world, EventTools)
 
-    assert set(tools) == {"list_upcoming_events", "create_event", "join_event"}
+    assert set(tools) == {"list_upcoming_events", "create_event", "join_event", "reschedule_event"}
     assert set(tools["create_event"].args) == {"title", "time", "limit", "remind_minutes"}
     assert set(tools["join_event"].args) == {"event_id", "status"}
     assert {tools_factory.tool_group(t) for t in tools.values()} == {"events"}
@@ -890,11 +895,13 @@ async def test_a_failed_confirm_leaves_no_event_behind(world: SimpleNamespace, b
         async def broken_edit(**kwargs: Any) -> None:
             raise discord.HTTPException(SimpleNamespace(status=500, reason="no"), "no")
 
-        press.response.edit_message = broken_edit
+        press.edit_original_response = broken_edit
         error = discord.HTTPException
     with pytest.raises(error):
         await world.events.confirm_draft(press, posted.kwargs["view"])
     assert world.store.upcoming(GUILD_ID, NOW) == [] and world.store.count_upcoming(GUILD_ID, NOW) == 0
+    # The press was already acknowledged, so the message itself says that it failed.
+    assert posted.edits == [{"content": "post_failed|", "embed": None, "view": None}]
 
 
 @pytest.mark.asyncio
@@ -1053,7 +1060,7 @@ async def test_a_cancelled_task_leaves_no_event_or_reserved_place(birthdays: Sim
     async def cancelled(**kwargs: Any) -> None:
         raise asyncio.CancelledError()
 
-    press.response.edit_message = cancelled
+    press.edit_original_response = cancelled
     with pytest.raises(asyncio.CancelledError):
         await world.events.confirm_draft(press, posted.kwargs["view"])
     assert world.store.count_upcoming(GUILD_ID, NOW) == 0 and world.events._drafts == {}

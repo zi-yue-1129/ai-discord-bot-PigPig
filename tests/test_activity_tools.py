@@ -454,6 +454,10 @@ async def test_quiz_bot_permissions_are_checked_before_an_offer(games: GamesCog)
     assert channel.sent == []
 
 
+async def _fixed_pool(guild: Any, music: Any, here_id: int) -> list:
+    return [("a", "A")] * 3
+
+
 @pytest.mark.asyncio
 async def test_song_rounds_still_clamp_to_ten(games: GamesCog, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the song offer cap when the quiz cap increases."""
@@ -462,7 +466,7 @@ async def test_song_rounds_still_clamp_to_ten(games: GamesCog, monkeypatch: pyte
     guild = SimpleNamespace(id=GUILD_ID, voice_client=None)
     music = SimpleNamespace(youtube=object(), queue_manager=SimpleNamespace(is_queue_empty=lambda guild_id: True))
     games.bot.get_cog = lambda name: music if name == "YTMusic" else None
-    monkeypatch.setattr(games, "song_pool", lambda music, guild_id: [("a", "A")] * 3)
+    monkeypatch.setattr(games, "song_pool", _fixed_pool)
     assert await games.offer_game("guess_song", guild, channel, host, rounds=99) is None
     assert channel.sent[-1][1]["view"].options["rounds"] == 10
 
@@ -534,7 +538,7 @@ async def test_start_refuses_a_host_who_left_the_private_thread_meanwhile(games:
     games.bot.get_cog = lambda name: music if name == "YTMusic" else None
     reads: list = []
 
-    def song_pool(music: Any, guild_id: int) -> list:
+    async def song_pool(guild: Any, music: Any, here_id: int) -> list:
         reads.append(1)
         if len(reads) == 2:  # removed from the thread while Start reads the pool
             thread.members = []
@@ -594,17 +598,23 @@ async def test_the_song_pool_is_read_off_the_event_loop(games: GamesCog, monkeyp
     games.bot.get_cog = lambda name: music if name == "YTMusic" else None
     seen: list = []
 
-    def song_pool(music: Any, guild_id: int) -> list:
+    def plays_with_places(*args: Any) -> list:
         seen.append(threading.current_thread() is not loop_thread)
-        return [("a", "A"), ("b", "B"), ("c", "C")]
+        return []
 
-    monkeypatch.setattr(games, "song_pool", song_pool)
+    def read_optouts(guild_id: int) -> set:
+        seen.append(threading.current_thread() is not loop_thread)
+        return set()
+
+    music._taste_store = SimpleNamespace(plays_with_places=plays_with_places)
+    monkeypatch.setattr(games.store, "read_optouts", read_optouts)
     channel = FakeChannel()
     host = _member(HOST_ID, voice=SimpleNamespace(channel=SimpleNamespace(id=1, mention="#voice")))
-    tool = _tool(GameTools, _runtime({"GamesCog": games}, channel, {HOST_ID: host}))
+    guild = SimpleNamespace(id=GUILD_ID, get_member=lambda user_id: host, voice_client=None, get_channel={}.get)
+    tool = _tool(GameTools, _runtime({"GamesCog": games}, channel, {HOST_ID: host}, guild))
 
-    assert (await tool.coroutine(game="guess_song")).startswith("Posted a Start button")
-    assert seen == [True]
+    assert "song_not_enough|" in await tool.coroutine(game="guess_song")
+    assert seen == [True, True]
 
 
 @pytest.mark.asyncio
@@ -630,7 +640,7 @@ async def test_round_three_offer_regressions(games: GamesCog, monkeypatch: pytes
     games.bot.get_cog = lambda name: music if name == "YTMusic" else None
     reads: list = []
 
-    def song_pool(music: Any, guild_id: int) -> list:
+    async def song_pool(guild: Any, music: Any, here_id: int) -> list:
         reads.append(threading.current_thread())
         if len(reads) == 2:  # the read for Start
             channel.muted.add(HOST_ID)
@@ -650,7 +660,7 @@ async def test_slash_guess_song_waiting_on_its_pool_when_the_cog_unloads_starts_
     music = SimpleNamespace(youtube=object(), queue_manager=SimpleNamespace(is_queue_empty=lambda guild_id: True))
     games.bot.get_cog = lambda name: music if name == "YTMusic" else None
 
-    def song_pool(music: Any, guild_id: int) -> list:
+    async def song_pool(guild: Any, music: Any, here_id: int) -> list:
         games._unloaded = True  # cog_unload ran while this was read
         return [("a", "A"), ("b", "B"), ("c", "C")]
 
