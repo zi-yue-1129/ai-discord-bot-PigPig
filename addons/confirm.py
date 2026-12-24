@@ -110,10 +110,7 @@ class ConfirmView(discord.ui.View):
     async def _close(self, key: str) -> None:
         if not self._finish() or self.message is None:
             return
-        try:
-            await self.message.edit(content=self.text(key), view=None, **self.closing)
-        except discord.HTTPException:
-            pass
+        await close_late(self.message, self.text(key), **self.closing)
 
     async def on_timeout(self) -> None:
         await self._close("ask_expired")
@@ -210,17 +207,23 @@ async def ask_member(
 
 
 async def close_late(message: Any, content: str, **closing: Any) -> None:
-    """Turns a question that was answered or replaced before its message existed into ``content``.
+    """Turns a question whose buttons no longer do anything (expired, replaced, or answered before
+    its message existed) into ``content``; ``closing`` fields go to the edit as well.
 
-    Tried twice; if both edits fail the message is deleted, so dead buttons never stay up.
+    Tried twice; if both edits fail the message is deleted, so dead buttons never stay up. A message
+    that is already gone needs nothing.
     """
     for _ in range(2):
         try:
             await message.edit(content=content, view=None, **closing)
             return
+        except discord.NotFound:
+            return
         except discord.HTTPException:
             continue
     try:
         await message.delete()
+    except discord.NotFound:
+        pass
     except discord.HTTPException:
-        _logger.warning("could not close or delete a replaced question", exc_info=True)
+        _logger.warning("could not close or delete an old question", exc_info=True)

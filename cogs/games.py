@@ -3,7 +3,7 @@
 Each quiz question is written by the model from one randomly picked memory, and the answer is
 shown with where it came from (channel, day and a link to the original messages). In the word
 chain, players continue each other's words and the bot steps in when nobody does. Guess the song
-plays short clips of songs this server listened to. Points go to
+plays short clips of songs this server listened to (only ones everyone could hear). Points go to
 the shared game leaderboard (``/leaderboard top kind:Game points``).
 """
 
@@ -732,10 +732,35 @@ class GamesCog(QuizGameMixin, commands.Cog):
                 pass
         return True
 
-    def song_pool(self, music: Any, guild_id: int) -> List[tuple]:
-        """``(video_id, title)`` of the server's most played songs, shuffled."""
-        rows = music._taste_store.top_played(guild_id, 0, float("inf"), SONG_POOL_SIZE)
-        pool = [(video_id, title) for video_id, title, *_ in rows if video_id and title]
+    async def public_songs(self, guild: Any, music: Any, here_id: int) -> Optional[List[tuple]]:
+        """``(video_id, title)`` of the songs a game in channel ``here_id`` may use, most played first.
+
+        The rule of the popular songs chart: a play counts only when everyone could have heard it
+        in its voice channel and everyone can read its text channel (or it is ``here_id``, whose
+        readers see the game anyway), and not when a hidden member asked for it. Plays logged
+        without their channels do not count. None when the play log or the opt-out list cannot be
+        read.
+        """
+        # Imported here: the AI tools package loads much more than the games need.
+        from llm.tools.activity_tools import rank_public_plays
+
+        try:
+            rows = await asyncio.to_thread(music._taste_store.plays_with_places, guild.id, 0, float("inf"))
+        except Exception:
+            self.logger.error("games: could not read the play log", exc_info=True)
+            return None
+        # Read last, so someone who just hid is left out; the channels are checked after it, without awaiting.
+        hidden = await asyncio.to_thread(self._hidden_ids, guild)
+        if hidden is None:
+            return None
+        return [(video_id, title) for video_id, title, *_ in rank_public_plays(rows, guild, hidden, here_id, len(rows))]
+
+    async def song_pool(self, guild: Any, music: Any, here_id: int) -> Optional[List[tuple]]:
+        """The most played of ``public_songs``, shuffled (None when they cannot be read)."""
+        songs = await self.public_songs(guild, music, here_id)
+        if songs is None:
+            return None
+        pool = [(video_id, title) for video_id, title in songs if video_id and title][:SONG_POOL_SIZE]
         random.shuffle(pool)
         return pool
 
@@ -814,12 +839,18 @@ class GamesCog(QuizGameMixin, commands.Cog):
 
     def song_answer_embed(
         self, guild_id: int, number: int, total: int, song: dict, guess_round: "GuessRound", scoreboard: QuizScoreboard,
-        *, interrupted: bool = False,
+        *, interrupted: bool = False, named: bool = True,
     ) -> discord.Embed:
+        """The result of a round; with ``named`` False the song is not identified."""
+        if not named:
+            song = {}
         name = song_guess.answer_name(song.get("title") or "")
         embed = discord.Embed(
             title=self._t(guild_id, "song_round_title", number=number, total=total),
-            description=self._t(guild_id, "song_answer", title=name[:200], url=song.get("url") or ""),
+            description=(
+                self._t(guild_id, "song_answer", title=name[:200], url=song.get("url") or "")
+                if named else self._t(guild_id, "song_withheld")
+            ),
         )
         if interrupted:
             result = self._t(guild_id, "round_stopped")
@@ -849,15 +880,22 @@ class GamesCog(QuizGameMixin, commands.Cog):
 
     async def run_song_game(
         self, channel: Any, guild: discord.Guild, voice_client: Any, music: Any, pool: List[tuple], rounds: int, user: Any,
-        *, session: Optional[QuizSession] = None, replay: Optional[QuizAgainView] = None,
+        *, session: Optional[QuizSession] = None, replay: Optional[QuizAgainView] = None, here_id: Optional[int] = None,
     ) -> QuizScoreboard:
-        """Plays up to ``rounds`` clips from ``pool`` (until stopped) and records the points."""
+        """Plays up to ``rounds`` clips from ``pool`` (until stopped) and records the points.
+
+        ``here_id`` is the channel the game was started in (``channel`` may be its thread). Each
+        song is checked against ``public_songs`` again before its clip and before its answer:
+        permissions and opt-outs can change during a game.
+        """
         scoreboard = QuizScoreboard()
         quiet = discord.AllowedMentions.none()
         context = PlaybackContext(guild=guild, channel=channel, user=user)
         stop = session.stopped if session is not None else None
+        here_id = channel.id if here_id is None else here_id
         number = 0
         skipped = 0
+        withheld = 0
         for video_id, _ in pool[: rounds * 2]:  # a few songs may not be playable any more
             if number >= rounds or (stop is not None and stop.is_set()):
                 break
@@ -867,6 +905,14 @@ class GamesCog(QuizGameMixin, commands.Cog):
             song = await self._song_for_round(music, guild.id, f"https://www.youtube.com/watch?v={video_id}", context)
             if not song:
                 skipped += 1
+                continue
+            allowed = await self.public_songs(guild, music, here_id)
+            if allowed is None or video_id not in {allowed_id for allowed_id, _ in allowed}:
+                await self._drop_downloaded_clip(music, guild.id, song)
+                if allowed is None:
+                    await channel.send(self._t(guild.id, "song_unchecked"), allowed_mentions=quiet)
+                    break
+                withheld += 1
                 continue
             number += 1
             view = StopView(self, guild.id, session) if session is not None else None
@@ -890,8 +936,12 @@ class GamesCog(QuizGameMixin, commands.Cog):
             if guess_round.winner is not None:
                 user_id, elapsed = guess_round.winner
                 scoreboard.add({user_id: song_guess.points_for(elapsed)})
+            allowed = await self.public_songs(guild, music, here_id)
+            named = allowed is not None and video_id in {allowed_id for allowed_id, _ in allowed}
             await channel.send(
-                embed=self.song_answer_embed(guild.id, number, rounds, song, guess_round, scoreboard, interrupted=interrupted),
+                embed=self.song_answer_embed(
+                    guild.id, number, rounds, song, guess_round, scoreboard, interrupted=interrupted, named=named,
+                ),
                 allowed_mentions=quiet,
             )
             if stop is not None and stop.is_set():
@@ -901,6 +951,8 @@ class GamesCog(QuizGameMixin, commands.Cog):
         if not number and skipped:
             self.logger.warning("games: guess the song could not load any of %d songs", skipped)
             await channel.send(self._t(guild.id, "song_no_clips"), allowed_mentions=quiet)
+        elif not number and withheld:
+            await channel.send(self._t(guild.id, "song_not_enough", count=MIN_SONGS), allowed_mentions=quiet)
         self.record_scores(guild, channel, "guess_song", scoreboard.totals)
         stopped_by = session.stopped_by if session is not None else None
         description = self.standings_text(scoreboard) or self._t(guild.id, "final_none")
@@ -956,13 +1008,15 @@ class GamesCog(QuizGameMixin, commands.Cog):
     async def _song_problem(self, guild: Any, channel: Any, host: Any) -> Tuple[Optional[str], list]:
         """Why guess the song cannot start (the text to tell the host), or None, and the song pool.
 
-        The pool is read on a worker thread, then everything is checked again: another game or
+        The play log is read on a worker thread, then everything is checked again: another game or
         music may have started meanwhile.
         """
         problem = self._song_check(guild, channel, host, None)
         if problem is not None:
             return problem, []
-        pool = await asyncio.to_thread(self.song_pool, self.bot.get_cog("YTMusic"), guild.id)
+        pool = await self.song_pool(guild, self.bot.get_cog("YTMusic"), channel.id)
+        if pool is None:
+            return self._t(guild.id, "song_unchecked"), []
         problem = self._song_check(guild, channel, host, pool)
         return problem, pool if problem is None else []
 
@@ -1013,6 +1067,7 @@ class GamesCog(QuizGameMixin, commands.Cog):
                 await voice_client.move_to(voice.channel)
             await self.run_song_game(
                 playing, guild, voice_client, music, pool, min(rounds, len(pool)), host, session=session, replay=replay,
+                here_id=channel.id,
             )
         except discord.Forbidden:
             self.logger.exception("Discord refused a guess the song operation", exc_info=True)

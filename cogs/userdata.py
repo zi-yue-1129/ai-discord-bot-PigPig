@@ -990,7 +990,7 @@ class UserDataCog(commands.Cog):
 
     @knowledge_group.command(
         name="save",
-        description="Save or update shared knowledge for this server or channel"
+        description="Save or update shared knowledge for this server or channel", extras={"restriction": "needs permission administrator"}
     )
     @app_commands.describe(
         scope="Save knowledge for 'guild' (entire server) or 'channel' (this specific channel)",
@@ -1042,7 +1042,7 @@ class UserDataCog(commands.Cog):
 
     @knowledge_group.command(
         name="clear",
-        description="Clear the shared knowledge for this server or channel"
+        description="Clear the shared knowledge for this server or channel", extras={"restriction": "needs permission administrator"}
     )
     @app_commands.describe(
         scope="Clear knowledge for 'guild' (entire server) or 'channel' (this specific channel)"

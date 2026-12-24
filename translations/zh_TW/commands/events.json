@@ -44,6 +44,7 @@
         "hidden_host": "一位成員",
         "draft_replaced": "已被同一位發起人的新提議取代，這個活動沒有建立。",
         "draft_limit": "這個伺服器已經有 {limit} 個等待確認的活動提議了，請稍後再試。",
+        "ask_move": "{member}，要把{title}改到 {when} 嗎？",
         "ask_going": "{member}，要幫你報名參加{title}嗎？",
         "ask_maybe": "{member}，要把你在{title}標記為「也許」嗎？",
         "ask_leave": "{member}，要把你從{title}的名單移除嗎？",

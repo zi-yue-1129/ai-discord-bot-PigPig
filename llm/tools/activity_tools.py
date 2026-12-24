@@ -209,6 +209,38 @@ class PlayingTools:
         ]
 
 
+def public_plays(rows: list, guild: Any, hidden: set, here_id: Any) -> list:
+    """The rows of plays everyone could hear, without hidden members' requests.
+
+    Args:
+        rows: ``TasteStore.plays_with_places`` rows.
+        guild: The guild they were played in.
+        hidden: Members whose requests are not counted.
+        here_id: The text channel the answer is read in (it need not be public), or None.
+    """
+    lookup = getattr(guild, "get_channel_or_thread", None) or guild.get_channel
+    places: Dict[int, bool] = {}
+
+    def public(channel_id: Any) -> bool:
+        # Songs logged before the channels were recorded have none and are left out.
+        if channel_id is None:
+            return False
+        if channel_id not in places:
+            places[channel_id] = heard_by_everyone(lookup(int(channel_id)))
+        return places[channel_id]
+
+    found = []
+    for row in rows:
+        _, _, requester_id, _, text_id, voice_id = row
+        # Songs played in a voice channel not everyone can join, or shown in a text channel not
+        # everyone can read (or either one NSFW), are left out.
+        if requester_id is not None and int(requester_id) in hidden:
+            continue
+        if public(voice_id) and ((text_id is not None and text_id == here_id) or public(text_id)):
+            found.append(row)
+    return found
+
+
 def rank_public_plays(rows: list, guild: Any, hidden: set, here_id: Any, limit: int) -> list:
     """The most played songs among those everyone could hear, without hidden members' requests.
 
@@ -222,25 +254,8 @@ def rank_public_plays(rows: list, guild: Any, hidden: set, here_id: Any, limit: 
     Returns:
         ``(video_id, title, plays, skips)``, most played first.
     """
-    lookup = getattr(guild, "get_channel_or_thread", None) or guild.get_channel
-    places: Dict[int, bool] = {}
-
-    def public(channel_id: Any) -> bool:
-        # Songs logged before the channels were recorded have none and are left out.
-        if channel_id is None:
-            return False
-        if channel_id not in places:
-            places[channel_id] = heard_by_everyone(lookup(int(channel_id)))
-        return places[channel_id]
-
     counts: Dict[str, List[Any]] = {}
-    for video_id, title, requester_id, skipped, text_id, voice_id in rows:
-        # Songs played in a voice channel not everyone can join, or shown in a text channel not
-        # everyone can read (or either one NSFW), are left out.
-        if requester_id is not None and int(requester_id) in hidden:
-            continue
-        if not (public(voice_id) and (text_id == here_id or public(text_id))):
-            continue
+    for video_id, title, _, skipped, _, _ in public_plays(rows, guild, hidden, here_id):
         entry = counts.setdefault(video_id, [title, 0, 0])
         entry[1] += 1
         entry[2] += int(skipped or 0)
