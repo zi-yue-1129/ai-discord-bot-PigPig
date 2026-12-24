@@ -581,7 +581,7 @@ async def test_the_daily_recap_is_posted_once_on_a_new_day(monkeypatch: pytest.M
     )
 
     day = ["2026-10-25"]
-    cog._today = lambda: day[0]
+    cog._today = lambda guild_id: day[0]
     await cog.maybe_post_daily_recap(message)  # first day the story is seen: nothing to recap
     assert channel.sent == []
 
@@ -827,7 +827,7 @@ async def test_no_daily_recap_where_members_cannot_read_the_history(monkeypatch:
         guild=SimpleNamespace(id=GUILD_ID, default_role=SimpleNamespace(id=GUILD_ID)), channel=channel, author=SimpleNamespace(id=5)
     )
     cog.recap_store.set_active_day(500, "2026-10-25")
-    cog._today = lambda: "2026-10-26"
+    cog._today = lambda guild_id: "2026-10-26"
 
     await cog.maybe_post_daily_recap(message)
 
@@ -965,7 +965,7 @@ async def test_a_role_restricted_story_channel_gets_no_public_daily_recap(monkey
     channel.viewer_ids = {1, 5, 6}  # @everyone cannot see it; the Players role can, with history
     message = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID), channel=channel, author=SimpleNamespace(id=5))
     cog.recap_store.set_active_day(500, "2026-10-25")
-    cog._today = lambda: "2026-10-26"
+    cog._today = lambda guild_id: "2026-10-26"
 
     await cog.maybe_post_daily_recap(message)
 
@@ -1165,7 +1165,7 @@ async def test_a_permission_change_during_the_recap_keeps_it_private(monkeypatch
     channel_holder[0] = daily
     message = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID), channel=daily, author=SimpleNamespace(id=5))
     cog.recap_store.set_active_day(500, "2026-10-25")
-    cog._today = lambda: "2026-10-26"
+    cog._today = lambda guild_id: "2026-10-26"
     await cog.maybe_post_daily_recap(message)
     assert daily.sent == []
 
@@ -1888,3 +1888,32 @@ def test_language_manager_cog_loads_before_the_cogs_that_read_it() -> None:
     order = cog_load_order(["wheel.py", "events.py", "language_manager.py", "userdata.py"])
     assert order[0] == "language_manager.py"
     assert order[1:] == ["events.py", "userdata.py", "wheel.py"]
+
+
+@pytest.mark.asyncio
+async def test_story_recap_day_uses_the_guild_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Daily story recaps use the server calendar rather than the host date."""
+    from datetime import date, datetime, timezone, tzinfo
+
+    instant = datetime(2026, 10, 25, 17, tzinfo=timezone.utc)
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> date:
+            """Simulate a host on the UTC calendar."""
+            return instant.date()
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            """Return the instant in the requested zone."""
+            return instant.astimezone(tz)
+
+    cog = _story_cog(_instance())
+    # Collection can re-import modules; patch the globals used by this cog.
+    monkeypatch.setitem(cog._today.__func__.__globals__, "date", FixedDate)
+    monkeypatch.setitem(cog._today.__func__.__globals__, "datetime", FixedDatetime)
+    channel = FakeChannel()
+    message = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID), channel=channel, author=SimpleNamespace(id=5))
+    await cog.maybe_post_daily_recap(message)
+    assert cog.recap_store.last_active_day(channel.id) == "2026-10-26"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List
@@ -206,3 +206,36 @@ async def test_two_events_at_the_same_time_are_both_announced_once(cog: Any, mon
     await cog.notify_upcoming.coro(cog)
     assert sent == ["Math", "Lab"]
     assert len(reads) == 1  # an unchanged file is not parsed every minute
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("zone,hour", [(None, 17), ("UTC", 9)])
+async def test_schedule_notices_use_the_guild_clock(
+    cog: Any, monkeypatch: pytest.MonkeyPatch, zone: str | None, hour: int
+) -> None:
+    """An event at a wall-clock hour uses the guild setting or Asia/Taipei."""
+    import cogs.schedule as schedule_module
+
+    class Monday(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            """Return the same instant in whatever zone the caller selects."""
+            return datetime(2026, 10, 26, 8, 50, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(schedule_module, "datetime", Monday)
+    community = SimpleNamespace(store=SimpleNamespace(read_settings=lambda guild_id: SimpleNamespace(timezone=zone)))
+    cog.bot.get_cog = lambda name: community if name == "CommunityCog" else None
+    cog.bot.get_channel = lambda channel_id: SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID))
+    await cog._core_upload_schedule(1, 5, f"monday:\n  - {{time: '{hour:02d}:00-{hour:02d}:30', description: Math}}\n".encode())
+    data = cog._load_user_schedule(1)
+    data["notify"] = {"enabled": True, "minutes_before": 10}
+    cog._save_user_schedule(1, data)
+    sent: list[str] = []
+
+    async def record(user_id: int, channel_id: int, time_range: str, description: str, lead: int) -> None:
+        """Record the notice without contacting Discord."""
+        sent.append(description)
+
+    cog._send_event_notice = record
+    await cog.notify_upcoming.coro(cog)
+    assert sent == ["Math"]

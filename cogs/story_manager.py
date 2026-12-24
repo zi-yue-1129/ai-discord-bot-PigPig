@@ -2,7 +2,7 @@ import asyncio
 import re
 import base64
 import io
-from datetime import date
+from datetime import datetime
 
 import discord
 from discord.ext import commands
@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from llm.game_writer import QuotaExhausted
 from llm.story_recap_writer import write_recap
+from .community_lib.dates import configured_timezone
 from .story import dice
 from .story.manager import StoryManager
 from .story.recap_store import RecapStore
@@ -57,7 +58,6 @@ class StoryManagerCog(commands.Cog, name="StoryManagerCog"):
         self._recap_locks: Dict[int, asyncio.Lock] = {}
         # One story turn at a time per channel: a burst of messages is answered in order, not all at once.
         self._turn_locks: Dict[int, asyncio.Lock] = {}
-        self._today = lambda: date.today().isoformat()
         self.logger.info("StoryManagerCog (UI版本) 已初始化")
 
     def _t(self, guild_id: Optional[int], *path: str, **kwargs: Any) -> str:
@@ -295,6 +295,10 @@ class StoryManagerCog(commands.Cog, name="StoryManagerCog"):
             embed=self._recap_embed(guild_id, text), ephemeral=private, allowed_mentions=discord.AllowedMentions.none()
         )
 
+    def _today(self, guild_id: int) -> str:
+        """Return the current date on the guild's calendar."""
+        return datetime.now(configured_timezone(self.bot, guild_id)).date().isoformat()
+
     async def maybe_post_daily_recap(self, message: discord.Message) -> None:
         """Before the first story message of a new day, posts a recap of the day the story last moved on."""
         guild_id, channel_id = message.guild.id, message.channel.id
@@ -303,7 +307,7 @@ class StoryManagerCog(commands.Cog, name="StoryManagerCog"):
             return
         lock = self._recap_locks.setdefault(channel_id, asyncio.Lock())
         async with lock:
-            today = self._today()
+            today = self._today(guild_id)
             last_day = self.recap_store.last_active_day(channel_id)
             if last_day == today:
                 return

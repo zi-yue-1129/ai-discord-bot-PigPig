@@ -284,8 +284,8 @@ class UserMemoryTools:
         async def clear_user_memory(user_id: int) -> str:
             """Asks the user to confirm that all personal memory and preferences about them are cleared.
 
-            Use this tool when the user **explicitly asks** you to forget everything
-            about them or clear their memory/preferences.
+            Use this tool when the user **explicitly asks** to clear their personal memory.
+            Community records and activity counts are retained.
 
             Args:
                 user_id: The Discord user's ID.

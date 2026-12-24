@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 import httpx
 
 from addons.logging import get_logger
+from cogs.community_lib.dates import configured_timezone
 
 log = get_logger(server_id="Bot", source=__name__)
 
@@ -212,7 +213,7 @@ def create_backup(
         data_dir: Where the databases live.
         extra_databases: Configured database paths that may be outside ``data_dir``.
         qdrant: The collection to snapshot, or None to skip it.
-        now: Name of the backup; only tests pass it.
+        now: Time to use for the backup name, in the owner time zone.
         client: HTTP client for Qdrant; only tests pass it.
 
     Returns:
@@ -237,7 +238,7 @@ def create_backup(
     if free < needed * 1.1:
         raise OSError(f"Not enough space for a backup: {needed} bytes needed, {free} free")
 
-    name = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    name = (now or datetime.now(configured_timezone())).strftime("%Y%m%d_%H%M%S")
     expected = {_backup_name(Path(path)) for path in extra_databases if path}
     inventory_errors = []
     for backup in previous:

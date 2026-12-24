@@ -30,7 +30,7 @@ import time
 import dateparser
 
 from typing import Any, Dict, Optional
-from .community_lib.dates import parse_timezone
+from .community_lib.dates import configured_timezone
 from .language_manager import LanguageManager
 from .remind_lib.timewords import parse_time_words
 from .remind_lib.store import REPEAT_CHOICES, Reminder, ReminderStore, next_occurrence
@@ -537,19 +537,10 @@ class ReminderCog(commands.Cog):
         except OverflowError:
             return None
 
-    def guild_zone(self, guild_id: Any) -> Optional[tzinfo]:
-        """The server's time zone (/community timezone), else the owner's default; None for the host's."""
-        community = self.bot.get_cog("CommunityCog") if hasattr(self.bot, "get_cog") else None
-        name = None
-        if community is not None:
-            try:
-                # Read-only: asking what time it is must not create the community database.
-                name = community.store.read_settings(int(guild_id)).timezone
-            except (sqlite3.Error, TypeError, ValueError):
-                name = None
-        config = getattr(base_config, "community", None)
-        default = config.get("default_timezone") if isinstance(config, dict) else None
-        return parse_timezone(name) or parse_timezone(str(default or ""))
+    def guild_zone(self, guild_id: Any) -> tzinfo:
+        """Return the guild time zone, owner default, or Asia/Taipei."""
+        config = getattr(base_config, "community", {}) or {}
+        return configured_timezone(self.bot, guild_id, str(config.get("default_timezone") or ""))
 
     def parse_time(self, time_str: str, guild_id: Any = None) -> Optional[datetime]:
         """Reads when ``time_str`` means, on the clock of the server ``guild_id``.
@@ -557,7 +548,7 @@ class ReminderCog(commands.Cog):
         Chinese and Japanese times are read first, then "N units", then dateparser.
 
         Returns:
-            The moment (aware when a time zone is set or written, else host local time), or None
+            The aware moment in the applicable time zone, or None
             when it cannot be read.
         """
         time_str = str(time_str or "").strip()
@@ -568,7 +559,7 @@ class ReminderCog(commands.Cog):
         now = datetime.fromtimestamp(timestamp, zone).replace(tzinfo=None)
 
         def at(wall: datetime) -> datetime:
-            return wall.replace(tzinfo=zone) if zone and wall.tzinfo is None else wall
+            return wall.replace(tzinfo=zone) if wall.tzinfo is None else wall
 
         words = parse_time_words(time_str, now)
         if words is None:

@@ -105,6 +105,22 @@ def create_tables(conn: sqlite3.Connection) -> None:
     cursor.execute("DROP TABLE IF EXISTS guild_weekly_terms")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_channel_weekly_terms_week ON channel_weekly_terms (week_start)")
 
+    # Timestamped channel counts support arbitrary recap intervals, including midweek send times.
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS channel_timed_terms (
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            kind TEXT NOT NULL,
+            term TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, created_at, kind, channel_id, term)
+        );
+        """
+    )
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_channel_timed_terms_time ON channel_timed_terms (created_at)")
+
     # Each member's words and emojis, per channel, counted only for messages sent while the
     # channel was readable by everyone. user_stats.top_words cannot say that (it has no
     # channel and no history of permissions), so profiles and word clouds use this instead.

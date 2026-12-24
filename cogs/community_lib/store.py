@@ -168,7 +168,7 @@ class GuildSettings:
     Attributes:
         guild_id: The guild.
         announce_channel_id: Default channel for announcements (welcome, birthdays, recaps).
-        timezone: IANA time zone name for daily jobs; None uses the bot's default.
+        timezone: IANA zone for the guild clock; None uses the owner default (Asia/Taipei unless configured).
         welcome_enabled: Whether new members are welcomed.
         welcome_channel_id: Where welcomes go; None means the announcement channel.
         welcome_note: What the admin wants every welcome to point out (rules channel etc.).

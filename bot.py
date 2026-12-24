@@ -228,7 +228,7 @@ class PigPig(commands.Bot):
 
         # Statistics Subsystem
         from dashboard.services.stats_collector import StatsCollector
-        self.stats_collector = StatsCollector()
+        self.stats_collector = StatsCollector(bot=self)
 
         # Memory subsystem (instantiate only when enabled)
         if getattr(memory_config, "enabled", True):

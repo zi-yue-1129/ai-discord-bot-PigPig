@@ -153,13 +153,13 @@ class RecapBuilder:
             return None
         gid = str(guild.id)
         since, until = start.timestamp(), end.timestamp()
-        recap = Recap(week=week_start(start), start=start, end=end)
+        recap = Recap(week=week_start(end), start=start, end=end)
 
         per_user = await collector.message_counts_by_user(gid, since, until)
         # What hidden members wrote is not counted either: the total would give them away.
         recap.total = _total_without(per_user, hidden)
         recap.previous_total = _total_without(
-            await collector.message_counts_by_user(gid, since - 7 * 86400, until - 7 * 86400), hidden
+            await collector.message_counts_by_user(gid, (start - timedelta(days=7)).timestamp(), since), hidden
         )
         recap.talkers = _visible(guild, per_user, hidden, TOP_TALKERS)
         # The per-channel counts leave hidden members out as well, or total and channels would differ by them.
@@ -180,9 +180,9 @@ class RecapBuilder:
         if storage is not None:
             # Only what was said where everyone can read it goes into a public post.
             public = public_channel_ids(guild)
-            recap.emojis = await storage.get_weekly_terms(gid, recap.week, "emoji", TOP_EMOJIS, public)
+            recap.emojis = await storage.get_terms_in_range(gid, since, until, "emoji", TOP_EMOJIS, public)
             # Words counted before the length cap existed are skipped here too.
-            words = await storage.get_weekly_terms(gid, recap.week, "word", TOP_WORDS * 4, public)
+            words = await storage.get_terms_in_range(gid, since, until, "word", TOP_WORDS * 4, public)
             recap.words = [(w, n) for w, n in words if len(w) <= MAX_WORD_CHARS][:TOP_WORDS]
             funny = _visible(guild, await storage.reactions_by_author(gid, since, until), hidden, 1)
             if funny:

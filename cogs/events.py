@@ -29,6 +29,7 @@ from function import func
 from addons.confirm import ConfirmView, ask, close_late
 from addons.visibility import audience_can_read, can_post, can_read, current_member, is_public
 
+from .community_lib.dates import configured_timezone
 from .community_lib.store import CommunityStore
 from .events_lib.store import CANCELLED, GOING, MAYBE, NATIVE_PENDING, NATIVE_REMOVED, OPEN, Event, EventStore, Roster
 from .language_manager import LanguageManager
@@ -688,10 +689,15 @@ class EventsCog(commands.Cog):
         reminders = self.bot.get_cog("ReminderCog") if hasattr(self.bot, "get_cog") else None
         if reminders is not None and hasattr(reminders, "parse_time"):
             return reminders.parse_time(text, guild_id)
+        zone = configured_timezone(self.bot, guild_id)
+        now = datetime.fromtimestamp(self._now(), zone).replace(tzinfo=None)
         try:
-            return dateparser.parse(text, settings={"PREFER_DATES_FROM": "future", "RETURN_AS_TIMEZONE_AWARE": False})
-        except Exception:
+            parsed = dateparser.parse(text, settings={"PREFER_DATES_FROM": "future", "RELATIVE_BASE": now})
+        except (ValueError, OverflowError):
             return None
+        if parsed is not None and parsed.tzinfo is None:
+            return parsed.replace(tzinfo=zone)
+        return parsed
 
     def check_start(self, guild_id: int, creator_id: int, starts_at: float) -> Optional[str]:
         """Why an event of ``creator_id`` starting at ``starts_at`` cannot be made now (a response
@@ -1095,7 +1101,7 @@ class EventsCog(commands.Cog):
             await self._remind(event, now)
 
     async def _remind(self, event: Event, now: float) -> None:
-        """Mentions everyone going; marks the event reminded only once every message was sent.
+        """Reminds visible attendees; marks the event reminded once the messages were sent.
 
         Each message records whom it mentioned, so a retry after a failure (or a restart) mentions
         only the people still waiting for their reminder, even if someone left and joined again.
@@ -1122,7 +1128,20 @@ class EventsCog(commands.Cog):
                 (self._t(event.guild_id, key, title=title, when=when) for title in (event.title, self._shown_title(event, None))),
                 key=len,
             )
+            sent = False
             for users in mention_groups(longest, going):
+                # Recheck before each send, including after awaiting an earlier chunk.
+                try:
+                    hidden = self.hidden_ids(event.guild_id)
+                except Exception:
+                    # The event can still be announced without identifying attendees.
+                    self.logger.error("events: could not read reminder opt-outs", exc_info=True)
+                    hidden = None
+                if hidden is None:
+                    self.logger.error("events: opt-outs unavailable for guild %s; suppressing reminder mentions", event.guild_id)
+                users = [] if hidden is None else [user for user in users if user not in hidden]
+                if not users and sent:
+                    continue
                 prefix = self._t(event.guild_id, key, title=self._shown_title(event, channel), when=when)
                 mentions = discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(u) for u in users])
                 # Recorded before sending and taken back on failure: a crash in between can at worst
@@ -1130,6 +1149,7 @@ class EventsCog(commands.Cog):
                 self.store.mark_users_reminded(event.id, users)
                 try:
                     await channel.send(mention_chunks(prefix, users)[0], allowed_mentions=mentions)
+                    sent = True
                 except _DISCORD_ERRORS:
                     self.store.unmark_users_reminded(event.id, users)
                     self.logger.warning(f"events: reminder for event {event.id} failed", exc_info=True)

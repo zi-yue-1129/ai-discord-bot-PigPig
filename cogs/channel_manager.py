@@ -551,9 +551,10 @@ class ChannelManager(commands.Cog):
         storage = getattr(stats_cog, "stats_storage", None)
         if storage is not None:
             from cogs.memory.db.stats_storage import week_start
+            from cogs.community_lib.dates import configured_timezone
 
             try:
-                terms = await storage.get_weekly_terms(str(guild.id), week_start(datetime.now()), "emoji", FAVOURITE_REACTIONS)
+                terms = await storage.get_weekly_terms(str(guild.id), week_start(datetime.now(configured_timezone(self.bot, guild.id))), "emoji", FAVOURITE_REACTIONS)
             except Exception:
                 log.warning(f"Could not look up favourite emojis in guild {guild.id}", exc_info=True)
                 terms = []

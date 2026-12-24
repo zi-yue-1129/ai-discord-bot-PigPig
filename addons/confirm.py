@@ -23,7 +23,7 @@ _DETAILS_CHARS = 1500
 
 # Used by ``ask_member`` when the language manager is not loaded.
 _MEMBER_FALLBACK = {
-    "clear_memory": "{member}, this will permanently erase everything I remember about you. Continue?",
+    "clear_memory": "{member}, this will permanently clear your personal memory (preferences, background, and personal word and emoji counts). Community records and activity counts will be kept. Continue?",
     "update_guild": "{member}, add this to the knowledge of the whole server?",
     "update_channel": "{member}, add this to the knowledge of this channel?",
     "clear_guild": "{member}, erase all the knowledge of the whole server? This cannot be undone.",

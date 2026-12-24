@@ -91,3 +91,30 @@ def test_lengths_and_written_offsets_ignore_the_zone() -> None:
 
 def test_next_weekday_is_understood() -> None:
     assert _cog("Asia/Taipei").parse_time("next monday at 9am", "42").replace(tzinfo=None) == datetime(2026, 12, 28, 9, 0)
+
+
+@pytest.mark.parametrize("default,expected", [("", "Asia/Taipei"), ("America/New_York", "America/New_York")])
+def test_without_a_guild_timezone_reminders_use_the_default(
+    monkeypatch: pytest.MonkeyPatch, default: str, expected: str
+) -> None:
+    """An empty guild setting uses an explicit owner default or Asia/Taipei."""
+    cog = _cog("")
+    monkeypatch.setitem(cog.guild_zone.__func__.__globals__, "base_config", SimpleNamespace(community={"default_timezone": default}))
+    assert cog.parse_time("2026-12-23 08:00:00", 42) == datetime(2026, 12, 23, 8, tzinfo=ZoneInfo(expected))
+
+
+def test_community_default_is_taipei_even_on_a_non_taipei_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Community dates ignore the machine timezone when the owner sets none."""
+    import time
+    from cogs.community_lib.dates import local_now
+
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    try:
+        instant = datetime(2026, 12, 22, 18, tzinfo=ZoneInfo("UTC"))
+        assert local_now(instant, None).hour == 2
+        assert local_now(instant, None, "America/New_York").hour == 13
+        assert local_now(instant, "UTC", "America/New_York").hour == 18
+    finally:
+        monkeypatch.undo()
+        time.tzset()

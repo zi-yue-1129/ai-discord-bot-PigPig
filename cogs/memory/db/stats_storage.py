@@ -11,10 +11,11 @@ import re
 import sqlite3
 import asyncio
 from collections import Counter
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, Dict, List, Optional, Sequence, Set
 
 from .connection import DatabaseConnection
+from cogs.community_lib.dates import configured_timezone
 from function import func
 from addons.logging import get_logger
 
@@ -78,13 +79,15 @@ class StatsStorage:
         db: The shared DatabaseConnection instance.
     """
 
-    def __init__(self, db: DatabaseConnection) -> None:
+    def __init__(self, db: DatabaseConnection, bot: Any = None) -> None:
         """Initialize with a DatabaseConnection instance.
 
         Args:
             db: The shared SQLite connection manager.
+            bot: Bot used to resolve guild time zones, when available.
         """
         self.db = db
+        self.bot = bot
         self.logger = logger
         # Reaction changes are written one at a time, in the order the events arrived: a quick
         # add then remove must not run its removal first (it would find nothing to take off).
@@ -170,7 +173,8 @@ class StatsStorage:
         public: bool = False,
     ) -> Dict[str, Any]:
         with self.db.get_connection() as conn:
-            previous = _apply_message(conn, user_id, guild_id, message_content, channel_id, timestamp, public)
+            previous = _apply_message(conn, user_id, guild_id, message_content, channel_id, timestamp, public,
+                                      zone=configured_timezone(self.bot, guild_id))
             conn.commit()
         stats = self._get_user_stats_sync(user_id, guild_id) or {}
         stats["previous_active_at"] = previous
@@ -188,7 +192,11 @@ class StatsStorage:
 
     def _bulk_upsert_user_stats_sync(self, records: List[Dict[str, Any]]) -> None:
         with self.db.get_connection() as conn:
+            zones: dict[str, tzinfo] = {}
             for rec in records:
+                guild_id = rec["guild_id"]
+                if guild_id not in zones:
+                    zones[guild_id] = configured_timezone(self.bot, guild_id)
                 _apply_message(
                     conn,
                     rec["user_id"],
@@ -196,6 +204,7 @@ class StatsStorage:
                     rec["message_content"],
                     rec["channel_id"],
                     rec["timestamp"],
+                    zone=zones[guild_id],
                 )
             conn.commit()
 
@@ -289,7 +298,7 @@ class StatsStorage:
         Returns:
             ``(user_id, value)`` pairs, highest first; zero values are left out.
         """
-        return await asyncio.to_thread(self._get_guild_rankings_sync, guild_id, kind, today or date.today())
+        return await asyncio.to_thread(self._get_guild_rankings_sync, guild_id, kind, today or datetime.now(configured_timezone(self.bot, guild_id)).date())
 
     def _get_guild_rankings_sync(self, guild_id: str, kind: str, today: date) -> List[tuple[str, int]]:
         with self.db.get_connection() as conn:
@@ -342,6 +351,42 @@ class StatsStorage:
             ids = [str(channel_id) for channel_id in channel_ids]
             query += f" AND channel_id IN ({', '.join('?' * len(ids))})"
             params += ids
+        query += " GROUP BY term ORDER BY total DESC, term LIMIT ?"
+        with self.db.get_connection() as conn:
+            rows = conn.execute(query, (*params, limit)).fetchall()
+            return [(row["term"], row["total"]) for row in rows]
+
+    async def get_terms_in_range(
+        self, guild_id: str, since: float, until: float, kind: str, limit: int = 10,
+        channel_ids: Optional[Sequence[str]] = None,
+    ) -> List[tuple[str, int]]:
+        """Return term counts in the half-open Unix timestamp interval.
+
+        Args:
+            guild_id: Guild to count.
+            since: Inclusive start timestamp.
+            until: Exclusive end timestamp.
+            kind: Word or emoji.
+            limit: Maximum number of terms.
+            channel_ids: Channels to include; None includes all channels.
+
+        Returns:
+            Term and count pairs, most used first.
+        """
+        return await asyncio.to_thread(self._get_terms_in_range_sync, guild_id, since, until, kind, limit, channel_ids)
+
+    def _get_terms_in_range_sync(
+        self, guild_id: str, since: float, until: float, kind: str, limit: int,
+        channel_ids: Optional[Sequence[str]],
+    ) -> List[tuple[str, int]]:
+        if channel_ids is not None and not channel_ids:
+            return []
+        query = ("SELECT term, SUM(count) AS total FROM channel_timed_terms "
+                 "WHERE guild_id = ? AND created_at >= ? AND created_at < ? AND kind = ?")
+        params: List[Any] = [guild_id, since, until, kind]
+        if channel_ids is not None:
+            query += f" AND channel_id IN ({', '.join('?' * len(channel_ids))})"
+            params.extend(str(channel_id) for channel_id in channel_ids)
         query += " GROUP BY term ORDER BY total DESC, term LIMIT ?"
         with self.db.get_connection() as conn:
             rows = conn.execute(query, (*params, limit)).fetchall()
@@ -532,7 +577,7 @@ class StatsStorage:
             now: The current time (defaults to now).
         """
         try:
-            await asyncio.to_thread(self._prune_activity_history_sync, now or datetime.now().astimezone())
+            await asyncio.to_thread(self._prune_activity_history_sync, now or datetime.now(configured_timezone()))
         except Exception as e:
             await func.report_error(e, "prune_activity_history failed")
 
@@ -546,6 +591,8 @@ class StatsStorage:
             conn.execute("DELETE FROM channel_weekly_terms WHERE week_start < ?", (oldest_week,))
             conn.execute("DELETE FROM channel_weekly_terms WHERE week_start < ? AND count <= 1", (settled_week,))
             conn.execute("DELETE FROM message_reactions WHERE created_at < ?", (oldest_reaction,))
+            conn.execute("DELETE FROM channel_timed_terms WHERE created_at < ?",
+                         (now.timestamp() - WEEKLY_TERMS_KEEP_DAYS * 86400,))
             # A member's public words are kept per channel up to MAX_PUBLIC_TERMS each (most used first).
             conn.execute(
                 """
@@ -567,13 +614,14 @@ class StatsStorage:
 # ======================================================================
 
 
-def _local_time(timestamp: str) -> datetime:
+def _local_time(timestamp: str, zone: Optional[tzinfo] = None) -> datetime:
     """Parses a message timestamp and converts it to the server's local time.
 
     Discord and the logs give UTC; hours and streak days are shown as local time.
 
     Args:
         timestamp: ISO-8601 timestamp, possibly ending in ``Z``.
+        zone: Effective guild zone; None uses the owner default.
 
     Returns:
         The aware local datetime (now, when the timestamp cannot be parsed).
@@ -582,10 +630,10 @@ def _local_time(timestamp: str) -> datetime:
         parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     except (ValueError, AttributeError):
         logger.warning("Unparseable stats timestamp %r; using the current time.", timestamp)
-        return datetime.now().astimezone()
+        return datetime.now(zone or configured_timezone())
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone()
+    return parsed.astimezone(zone or configured_timezone())
 
 
 def week_start(moment: datetime) -> str:
@@ -601,7 +649,7 @@ def week_start(moment: datetime) -> str:
 
 
 def _add_weekly_terms(
-    conn: sqlite3.Connection, guild_id: str, channel_id: str, week: str, emojis: List[str], words: List[str]
+    conn: sqlite3.Connection, guild_id: str, channel_id: str, moment: datetime, emojis: List[str], words: List[str]
 ) -> None:
     """Adds one message's emojis and words to its channel's counts for the week (without committing).
 
@@ -609,7 +657,7 @@ def _add_weekly_terms(
         conn: Open connection to the procedural database.
         guild_id: Guild the message was sent in.
         channel_id: Channel the message was sent in.
-        week: The week's key (see ``week_start``).
+        moment: Aware local message time.
         emojis: Emojis in the message.
         words: Segmented words in the message.
     """
@@ -622,7 +670,15 @@ def _add_weekly_terms(
         INSERT INTO channel_weekly_terms (guild_id, channel_id, week_start, kind, term, count) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(guild_id, week_start, kind, term, channel_id) DO UPDATE SET count = count + excluded.count
         """,
-        [(guild_id, str(channel_id), week, kind, term, n) for kind, term, n in counts],
+        [(guild_id, str(channel_id), week_start(moment), kind, term, n) for kind, term, n in counts],
+    )
+
+    conn.executemany(
+        """
+        INSERT INTO channel_timed_terms (guild_id, channel_id, created_at, kind, term, count) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(guild_id, created_at, kind, channel_id, term) DO UPDATE SET count = count + excluded.count
+        """,
+        [(guild_id, str(channel_id), moment.timestamp(), kind, term, count) for kind, term, count in counts],
     )
 
 
@@ -700,6 +756,7 @@ def _apply_message(
     channel_id: str,
     timestamp: str,
     public: bool = False,
+    zone: Optional[tzinfo] = None,
 ) -> Optional[str]:
     """Adds one message to a user's cumulative stats row (without committing).
 
@@ -711,16 +768,17 @@ def _apply_message(
         channel_id: Channel the message was sent in.
         timestamp: ISO-8601 send time.
         public: Whether the channel is readable by everyone now (see ``user_public_terms``).
+        zone: Guild time zone for hour and streak counters.
 
     Returns:
         The user's ``last_active_at`` before this message (None for their first one).
     """
-    local_time = _local_time(timestamp)
+    local_time = _local_time(timestamp, zone)
     hour_key = str(local_time.hour)
     today_str = local_time.strftime("%Y-%m-%d")
     emojis = _extract_emojis(message_content)
     words = _segment_words(message_content)
-    _add_weekly_terms(conn, guild_id, channel_id, week_start(local_time), emojis, words)
+    _add_weekly_terms(conn, guild_id, channel_id, local_time, emojis, words)
     previous = _update_user_row(conn, user_id, guild_id, channel_id, timestamp, hour_key, today_str, emojis, words)
     if public and channel_id:
         _add_user_public_terms_isolated(conn, guild_id, user_id, channel_id, emojis, words)

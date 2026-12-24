@@ -7,7 +7,7 @@ Endpoints:
     GET    /api/user/stats                  — Personal usage statistics
     GET    /api/user/memory/procedural      — Personal procedural memory
     GET    /api/user/memory/episodic        — Personal episodic memory snippets
-    DELETE /api/user/memory                 — Delete all personal memory (GDPR)
+    DELETE /api/user/memory                 — Clear personal memory
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from addons.visibility import can_read
 from dashboard.middleware.permission import get_current_user
 from dashboard.middleware.rate_limit import enforce_api_limit, read_json_limited
 from dashboard.services.bot_caches import forget_member
-from dashboard.services.member_stats import delete_member_stats
+from dashboard.services.member_stats import clear_member_terms
 from function import ROOT_DIR
 from llm.memory.source_label import drop_unknown_tags
 
@@ -420,11 +420,10 @@ async def delete_episodic_by_guild(
     guild_id: str,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> JSONResponse:
-    """Delete the authenticated user's episodic memory for a specific guild.
+    """Clear the authenticated user's personal memory terms for a specific guild.
 
-    Removes only the member's stats rows for (user_id, guild_id): ``user_stats`` and
-    ``user_public_terms``.
-    Does not affect procedural memory or other guilds.
+    Clears the member's remembered words and emojis for this guild while preserving
+    activity counts and other community records.
 
     Args:
         guild_id: Discord guild ID to delete episodic memory for.
@@ -440,38 +439,36 @@ async def delete_episodic_by_guild(
 
     try:
         async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
-            removed = await delete_member_stats(db, user_id, guild_id)
+            removed = await clear_member_terms(db, user_id, guild_id)
             await db.commit()
             deleted = sum(removed.values())
     except Exception as exc:
-        log.error(f"delete_episodic_by_guild failed for {user_id}/{guild_id}: {exc}")
+        log.error(f"delete_episodic_by_guild failed for {user_id}/{guild_id}: {exc}", exc_info=True)
         raise HTTPException(status_code=503, detail="Memory database temporarily unavailable")
 
     if deleted == 0:
-        raise HTTPException(status_code=404, detail="No episodic memory found for this guild")
+        raise HTTPException(status_code=404, detail="No personal memory terms found for this guild")
 
-    log.info(f"Deleted episodic memory for user {user_id} in guild {guild_id}")
+    log.info(f"Cleared personal memory terms for user {user_id} in guild {guild_id}")
     return JSONResponse({
-        "detail": "Episodic memory deleted for guild",
+        "detail": "Personal memory terms cleared for guild",
         "user_id": user_id,
         "guild_id": guild_id,
         "deleted_rows": removed,
     })
 
 
-# ── GDPR Delete ───────────────────────────────────────────────────────
+# ── Personal Memory Deletion ────────────────────────────────────────
 
 @router.delete("/memory")
 async def delete_user_memory(
     request: Request,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> JSONResponse:
-    """Delete all memory data for the authenticated user (GDPR right-to-erasure).
+    """Clear the authenticated user's personal memory.
 
-    Removes records from:
-        - ``users`` table (procedural memory, background)
-        - ``user_stats`` table (activity statistics)
-        - Personal stats in the stats collector database
+    Clears the profile, preferences, background and personal word/emoji counts.
+    Community records and activity statistics are preserved.
 
     This operation is irreversible. The request body must contain
     ``{"confirm": true}`` as a safety gate.
@@ -504,34 +501,16 @@ async def delete_user_memory(
                 async with aiosqlite.connect(str(_PROCEDURAL_DB)) as db:
                     c = await db.execute("DELETE FROM users WHERE discord_id = ?", (user_id,))
                     deleted["procedural_users"] = c.rowcount
-                    deleted.update(await delete_member_stats(db, user_id))
+                    deleted.update(await clear_member_terms(db, user_id))
                     await db.commit()
             except Exception as exc:
-                log.error(f"Failed to delete procedural memory for {user_id}: {exc}")
+                log.error(f"Failed to delete procedural memory for {user_id}: {exc}", exc_info=True)
                 raise HTTPException(
-                    status_code=503, detail="Failed to delete memory data"
+                    status_code=503, detail="Failed to clear personal memory"
                 )
-            await forget_member(request.app.state.bot, user_id, erased=True)
+        await forget_member(request.app.state.bot, user_id, erased=True)
 
-    # Delete from stats DB
-    stats_db = Path(ROOT_DIR) / "data" / "stats" / "stats.db"
-    if stats_db.exists():
-        try:
-            async with aiosqlite.connect(str(stats_db)) as db:
-                cursor = await db.execute(
-                    "DELETE FROM message_events WHERE user_id = ?", (user_id,)
-                )
-                deleted["message_events"] = cursor.rowcount
-                cursor = await db.execute(
-                    "DELETE FROM command_events WHERE user_id = ?", (user_id,)
-                )
-                deleted["command_events"] = cursor.rowcount
-                await db.commit()
-        except Exception as exc:
-            log.warning(f"Failed to delete stats data for {user_id}: {exc}")
-
-
-    log.info(f"GDPR deletion completed for user {user_id}: {deleted}")
+    log.info(f"Personal memory cleared for user {user_id}: {deleted}")
     return JSONResponse({
         "detail": "All personal memory data deleted",
         "user_id": user_id,

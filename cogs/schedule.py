@@ -4,18 +4,17 @@ from discord import app_commands
 from discord.ext import commands, tasks
 import yaml
 import re
-from datetime import date, datetime, timedelta
-import pytz
+from datetime import date, datetime, timedelta, timezone
 import os
 from typing import Any, Dict, List, Optional, Set, Tuple
 from .language_manager import LanguageManager
+from .community_lib.dates import configured_timezone
 from addons.logging import get_logger
 from function import func
 from addons.discord_text import reply_in_chunks
 
 logger = get_logger(server_id="Bot", source="schedule")
 
-SCHEDULE_TZ = pytz.timezone('Asia/Taipei')
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 DAY_CHOICES = [
     app_commands.Choice(name="Monday", value="monday"),
@@ -232,9 +231,8 @@ class ScheduleManager(commands.Cog):
             yaml.dump(data, f, allow_unicode=True)
 
     @tasks.loop(minutes=1)
-    async def notify_upcoming(self):
+    async def notify_upcoming(self) -> None:
         """Pings users whose schedule has an event starting in their chosen number of minutes."""
-        now = datetime.now(SCHEDULE_TZ).replace(second=0, microsecond=0)
         for name in os.listdir(self.schedule_dir):
             if not name.endswith(".yaml") or not name[:-5].isdigit():
                 continue
@@ -245,7 +243,11 @@ class ScheduleManager(commands.Cog):
                 if not isinstance(notify, dict) or not notify.get("enabled"):
                     continue
                 lead = int(notify.get("minutes_before", 10))
-                start = now + timedelta(minutes=lead)
+                channel = self.bot.get_channel(data.get("channel_id", 0))
+                guild_id = getattr(getattr(channel, "guild", None), "id", None)
+                zone = configured_timezone(self.bot, guild_id)
+                now = datetime.now(zone).replace(second=0, microsecond=0)
+                start = (now.astimezone(timezone.utc) + timedelta(minutes=lead)).astimezone(zone)
                 for time_range, description in events_starting_at(data.get("schedule", {}), start):
                     key = (user_id, start.strftime("%Y-%m-%d %H:%M"), time_range, description)
                     if key in self._notified:
@@ -254,9 +256,9 @@ class ScheduleManager(commands.Cog):
                     await self._send_event_notice(user_id, data.get("channel_id", 0), time_range, description, lead)
             except Exception as e:
                 await func.report_error(e, f"schedule notify for user {user_id}")
-        # Keep only today's keys.
-        today = now.strftime("%Y-%m-%d")
-        self._notified = {k for k in self._notified if k[1].startswith(today)}
+        # The guilds may be on different dates; retain recent local keys across midnight.
+        cutoff = (datetime.now(configured_timezone()) - timedelta(days=2)).strftime("%Y-%m-%d")
+        self._notified = {key for key in self._notified if key[1][:10] >= cutoff}
 
     @notify_upcoming.before_loop
     async def _wait_until_ready(self):
@@ -478,8 +480,7 @@ class ScheduleManager(commands.Cog):
         schedule = schedule_data.get("schedule")
         if not isinstance(schedule, dict):
             schedule = {}
-        tz = pytz.timezone('Asia/Taipei')
-        now = datetime.now(tz)
+        now = datetime.now(configured_timezone(self.bot, guild_id))
 
         if query_type == "full":
             return self.format_full_schedule(schedule, guild_id)

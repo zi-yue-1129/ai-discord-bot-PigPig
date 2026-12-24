@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -67,3 +68,71 @@ async def test_a_member_with_only_counted_words_can_still_erase_them(tmp_path: P
 
     assert await ProceduralStorage(db).delete_user_data(str(USER)) is True
     assert await stats.get_user_public_terms(str(USER), GUILD, "word", ["1"]) == []
+
+
+@pytest.mark.asyncio
+async def test_dashboard_clear_keeps_community_activity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Self-service erases personal memory while retaining community statistics."""
+    from cogs.community_lib.store import CommunityStore
+    from dashboard.routers import user
+    from dashboard.services.stats_collector import StatsCollector
+    from starlette.requests import Request
+
+    db = DatabaseConnection(tmp_path / "procedural.db")
+    procedural = ProceduralStorage(db)
+    stats = StatsStorage(db)
+    await procedural.update_user_data(str(USER), "pig", procedural_memory="likes pizza")
+    await stats.upsert_user_stats(str(USER), GUILD, "pizza", "1", "2026-10-20T04:00:00Z", public=True)
+    stats_path = tmp_path / "data" / "stats" / "stats.db"
+    stats_path.parent.mkdir(parents=True)
+    collector = StatsCollector(str(stats_path))
+    await collector.initialize()
+    await collector.record_message(GUILD, str(USER), "1", 100.0)
+    community = CommunityStore(tmp_path / "data" / "community.db")
+    community.set_birthday(int(GUILD), USER, 12, 24)
+    community.unlock(int(GUILD), USER, ["test_achievement"], 100.0)
+    community.add_quote(int(GUILD), 10, 1, USER, 100.0)
+    monkeypatch.setattr(user, "_PROCEDURAL_DB", db.db_path)
+    monkeypatch.setattr(user, "ROOT_DIR", str(tmp_path))
+
+    async def receive() -> dict[str, Any]:
+        """Provide the confirmed request body."""
+        return {"type": "http.request", "body": b'{"confirm": true}', "more_body": False}
+
+    bot = SimpleNamespace(get_cog=lambda name: SimpleNamespace(store=community) if name == "CommunityCog" else None)
+    request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(bot=bot))}, receive)
+    response = await user.delete_user_memory(request, {"sub": str(USER)})
+
+    assert await procedural.get_user_info(str(USER)) is None
+    kept = await stats.get_user_stats(str(USER), GUILD)
+    assert kept["total_messages"] == 1 and kept["top_words"] == {}
+    assert await stats.get_user_public_terms(str(USER), GUILD, "word", ["1"]) == []
+    assert await collector.message_counts_by_user(GUILD, 0, 200) == [(str(USER), 1)]
+    assert community.get_birthday(int(GUILD), USER) == (12, 24)
+    assert community.achievements(int(GUILD), USER) == [("test_achievement", 100.0)]
+    assert community.read_quote(10).author_id == USER
+    assert "personal memory" in json.loads(response.body)["detail"].lower()
+
+
+@pytest.mark.parametrize("language,phrase", [("en_US", "personal memory"), ("zh_TW", "個人記憶"),
+                                            ("zh_CN", "个人记忆"), ("ja_JP", "個人の記憶")])
+def test_clear_confirmations_describe_personal_memory(language: str, phrase: str) -> None:
+    """Both confirmation paths describe the narrow deletion scope in each language."""
+    path = Path(__file__).resolve().parents[1] / "translations" / language / "commands" / "userdata.json"
+    strings = json.loads(path.read_text(encoding="utf-8"))["userdata"]
+    assert phrase in strings["responses"]["clear_confirm"]
+    assert phrase in strings["ai_confirm"]["clear_memory"]
+
+
+def test_clear_fallback_and_dashboard_describe_personal_memory() -> None:
+    """Fallback and dashboard strings accurately describe self-service clearing."""
+    from addons import confirm
+    from cogs.userdata import FALLBACK_TRANSLATIONS
+
+    assert "personal memory" in FALLBACK_TRANSLATIONS["clear_confirm"]
+    assert "personal memory" in confirm._MEMBER_FALLBACK["clear_memory"]
+    root = Path(__file__).resolve().parents[1] / "dashboard-frontend" / "src" / "i18n" / "locales"
+    for locale, phrase in (("en.json", "personal memory"), ("zh-TW.json", "個人記憶")):
+        strings = json.loads((root / locale).read_text(encoding="utf-8"))["user"]
+        assert phrase in strings["deleteDescription"]
+        assert phrase in strings["deleteConfirmCheck"]

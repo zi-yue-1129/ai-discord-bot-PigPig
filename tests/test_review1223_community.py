@@ -6,6 +6,8 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List
@@ -59,6 +61,12 @@ async def test_reschedule_reads_the_time_on_the_servers_clock(store: EventStore)
     assert asked == [GUILD_ID]
 
 
+def test_events_without_the_reminder_cog_use_taipei(store: EventStore) -> None:
+    """Event time parsing is timezone-aware even without the reminder cog."""
+    cog = _events_cog(store, FakeChannel())
+    assert cog.parse_time("2026-12-23 08:00:00", GUILD_ID) == datetime(2026, 12, 23, 8, tzinfo=ZoneInfo("Asia/Taipei"))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [aiohttp.ServerDisconnectedError(), ConnectionResetError(), asyncio.TimeoutError()])
 async def test_a_network_drop_does_not_lose_the_reminder(store: EventStore, error: Exception) -> None:
@@ -80,6 +88,35 @@ async def test_a_network_drop_does_not_lose_the_reminder(store: EventStore, erro
     await cog._deliver_due(NOW + 60)
 
     assert len(channel.sent) == 1 and "<@2>" in channel.sent[0][0]
+    assert store.get(event.id).status == REMINDED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hidden,expected", [({2}, [3]), ({2, 3}, []), (None, []), (sqlite3.OperationalError("locked"), [])])
+async def test_event_reminder_respects_optouts(
+    store: EventStore, hidden: set[int] | Exception | None, expected: list[int]
+) -> None:
+    """Even when no attendee can be mentioned, the event reminder is sent."""
+    channel = FakeChannel()
+    cog = _events_cog(store, channel)
+    def read_hidden(guild_id: int) -> set[int] | None:
+        """Return the opt-outs or simulate a failed read."""
+        if isinstance(hidden, Exception):
+            raise hidden
+        return hidden
+
+    cog.hidden_ids = read_hidden
+    event = _event(store, starts_in=60)
+    for user_id in (2, 3):
+        store.sign_up(event.id, user_id, GOING, NOW)
+
+    await cog._deliver_due(NOW)
+
+    assert len(channel.sent) == 1
+    content, kwargs = channel.sent[0]
+    assert [user.id for user in kwargs["allowed_mentions"].users] == expected
+    for user_id in (2, 3):
+        assert (f"<@{user_id}>" in content) == (user_id in expected)
     assert store.get(event.id).status == REMINDED
 
 

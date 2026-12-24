@@ -41,6 +41,39 @@ def test_a_recap_is_due_from_its_hour_for_a_day() -> None:
     assert recap_week_due(datetime(2026, 10, 26, 9, 0, tzinfo=TAIPEI), 0, 9) == datetime(2026, 10, 26, tzinfo=TAIPEI)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("day,hour", [(0, 9), (6, 20)])
+async def test_scheduled_and_late_recaps_use_the_same_seven_day_window(
+    cog: CommunityCog, guild: FakeGuild, store: CommunityStore, day: int, hour: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delayed post covers the scheduled seven days and the preceding seven."""
+    end = MONDAY + timedelta(days=day, hours=hour)
+    calls: list[tuple[float, float]] = []
+
+    async def report_error(error: Exception, context: str) -> None:
+        """Surface a scheduler error immediately without contacting Discord."""
+        raise error
+
+    monkeypatch.setattr(CommunityCog._run_job.__globals__["func"], "report_error", report_error)
+
+    async def counts(guild_id: str, since: float, until: float) -> list[tuple[str, int]]:
+        """Record the query interval for both counts."""
+        calls.append((since, until))
+        return [("11", 60)]
+
+    cog.bot.stats_collector.message_counts_by_user = counts
+    store.update_settings(GUILD_ID, weekly_enabled=True, weekly_day=day, weekly_hour=hour, weekly_channel_id=501)
+    cog._now = lambda: (end + timedelta(hours=2)).timestamp()
+    await cog.run_daily_jobs()
+    await cog.run_daily_jobs()
+    assert calls == [
+        ((end - timedelta(days=7)).timestamp(), end.timestamp()),
+        ((end - timedelta(days=14)).timestamp(), (end - timedelta(days=7)).timestamp()),
+    ]
+    assert len(guild.channels[501].sent) == 1
+
+
 def test_the_owner_sets_the_recap_limits() -> None:
     limits = CommunityLimits.from_config({"weekly": {"min_messages": 10, "use_ai": False, "missing_max": 0}})
 
@@ -90,6 +123,20 @@ async def test_reactions_are_summed_per_author_and_regulars_listed(storage: Stat
     assert await storage.reactions_by_author(str(GUILD_ID), 0, 500) == [("10", 3), ("11", 1)]
     regulars = await storage.get_regulars(str(GUILD_ID), 2)
     assert [(row["user_id"], row["total_messages"]) for row in regulars] == [("10", 3)]
+
+
+@pytest.mark.asyncio
+async def test_recap_terms_respect_the_exact_seven_day_range(storage: StatsStorage) -> None:
+    """Terms before and after a recap's interval must be excluded."""
+    end = SUNDAY_EVENING
+    start = end - timedelta(days=7)
+    for moment, word in [(start - timedelta(seconds=1), "before"), (start, "first"),
+                         (end - timedelta(seconds=1), "last"), (end, "after")]:
+        await storage.upsert_user_stats("10", str(GUILD_ID), word, "500", moment.isoformat())
+    await storage.upsert_user_stats("10", str(GUILD_ID), "private", "501", start.isoformat())
+    assert await storage.get_terms_in_range(str(GUILD_ID), start.timestamp(), end.timestamp(), "word", 10, ["500"]) == [
+        ("first", 1), ("last", 1),
+    ]
 
 
 def test_requesters_are_counted_without_autoplay(tmp_path: Path) -> None:
@@ -203,7 +250,7 @@ class FakeCollector:
         self.week, self.last_week = week, last_week
 
     async def message_counts_by_user(self, guild_id: str, since: float, until: float) -> list:
-        return self.week if since >= MONDAY.timestamp() else self.last_week
+        return self.week if until > MONDAY.timestamp() else self.last_week
 
     async def message_counts_by_channel(self, guild_id: str, since: float, until: float, exclude_user_ids: Any = ()) -> list:
         return [("501", 40), ("missing", 5), ("500", 20)]
@@ -214,8 +261,7 @@ class FakeCollector:
 
 
 class FakeStorage:
-    async def get_weekly_terms(self, guild_id: str, week: str, kind: str, limit: int, channel_ids: Any = None) -> list:
-        assert week == "2026-10-19"
+    async def get_terms_in_range(self, guild_id: str, since: float, until: float, kind: str, limit: int, channel_ids: Any = None) -> list:
         if channel_ids is not None and "500" not in channel_ids:
             return []
         return [("😂", 12)] if kind == "emoji" else [("pizza", 8), ("exam", 3)]
@@ -379,11 +425,11 @@ async def test_hot_words_and_emojis_only_count_public_channels(cog: CommunityCog
     guild.channels[502] = FakeChannel(502, public=False)
     seen: list = []
 
-    async def terms(guild_id: str, week: str, kind: str, limit: int, channel_ids: Any = None) -> list:
+    async def terms(guild_id: str, since: float, until: float, kind: str, limit: int, channel_ids: Any = None) -> list:
         seen.append(channel_ids)
         return []
 
-    cog.bot.get_cog("StatsCog").stats_storage.get_weekly_terms = terms
+    cog.bot.get_cog("StatsCog").stats_storage.get_terms_in_range = terms
     await cog.post_weekly_recap(guild, store.get_settings(GUILD_ID), MONDAY, SUNDAY_EVENING)
 
     assert seen and all(sorted(ids) == ["500", "501"] for ids in seen)
@@ -395,10 +441,10 @@ async def _rows(rows: list) -> list:
 
 @pytest.mark.asyncio
 async def test_spam_words_are_left_out_and_fields_fit_discord(cog: CommunityCog, guild: FakeGuild, store: CommunityStore) -> None:
-    async def terms(guild_id: str, week: str, kind: str, limit: int, channel_ids: Any = None) -> list:
+    async def terms(guild_id: str, since: float, until: float, kind: str, limit: int, channel_ids: Any = None) -> list:
         return [("😂", 12)] if kind == "emoji" else [("哈" * 1100, 50), ("pizza", 8)]
 
-    cog.bot.get_cog("StatsCog").stats_storage.get_weekly_terms = terms
+    cog.bot.get_cog("StatsCog").stats_storage.get_terms_in_range = terms
     embed = await cog.post_weekly_recap(guild, store.get_settings(GUILD_ID), MONDAY, SUNDAY_EVENING)
 
     fields = {field.name: field.value for field in embed.fields}

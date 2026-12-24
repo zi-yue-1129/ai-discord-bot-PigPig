@@ -8,6 +8,8 @@ from typing import Any, Mapping, Optional
 
 from addons.logging import get_logger
 
+from .dates import DEFAULT_TIMEZONE
+
 logger = get_logger(server_id="Bot", source=__name__)
 
 
@@ -38,7 +40,7 @@ class CommunityLimits:
     """Owner-set limits; missing or invalid values fall back to the defaults below.
 
     Attributes:
-        default_timezone: Time zone for servers that set none; empty uses the host's.
+        default_timezone: Time zone for servers that set none; empty uses Asia/Taipei.
         welcome_max_ai_per_hour: AI-written welcomes per server per hour (0: never use AI).
         welcome_burst_threshold: Joins within ``welcome_burst_seconds`` that count as a raid.
         welcome_burst_seconds: The raid window.
@@ -63,7 +65,7 @@ class CommunityLimits:
         quotes_max_per_day: New hall of fame quotes per server in 24 hours.
     """
 
-    default_timezone: str = ""
+    default_timezone: str = DEFAULT_TIMEZONE
     welcome_max_ai_per_hour: int = 20
     welcome_burst_threshold: int = 5
     welcome_burst_seconds: float = 60
@@ -96,7 +98,7 @@ class CommunityLimits:
         quotes = config.get("quotes") or {}
         defaults = cls()
         return cls(
-            default_timezone=str(config.get("default_timezone") or ""),
+            default_timezone=str(config.get("default_timezone") or DEFAULT_TIMEZONE),
             welcome_max_ai_per_hour=int(_number(welcome, "max_ai_per_hour", defaults.welcome_max_ai_per_hour)),
             welcome_burst_threshold=int(_number(welcome, "burst_threshold", defaults.welcome_burst_threshold, 2)),
             welcome_burst_seconds=_number(welcome, "burst_seconds", defaults.welcome_burst_seconds, 1),

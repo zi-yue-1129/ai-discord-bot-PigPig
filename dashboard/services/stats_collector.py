@@ -9,12 +9,13 @@ import json
 import os
 import time
 from typing import Any, Iterable, Optional, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 
 import aiosqlite
 
 from addons.logging import get_logger
 from function import ROOT_DIR
+from cogs.community_lib.dates import configured_timezone
 
 log = get_logger(server_id="Bot", source=__name__)
 
@@ -61,9 +62,9 @@ def _period_to_days(period: str) -> int:
     return mapping.get(period, 30)
 
 
-def _fill_missing_days(daily_data: list[dict], days: int) -> list[dict]:
+def _fill_missing_days(daily_data: list[dict], days: int, zone: tzinfo) -> list[dict]:
     """Ensure every day in the period has an entry (filled with 0 if missing)."""
-    end_date = datetime.now()
+    end_date = datetime.now(zone)
     dates = [(end_date - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days)]
     dates.reverse()
 
@@ -74,8 +75,10 @@ def _fill_missing_days(daily_data: list[dict], days: int) -> list[dict]:
 class StatsCollector:
     """Async statistics collector writing to and reading from SQLite."""
 
-    def __init__(self, db_path: str = _DB_PATH) -> None:
+    def __init__(self, db_path: str = _DB_PATH, bot: Any = None) -> None:
+        """Initialize the statistics database path and optional guild settings source."""
         self._db_path = db_path
+        self.bot = bot
         self._initialized = False
 
     async def initialize(self) -> None:
@@ -133,8 +136,10 @@ class StatsCollector:
     async def get_global_stats(self, period: str = "30d") -> dict[str, Any]:
         days = _period_to_days(period)
         cutoff = time.time() - (days * 86400)
+        zone = configured_timezone(self.bot)
 
         async with aiosqlite.connect(self._db_path) as db:
+            await db.create_function("local_day", 1, lambda timestamp: datetime.fromtimestamp(timestamp, zone).date().isoformat())
             db.row_factory = aiosqlite.Row
 
             cursor = await db.execute("SELECT COUNT(*) as cnt FROM message_events WHERE timestamp >= ?", (cutoff,))
@@ -151,11 +156,11 @@ class StatsCollector:
             error_rate = round(total_errors / total_llm * 100, 2) if total_llm > 0 else 0.0
 
             cursor = await db.execute(
-                "SELECT date(timestamp, 'unixepoch', 'localtime') as day, COUNT(*) as cnt "
+                "SELECT local_day(timestamp) as day, COUNT(*) as cnt "
                 "FROM message_events WHERE timestamp >= ? GROUP BY day ORDER BY day", (cutoff,)
             )
             daily = [{"date": r["day"], "count": r["cnt"]} async for r in cursor]
-            daily = _fill_missing_days(daily, days)
+            daily = _fill_missing_days(daily, days, zone)
 
             cursor = await db.execute("SELECT COUNT(*) as cnt FROM command_events WHERE timestamp >= ?", (cutoff,))
             total_commands = (await cursor.fetchone())["cnt"]
@@ -198,8 +203,10 @@ class StatsCollector:
     async def get_guild_stats(self, guild_id: str, period: str = "30d") -> dict[str, Any]:
         days = _period_to_days(period)
         cutoff = time.time() - (days * 86400)
+        zone = configured_timezone(self.bot, guild_id)
 
         async with aiosqlite.connect(self._db_path) as db:
+            await db.create_function("local_day", 1, lambda timestamp: datetime.fromtimestamp(timestamp, zone).date().isoformat())
             db.row_factory = aiosqlite.Row
             
             cursor = await db.execute("SELECT COUNT(*) as cnt FROM message_events WHERE guild_id = ? AND timestamp >= ?", (guild_id, cutoff))
@@ -214,11 +221,11 @@ class StatsCollector:
             avg_ms = round(row["avg_ms"], 2) if row["avg_ms"] else 0.0
 
             cursor = await db.execute(
-                "SELECT date(timestamp, 'unixepoch', 'localtime') as day, COUNT(*) as cnt "
+                "SELECT local_day(timestamp) as day, COUNT(*) as cnt "
                 "FROM message_events WHERE guild_id = ? AND timestamp >= ? GROUP BY day ORDER BY day", (guild_id, cutoff)
             )
             daily = [{"date": r["day"], "count": r["cnt"]} async for r in cursor]
-            daily = _fill_missing_days(daily, days)
+            daily = _fill_missing_days(daily, days, zone)
 
         accurate_total = await self._get_accurate_total(guild_id)
 

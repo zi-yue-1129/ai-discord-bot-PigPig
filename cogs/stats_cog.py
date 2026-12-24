@@ -57,7 +57,7 @@ class StatsCog(commands.Cog):
         if procedural_storage:
             db_conn = getattr(procedural_storage, "db", None)
             if db_conn:
-                self.stats_storage = StatsStorage(db_conn)
+                self.stats_storage = StatsStorage(db_conn, bot=bot)
                 logger.info("StatsStorage initialized from procedural_storage.")
             else:
                 logger.warning(
@@ -414,6 +414,8 @@ class StatsCog(commands.Cog):
                         # Event stats record (for trends)
                         try:
                             dt = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
                             ts_float = dt.timestamp()
                         except Exception:
                             ts_float = time.time()
