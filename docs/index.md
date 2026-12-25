@@ -6,6 +6,10 @@ Talk to PigPig in Discord, catch up on a busy channel, or bring your server toge
 [Self-host with Docker](docker.md){ .md-button }
 [繁體中文](https://github.com/zi-yue-1129/ai-discord-bot-PigPig/blob/main/README_zh-TW.md){ .md-button }
 
+![Three PigPig v3.9.0 workflows: private catch-up, event rescheduling, and shared music](assets/showcase/pigpig-v39-en.svg)
+
+*Feature illustrations based on v3.9.0, not live Discord screenshots.*
+
 ## What you can do
 
 <div class="grid cards" markdown="1">
