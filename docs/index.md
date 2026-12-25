@@ -8,7 +8,7 @@ Talk to PigPig in Discord, catch up on a busy channel, or bring your server toge
 
 ![Three PigPig v3.9.0 workflows: private catch-up, event rescheduling, and shared music](assets/showcase/pigpig-v39-en.svg)
 
-*Feature illustrations based on v3.9.0, not live Discord screenshots.*
+[Open the full-size illustration](assets/showcase/pigpig-v39-en.svg) · *Based on v3.9.0; not live Discord screenshots.*
 
 ## What you can do
 
