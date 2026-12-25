@@ -68,6 +68,25 @@ Conversations are summarized and stored so PigPig finds them again by meaning, n
 
 `/help` lists everything and `/botinfo` shows version, uptime and status.
 
+<details>
+<summary>What the features do in detail</summary>
+
+- **[Memory](docs/cogs/memory/index.md):** conversations are kept for the long term, and semantic search finds the parts that fit your question.
+- **[Music](docs/cogs/music_lib/index.md):** requests, a queue and playback modes, seeking, effects such as nightcore, 8D and karaoke, synced lyrics, personal and server playlists, vote skipping and a channel for song requests.
+- **[Story](docs/cogs/story_manager.md):** several AI agents write the story together and react to what the players do.
+- **[Restaurants](docs/cogs/eat/index.md):** learns what your server likes from ratings and feedback.
+- **[Images](docs/cogs/gen_img.md):** makes new pictures from a text and changes existing ones on request.
+- **[Search](docs/cogs/internet_search.md):** searches the web, images and YouTube, or reads the content of a URL.
+- **[System prompt](docs/cogs/system_prompt_manager.md):** three levels that inherit from each other, so a channel can differ from its server.
+- **[Reminders](docs/cogs/remind.md):** for you or for others, with times such as "in 10 minutes" or a date.
+- **[Schedules](docs/cogs/schedule.md):** upload a YAML file, then ask about it or change it in plain language.
+- **[Channels](docs/cogs/channel_manager.md):** a rule for the whole server, with exceptions per channel.
+- **[Summaries](docs/cogs/summarizer.md):** name the messages they are based on, and you can set the limit.
+- **[Math](docs/cogs/math.md):** a tool the bot uses itself, it calculates with `sympy`.
+- **[Updates](docs/cogs/update_manager.md):** checks GitHub, installs new versions and shows the progress.
+
+</details>
+
 ## Host it yourself
 
 ### With Docker
@@ -136,10 +155,10 @@ The YAML files in [`base_configs`](base_configs) hold the defaults. Copy the fol
 |---|---|
 | `base.yaml` | Dashboard port, usage limits, reminders, automatic replies |
 | `llm.yaml` | Which models are used, and in which order |
-| `memory.yaml` | Long-term memory. `enabled: false` turns it off, `procedural_cache_ttl` is how many seconds user data stays cached |
+| `memory.yaml` | Long-term memory. `enabled: false` turns it off, `procedural_cache_ttl` is how many seconds user data stays cached: higher means fewer database reads, lower means fresher data |
 | `music.yaml`, `attachments.yaml`, `update.yaml` | Music, files in messages, automatic updates |
 
-Memory uses a vector database, see the [Qdrant documentation](https://qdrant.tech/documentation/) for running one locally or in the cloud. The bot can update itself from GitHub, with a backup and a rollback.
+Memory uses a vector database. Its address and other options are in `memory.yaml`, and a cloud database also needs `VECTOR_STORE_API_KEY`. See the [Qdrant documentation](https://qdrant.tech/documentation/) for running one locally or in the cloud. The bot can update itself from GitHub, with a backup and a rollback.
 
 ## For developers
 
@@ -147,7 +166,10 @@ Memory uses a vector database, see the [Qdrant documentation](https://qdrant.tec
 |---|---|
 | Language models, tools and answers | [docs/llm](docs/llm/index.md) |
 | Features, one cog each | [docs/cogs](docs/cogs/index.md) |
+| Memory | [docs/cogs/memory](docs/cogs/memory/index.md) |
 | Music player | [docs/cogs/music_lib](docs/cogs/music_lib/index.md) |
+| Stories | [docs/cogs/story_manager.md](docs/cogs/story_manager.md) |
+| System prompts | [docs/cogs/system_prompt_manager.md](docs/cogs/system_prompt_manager.md) |
 | Restaurant search | [docs/cogs/eat](docs/cogs/eat/index.md) |
 | Updates and other system parts | [docs/addons](docs/addons/update/index.md) |
 
