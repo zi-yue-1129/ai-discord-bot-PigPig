@@ -35,13 +35,11 @@ PigPig 是一款由大型語言模型 (LLM) 驅動的強大、多模態 Discord 
 
 [完整文件](https://zi-yue-1129.github.io/ai-discord-bot-PigPig/) · [Docker 自架](docs/docker.md) · [版本更新](https://github.com/zi-yue-1129/ai-discord-bot-PigPig/releases)
 
-## 📸 功能展示
+## 📸 新版功能展示
 
-![alt text](readmeimg/image-4.png)
-![alt text](readmeimg/image.png)
-![alt text](readmeimg/image-1.png)
-![alt text](readmeimg/image-2.png)
-![alt text](readmeimg/image-3.png)
+![PigPig 新版操作示意：補進度、揪活動、一起聽歌](docs/assets/showcase/pigpig-v39-zh.svg)
+
+*依 v3.9.0 功能繪製的操作示意，非 Discord 實機截圖。*
 
 ## 🚀 開始使用
 
