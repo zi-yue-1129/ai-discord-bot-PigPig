@@ -24,12 +24,16 @@ PigPig 是一款由大型語言模型 (LLM) 驅動的強大、多模態 Discord 
 
 ## 🌟 主要功能
 
-*   🧠 **AI 驅動的對話**：利用先進的大型語言模型進行自然語言理解與生成。
-*   🖼️ **多模態能力**：支援視覺問答 (VQA) 和 AI 圖像生成。
-*   🎵 **音樂播放**：播放 YouTube、SoundCloud 和 Spotify 連結，支援快轉、音效（nightcore、8D、卡拉 OK…）、同步歌詞、個人與伺服器歌單、DJ 身分組與投票跳過、24/7 模式和點歌頻道。
-*   🧠 **智慧頻道記憶**：永久儲存並透過語意搜尋智慧檢索對話歷史，為回應提供增強的上下文。
-*   🔄 **自動更新系統**：自動檢查並應用 GitHub 更新，具備安全備份和還原功能。
-*   🍽️ **實用工具**：設定提醒、獲取餐廳推薦、執行計算等。
+| 想做什麼 | 可以怎麼用 |
+| --- | --- |
+| 聊天、看圖、讀附件 | @PigPig 或回覆它。能看懂圖片、被回覆或轉傳的訊息、貼圖，也能讀支援的文字和程式碼附件。 [搜尋](docs/cogs/internet_search.md) · [生圖](docs/cogs/gen_img.md) |
+| 補進度，不洗頻 | `/missed` 私下整理你上次發言後錯過的訊息。右鍵還能翻譯／解釋、提醒自己，或從指定訊息開始摘要。 [摘要](docs/cogs/summarizer.md) |
+| 一起聽歌 | 支援播放佇列、歌單、同步歌詞和音效；影片＋清單混合連結會先播指定影片，另有音量平衡和 `/music top`。 [音樂指令](docs/cogs/music_commands.md) |
+| 約活動、管理社群 | 能建立或改期活動，支援符合條件的 Discord 原生活動同步；餐廳卡片也能發起邀約。管理員用 `/setup` 設定歡迎、生日、週報、活動同步等。 [活動](docs/cogs/events.md) · [社群](docs/cogs/community.md) |
+| 玩遊戲、收名言、解成就 | 問答、猜歌、接龍，以及啟用後可用的星號名言堂和猜名言。 [遊戲](docs/cogs/games.md) · [名言](docs/cogs/quotes.md) · [成就](docs/cogs/leaderboard.md) |
+| 延續過去對話 | 啟用並設定長期記憶後，可用語意搜尋找回相關對話，也能分別設定伺服器及頻道的提示詞。 [記憶](docs/llm/memory/index.md) · [提示詞](docs/cogs/system_prompt_manager.md) |
+
+[完整文件](https://zi-yue-1129.github.io/ai-discord-bot-PigPig/) · [Docker 自架](docs/docker.md) · [版本更新](https://github.com/zi-yue-1129/ai-discord-bot-PigPig/releases)
 
 ## 📸 功能展示
 
@@ -40,6 +44,8 @@ PigPig 是一款由大型語言模型 (LLM) 驅動的強大、多模態 Discord 
 ![alt text](readmeimg/image-3.png)
 
 ## 🚀 開始使用
+
+要用 Docker？先看[第一次安裝](docs/docker.md#第一次安裝)，決定要不要啟用長期記憶，再啟動容器。
 
 ### 系統需求
 
@@ -59,10 +65,10 @@ PigPig 是一款由大型語言模型 (LLM) 驅動的強大、多模態 Discord 
 
 ```bash
 # 複製儲存庫
-git clone https://github.com/starpig1129/discord-LLM-bot-PigPig.git
+git clone https://github.com/zi-yue-1129/ai-discord-bot-PigPig.git
 
 # 進入專案目錄
-cd discord-LLM-bot-PigPig
+cd ai-discord-bot-PigPig
 
 # 安裝所需的 Python 套件
 pip install -r requirements.txt
@@ -83,7 +89,7 @@ pip install -r requirements.txt
 TOKEN=XXXXXXXXXXXXXXXXXXXXXXXX.XXXXXX.XXXXXXXXXXXXXXXXXXXXXXXXXXX
 CLIENT_ID=123456789012345678
 CLIENT_SECRET_ID=XXXXXXXXXX-XXXXXXXXXXXXXXXXXXXXX
-SERCET_KEY=DASHBOARD_SERCET_KEY
+DASHBOARD_SECRET_KEY=<generate-a-random-64-char-secret>
 
 # --- 機器人設定 ---
 BOT_OWNER_ID=123456789012345678
@@ -93,7 +99,7 @@ BUG_REPORT_CHANNEL_ID=123456789012345678
 MODEL_NAME=openbmb/MiniCPM-o-2_6
 ANTHROPIC_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 OPENAI_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
-GEMINI_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+GOOGLE_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 
 # --- 向量資料庫 API 金鑰 ---
 VECTOR_STORE_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
@@ -107,13 +113,13 @@ CONFIG_ROOT="/path/to/your/config"
 | `TOKEN`               | **(必要)** 您在 [Discord 開發者入口網站](https://discord.com/developers/applications) 取得的 Discord 機器人權杖。 |
 | `CLIENT_ID`           | **(必要)** 您機器人的用戶端 ID，來自開發者入口網站。                                                         |
 | `CLIENT_SECRET_ID`    | *(可選)* 您機器人的用戶端密鑰，用於特定的 API 互動。                                                         |
-| `SERCET_KEY`          | *(可選)* 用於儀表板驗證的密鑰。                                                                            |
+| `DASHBOARD_SECRET_KEY`          | *(可選)* 用於儀表板驗證的密鑰。                                                                            |
 | `BOT_OWNER_ID`        | **(必要)** 您的 Discord 使用者 ID。授予擁有者等級的權限，並且是自動更新系統所必需的。                             |
 | `BUG_REPORT_CHANNEL_ID` | *(可選)* 用於發送錯誤訊息和錯誤報告的 Discord 頻道 ID。                                                    |
 | `MODEL_NAME`          | 要使用的預設本地多模態模型。                                                                                 |
 | `ANTHROPIC_API_KEY`   | *(可選)* 您用於 Anthropic 的 Claude 模型的 API 金鑰，可以在[Anthropic 官方網站](https://www.anthropic.com/)取得。                                                      |
 | `OPENAI_API_KEY`      | *(可選)* 您用於 OpenAI 的 GPT 模型的 API 金鑰，可以在[OpenAI 官方網站](https://platform.openai.com/)取得。                                                            |
-| `GEMINI_API_KEY`      | *(可選)* 您用於 Google 的 Gemini 模型的 API 金鑰，可以在[Google AI Studio](https://aistudio.google.com/)取得。                                                         |
+| `GOOGLE_API_KEY`      | *(可選)* 您用於 Google 的 Gemini 模型的 API 金鑰，可以在[Google AI Studio](https://aistudio.google.com/)取得。                                                         |
 | `VECTOR_STORE_API_KEY` | *(可選)* 您用於向量資料庫（如 Qdrant）的 API 金鑰，若使用雲端資料庫才需要。                                     |
 | `CONFIG_ROOT`         | *(可選)* 自訂設定檔和資料的根目錄路徑。預設為當前目錄下的 `./base_configs` 資料夾。                               |
 
