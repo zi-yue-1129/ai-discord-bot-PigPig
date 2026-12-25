@@ -39,7 +39,7 @@ PigPig 是一款由大型語言模型 (LLM) 驅動的強大、多模態 Discord 
 
 ![PigPig 新版操作示意：補進度、揪活動、一起聽歌](docs/assets/showcase/pigpig-v39-zh.svg)
 
-*依 v3.9.0 功能繪製的操作示意，非 Discord 實機截圖。*
+[開啟原尺寸圖](docs/assets/showcase/pigpig-v39-zh.svg) · *依 v3.9.0 功能繪製的操作示意，非 Discord 實機截圖。*
 
 ## 🚀 開始使用
 
@@ -94,7 +94,6 @@ BOT_OWNER_ID=123456789012345678
 BUG_REPORT_CHANNEL_ID=123456789012345678
 
 # --- AI 模型設定 ---
-MODEL_NAME=openbmb/MiniCPM-o-2_6
 ANTHROPIC_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 OPENAI_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 GOOGLE_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
@@ -114,7 +113,6 @@ CONFIG_ROOT="/path/to/your/config"
 | `DASHBOARD_SECRET_KEY`          | *(可選)* 用於儀表板驗證的密鑰。                                                                            |
 | `BOT_OWNER_ID`        | **(必要)** 您的 Discord 使用者 ID。授予擁有者等級的權限，並且是自動更新系統所必需的。                             |
 | `BUG_REPORT_CHANNEL_ID` | *(可選)* 用於發送錯誤訊息和錯誤報告的 Discord 頻道 ID。                                                    |
-| `MODEL_NAME`          | 要使用的預設本地多模態模型。                                                                                 |
 | `ANTHROPIC_API_KEY`   | *(可選)* 您用於 Anthropic 的 Claude 模型的 API 金鑰，可以在[Anthropic 官方網站](https://www.anthropic.com/)取得。                                                      |
 | `OPENAI_API_KEY`      | *(可選)* 您用於 OpenAI 的 GPT 模型的 API 金鑰，可以在[OpenAI 官方網站](https://platform.openai.com/)取得。                                                            |
 | `GOOGLE_API_KEY`      | *(可選)* 您用於 Google 的 Gemini 模型的 API 金鑰，可以在[Google AI Studio](https://aistudio.google.com/)取得。                                                         |
@@ -123,7 +121,7 @@ CONFIG_ROOT="/path/to/your/config"
 
 ### 步驟 2：設定 `configs` 資料夾
 
-機器人預設檔案在 [./base_configs](./base_configs) 資料夾中。您可以根據需要編輯這些 JSON 檔案來自訂機器人行為，建議複製一份並且在 '.env' 中設定 'CONFIG_ROOT' 參數。
+預設值放在 [base_configs](./base_configs) 的 YAML 設定檔。直接用 Python 執行時，可以複製一份並在 `.env` 裡用 `CONFIG_ROOT` 指向它；Docker Compose 則固定掛載 `./configs`。聊天模型及優先順序請調整 [`llm.yaml`](./base_configs/llm.yaml)。
 
 ### 步驟 3：設定長期記憶系統
 如果您不希望啟用長期記憶系統，請在 `base_configs/memory.yaml` 中將 `enabled` 設為 `false`。
@@ -148,7 +146,7 @@ python main.py
 
 ### 🧠 記憶系統 (Memory System)
 *   **描述：** 管理長期對話記憶，使機器人能夠回憶過去的互動。它使用語意搜尋來尋找最相關的上下文。
-*   **主要指令：** `/memory_search`, `/memory_stats`, `/memory_config`
+*   **主要指令：** `/memory`、`/knowledge`；`/search_episodic_memory` 僅限機器人擁有者
 *   **[完整文件](./docs/cogs/memory/index.md)**
 
 ---
@@ -225,7 +223,7 @@ python main.py
 
 ### 👤 使用者資料 (User Data)
 *   **描述：** 一個用於儲存和管理使用者特定資料的系統，可以手動更新或由 AI 智慧合併。
-*   **主要指令：** `/userdata`
+*   **主要指令：** `/memory`、`/knowledge`
 *   **[完整文件](./docs/cogs/userdata.md)**
 
 ---
@@ -237,10 +235,9 @@ python main.py
 
 ---
 
-### 🧠 模型管理 (Model Management)
-*   **描述：** 一個為機器人擁有者設計的開發者工具，用於動態載入和卸載本地 AI 模型，以管理 GPU 資源。
-*   **主要指令：** `/model_management`
-*   **[完整文件](./docs/cogs/model_management.md)**
+### 🧠 模型設定
+
+在 [`llm.yaml`](./base_configs/llm.yaml) 設定供應商與模型優先順序，詳見[模型管理文件](./docs/llm/model_manager.md)。
 
 ---
 
