@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1094 440" width="1094" height="440" role="img" aria-labelledby="title desc" font-family="system-ui, 'Noto Sans TC', 'Microsoft JhengHei', sans-serif">
+<title id="title">三個場景，看懂新版 PigPig</title><desc id="desc">依 PigPig v3.9.0 功能繪製的操作示意，非實機截圖。</desc>
+<defs><linearGradient id="base" x2="0.9" y2="1"><stop stop-color="#f1f4ff"/><stop offset="1" stop-color="#fff5f9"/></linearGradient></defs>
+<rect x="1" y="1" width="1092" height="438" rx="30" fill="url(#base)" stroke="#dbe3ee" stroke-width="2"/>
+<path d="M34 109H1060" stroke="#dbe3ee" stroke-width="2"/>
+<text x="35" y="38" font-size="14" fill="#5b50a7" font-weight="800">PIGPIG  /  DISCORD</text>
+<text x="34" y="85" font-size="38" fill="#101a31" font-weight="800">三個場景，看懂新版 PigPig</text>
+<rect x="842" y="41" width="218" height="35" rx="17" fill="#fff" stroke="#dbe3ee"/>
+<text x="869" y="64" font-size="14" fill="#5b50a7" font-weight="800">新版功能示意</text>
+<g transform="translate(34 126)">
+ <rect width="330" height="280" rx="25" fill="#fff" stroke="#dbe3ee" stroke-width="2"/>
+ <rect x="22" y="22" width="52" height="46" rx="13" fill="#eef2ff"/>
+ <g transform="translate(34 32)" stroke="#4338ca" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M0 4a4 4 0 0 1 4-4h19a4 4 0 0 1 4 4v13a4 4 0 0 1-4 4H10l-6 5v-5a4 4 0 0 1-4-4z"/><path d="M6 7h15M6 13h10"/></g>
+ <text x="89" y="51" font-size="26" fill="#101a31" font-weight="750">補進度</text><text x="284" y="50" font-size="15" fill="#4338ca" font-weight="800">01</text>
+ <rect x="24" y="89" width="282" height="37" rx="10" fill="#eef2ff" stroke="#b8b5fa"/>
+ <text x="38" y="114" font-size="18" fill="#4338ca" font-weight="750">/missed</text>
+ <text x="24" y="159" font-size="19" fill="#152036" font-weight="750">我錯過什麼？</text>
+ <circle cx="29" cy="184" r="4" fill="#4338ca"/><text x="42" y="190" font-size="16" fill="#334155" font-weight="500">遊戲之夜改到週五</text>
+ <circle cx="29" cy="215" r="4" fill="#4338ca"/><text x="42" y="221" font-size="16" fill="#334155" font-weight="500">兩個人投了晚上 8 點</text>
+ <path d="M24 239h282" stroke="#e1e7f0"/>
+ <text x="24" y="262" font-size="14" fill="#4338ca" font-weight="650">只有你看得到這則回覆</text>
+ </g>
+<g transform="translate(382 126)">
+ <rect width="330" height="280" rx="25" fill="#fff" stroke="#dbe3ee" stroke-width="2"/>
+ <rect x="22" y="22" width="52" height="46" rx="13" fill="#fdf2f8"/>
+ <g transform="translate(34 32)" stroke="#9d174d" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="0" y="3" width="28" height="23" rx="4"/><path d="M6 0v7M22 0v7M0 10h28m-20 8 4 4 8-7"/></g>
+ <text x="89" y="51" font-size="26" fill="#101a31" font-weight="750">揪活動</text><text x="284" y="50" font-size="15" fill="#9d174d" font-weight="800">02</text>
+ <rect x="24" y="89" width="282" height="37" rx="10" fill="#fdf2f8" stroke="#f1b8d7"/>
+ <text x="38" y="114" font-size="18" fill="#9d174d" font-weight="750">/event reschedule</text>
+ <text x="24" y="159" font-size="19" fill="#152036" font-weight="750">幫遊戲之夜改期</text>
+ <circle cx="29" cy="184" r="4" fill="#9d174d"/><text x="42" y="190" font-size="16" fill="#334155" font-weight="500">週四  19:00</text>
+ <circle cx="29" cy="215" r="4" fill="#9d174d"/><text x="42" y="221" font-size="16" fill="#334155" font-weight="500">週五  20:00</text>
+ <path d="M24 239h282" stroke="#e1e7f0"/>
+ <text x="24" y="262" font-size="14" fill="#9d174d" font-weight="650">符合條件的活動可同步到 Discord</text>
+ </g>
+<g transform="translate(730 126)">
+ <rect width="330" height="280" rx="25" fill="#fff" stroke="#dbe3ee" stroke-width="2"/>
+ <rect x="22" y="22" width="52" height="46" rx="13" fill="#ecfdf5"/>
+ <g transform="translate(34 32)" stroke="#065f46" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21V5l17-4v16M9 7l17-4"/><ellipse cx="5" cy="22" rx="5" ry="4"/><ellipse cx="22" cy="18" rx="5" ry="4"/></g>
+ <text x="89" y="51" font-size="26" fill="#101a31" font-weight="750">一起聽歌</text><text x="284" y="50" font-size="15" fill="#065f46" font-weight="800">03</text>
+ <rect x="24" y="89" width="282" height="37" rx="10" fill="#ecfdf5" stroke="#a1e2c6"/>
+ <text x="38" y="114" font-size="18" fill="#065f46" font-weight="750">/music top</text>
+ <text x="24" y="159" font-size="19" fill="#152036" font-weight="750">看看大家都在聽什麼</text>
+ <circle cx="29" cy="184" r="4" fill="#065f46"/><text x="42" y="190" font-size="16" fill="#334155" font-weight="500">貼影片＋清單，從指定影片播起</text>
+ <circle cx="29" cy="215" r="4" fill="#065f46"/><text x="42" y="221" font-size="16" fill="#334155" font-weight="500">音量平衡預設開啟</text>
+ <path d="M24 239h282" stroke="#e1e7f0"/>
+ <text x="24" y="262" font-size="14" fill="#065f46" font-weight="650">查看伺服器熱門歌曲</text>
+ </g>
+</svg>
