@@ -1,5 +1,15 @@
 # Docker 部署與從 tmux 切換
 
+## 第一次安裝
+
+1. 在儲存庫根目錄複製 `.env Example` 為 `.env`，填入 Discord 憑證及要用的模型供應商金鑰，再建立外部 Docker 網路（預設 `docker network create pigpig-net`；已存在就略過）。
+2. 啟動前，先將 `base_configs/memory.yaml` 複製到 `configs/memory.yaml`（沒有 `configs/` 就先建立；有現有設定就編輯，不要覆蓋）。Compose 固定使用掛載的 `./configs`，不是 `.env` 裡自訂的 `CONFIG_ROOT`。選一條路：
+    - **不用長期記憶：** 在 `configs/memory.yaml` 設 `enabled: false`。仍需設定聊天模型；不用另外架 Qdrant 或設定記憶用的 embedding。
+    - **使用預設的 Qdrant 記憶：** 先讓 bot 容器能連到 Qdrant。若兩者都在 Docker，把 Qdrant 接上同一個外部網路，將 `qdrant_url` 指向它的容器名稱，例如 `http://qdrant:6333`，不要填 `localhost`。依所選的 embedding provider 設定模型和金鑰；使用預設 Google embedding 時填 `GOOGLE_API_KEY`。Qdrant 若要求 API key，再填 `VECTOR_STORE_API_KEY`。
+3. 跑 `docker compose up -d --build`。看 `docker compose logs -f bot`，先測一則 Discord 回覆；若已啟用記憶，再實際測一次寫入與查詢。
+
+建立外部網路不會啟動 Qdrant、Ollama 或 vLLM；Compose 只管理 PigPig 的 bot 容器。`procedural_cache_ttl` 控制程序內快取多久刷新，不是對話資料的保存期限。
+
 ## 架構
 - `Dockerfile`：python:3.11-slim + ffmpeg、libopus、chromium/chromium-driver。不含 torch（用 `--build-arg INSTALL_TORCH=1` 才安裝，僅 `embedding_provider: huggingface` 需要）。
 - `compose.yml`：單一 `bot` 服務，`restart: unless-stopped`（主機重開、當機、自動更新後結束都會自動拉起）。
