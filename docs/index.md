@@ -1,78 +1,44 @@
-# PigPig Discord Bot 🤖
+# PigPig Discord Bot
 
-<p align="center">
-  <em>An advanced Discord AI Agent bot with modular cognition, memory, and reasoning capabilities.</em>
-</p>
+Talk to PigPig in Discord, catch up on a busy channel, or bring your server together around a playlist, an event, or a game.
 
----
+[Invite PigPig](https://discord.com/oauth2/authorize?client_id=1208661941539704852&permissions=4292493394706417&integration_type=0&scope=bot+applications.commands){ .md-button .md-button--primary }
+[Self-host with Docker](docker.md){ .md-button }
+[繁體中文](https://github.com/zi-yue-1129/ai-discord-bot-PigPig/blob/main/README_zh-TW.md){ .md-button }
 
-## 🚀 Project Features
-
-This is a Discord AI bot designed based on advanced **AGI & Cognitive Architecture**.
+## What you can do
 
 <div class="grid cards" markdown="1">
 
--   :material-brain:{ .lg .middle } __Modular Cognition__
+-   :material-chat-outline:{ .lg .middle } __Chat with context__
 
-    ---
+    Mention PigPig or reply to it. Ask about images, replies, forwarded messages, stickers, and supported text or code attachments. Connected to Gemini, OpenAI, Anthropic, or a compatible self-hosted model, PigPig can also use tools for [search](cogs/internet_search.md) and [image generation](cogs/gen_img.md).
 
-    Separates Perception, Memory, Reasoning, and Action to avoid "black box" designs.
+-   :material-text-box-search-outline:{ .lg .middle } __Catch up without posting to the channel__
 
--   :material-memory:{ .lg .middle } __Dual Memory System__
+    Run `/missed` to see what happened since you last spoke in a channel. Right-click a message to translate or explain it, set yourself a reminder, or summarize from that point. These entry points return private responses; an @mention reply is visible in the channel. [Summaries](cogs/summarizer.md)
 
-    ---
+-   :material-music-note:{ .lg .middle } __Play music together__
 
-    Integrates Working Memory and Episodic Memory, giving the bot a sense of "past" and "present."
+    Queue songs, use shared playlists and synced lyrics, or apply playback effects. Mixed video-and-playlist links start with the linked video; volume normalization is on by default, and `/music top` shows popular plays. [Music commands](cogs/music_commands.md)
 
--   :material-robot:{ .lg .middle } __Multi-model Integration__
+-   :material-calendar-star:{ .lg .middle } __Make plans with your server__
 
-    ---
+    Create or reschedule events, sync eligible events to Discord's event list when enabled, or start an event from a restaurant card. Admins can set up welcome messages, birthdays, weekly recaps, and event sync in `/setup`. [Events](cogs/events.md) · [Community](cogs/community.md)
 
-    Supports top-tier LLMs including Gemini 1.5 Pro/Flash, GPT-4o, and Claude 3.5 Sonnet.
+-   :material-gamepad-variant-outline:{ .lg .middle } __Play, collect quotes, and earn achievements__
 
--   :material-tools:{ .lg .middle } __Feature Factory__
+    Run quizzes, guess songs, or play a word-chain game. If admins enable the Hall of Fame, starred messages can become server quotes for a “who said this?” round. [Games](cogs/games.md) · [Quotes](cogs/quotes.md) · [Achievements](cogs/leaderboard.md)
 
-    ---
+-   :material-memory:{ .lg .middle } __Remember what matters__
 
-    Equipped with powerful tools for automated search, multimedia processing, music playback, math operations, and system management.
-
-</div>
-
----
-
-## 📖 Documentation Navigation
-
-<div class="grid cards" markdown="1">
-
--   [__Core Components__](llm/index.md)
-    {: .important }
-
-    Deep dive into LLM orchestration, prompt protection, and data architecture.
-
--   [__Features (Cogs)__](cogs/index.md)
-    {: .tip }
-
-    Explore module details from memory commands to music playback.
-
--   [__Admin & Logging__](addons/index.md)
-    {: .note }
-
-    Configure system settings, secure tokens, and auto-update mechanisms.
-
--   [__Legal & Policies__](PRIVACY_POLICY.md)
-
-    Privacy Policy and Terms of Service details.
+    When long-term memory is configured and enabled, use semantic recall and server knowledge to pick up earlier conversations. Server and channel prompts can give different spaces different behavior. [Memory](llm/memory/index.md) · [System prompts](cogs/system_prompt_manager.md)
 
 </div>
 
----
+## Run or maintain an instance
 
-## 🛠️ Quick Start
-
-To begin deploying your PigPig Bot, please refer to the detailed guide on GitHub.
-
-[:octicons-arrow-right-24: Go to GitHub Repository](https://github.com/starpig1129/ai-discord-bot-PigPig){ .md-button .md-button--primary }
-
----
-*This project is dedicated to achieving deep integration of robotics and AI (Sim2Real).*
-{: .center }
+- [Docker deployment](docker.md): choose whether to enable long-term memory before first startup.
+- [Backups and log cleanup](backup.md): scheduled backups and maintenance for a self-hosted instance.
+- [LLM architecture](llm/index.md) and [all features](cogs/index.md): model routing, tools, and developer references.
+- [Release notes](https://github.com/zi-yue-1129/ai-discord-bot-PigPig/releases) · [Support Discord](https://discord.gg/BvP64mqKzR) · [Privacy Policy](PRIVACY_POLICY.md) · [Terms of Service](TERMS_OF_SERVICE.md)
