@@ -1,9 +1,9 @@
 site_name: PigPig Discord Bot
-site_description: An advanced Discord AI Agent bot with modular cognition, memory, and reasoning capabilities.
+site_description: A Discord bot for contextual AI chat, music, events, and server tools.
 site_author: starpig1129
-site_url: https://starpig1129.github.io/ai-discord-bot-PigPig
-repo_name: starpig1129/ai-discord-bot-PigPig
-repo_url: https://github.com/starpig1129/ai-discord-bot-PigPig
+site_url: https://zi-yue-1129.github.io/ai-discord-bot-PigPig/
+repo_name: zi-yue-1129/ai-discord-bot-PigPig
+repo_url: https://github.com/zi-yue-1129/ai-discord-bot-PigPig
 edit_uri: edit/main/docs/
 
 # Link Validation
@@ -55,11 +55,9 @@ extra_css:
 extra:
   social:
     - icon: fontawesome/brands/github
-      link: https://github.com/starpig1129
+      link: https://github.com/zi-yue-1129
     - icon: fontawesome/brands/discord
-      link: https://discord.gg/your-invite-link # Replace with real invite if available
-    - icon: fontawesome/solid/paper-plane
-      link: mailto:your-email@example.com
+      link: https://discord.gg/BvP64mqKzR
 
 markdown_extensions:
   - admonition
@@ -88,6 +86,7 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - Self-host with Docker: docker.md
   - System Architecture:
     - Main Entry: main.md
     - Core Bot: bot.md
@@ -137,6 +136,7 @@ nav:
       - User Data: cogs/userdata.md
       - Performance Monitoring: cogs/performance.md
     - Other Features:
+      - Events: cogs/events.md
       - Community (Welcome & Birthdays): cogs/community.md
       - Leaderboards & Achievements: cogs/leaderboard.md
       - Games (Server Quiz): cogs/games.md
