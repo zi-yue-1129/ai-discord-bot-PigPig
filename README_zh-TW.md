@@ -102,7 +102,7 @@ GOOGLE_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 VECTOR_STORE_API_KEY=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 
 # --- 機器人設定檔路徑 ---
-CONFIG_ROOT="/path/to/your/config"
+CONFIG_ROOT=configs
 ```
 
 | 變數                  | 描述                                                                                                       |
@@ -117,18 +117,17 @@ CONFIG_ROOT="/path/to/your/config"
 | `OPENAI_API_KEY`      | *(可選)* 您用於 OpenAI 的 GPT 模型的 API 金鑰，可以在[OpenAI 官方網站](https://platform.openai.com/)取得。                                                            |
 | `GOOGLE_API_KEY`      | *(可選)* 您用於 Google 的 Gemini 模型的 API 金鑰，可以在[Google AI Studio](https://aistudio.google.com/)取得。                                                         |
 | `VECTOR_STORE_API_KEY` | *(可選)* 您用於向量資料庫（如 Qdrant）的 API 金鑰，若使用雲端資料庫才需要。                                     |
-| `CONFIG_ROOT`         | *(可選)* 自訂設定檔和資料的根目錄路徑。預設為當前目錄下的 `./base_configs` 資料夾。                               |
+| `CONFIG_ROOT`         | *(可選)* 指定設定檔目錄。`.env Example` 使用 `configs`；未設定時才讀取 `./base_configs`。                               |
 
 ### 步驟 2：設定 `configs` 資料夾
 
-預設值放在 [base_configs](./base_configs) 的 YAML 設定檔。直接用 Python 執行時，可以複製一份並在 `.env` 裡用 `CONFIG_ROOT` 指向它；Docker Compose 則固定掛載 `./configs`。聊天模型及優先順序請調整 [`llm.yaml`](./base_configs/llm.yaml)。
+直接用 Python 執行時，先把 [`base_configs/`](./base_configs) 的完整內容複製到新建或空的 `configs/`，包括子目錄。已有自訂設定時不要覆蓋，只補缺少的檔案。確認 `.env` 為 `CONFIG_ROOT=configs`，再編輯 `configs/llm.yaml` 設定聊天模型及優先順序。若 `CONFIG_ROOT` 指向其他目錄，本節的 `llm.yaml` 和 `memory.yaml` 都改在該目錄裡編輯。
 
 ### 步驟 3：設定長期記憶系統
-如果您不希望啟用長期記憶系統，請在 `base_configs/memory.yaml` 中將 `enabled` 設為 `false`。
-若要調整快取行為，可在 `base_configs/memory.yaml` 中設定 `procedural_cache_ttl`（秒）；數值越大越省資料庫查詢，越小則能更快同步使用者資料。
-如果您使用雲端向量資料庫（如 Qdrant），請在 `.env` 檔案中設定 `VECTOR_STORE_API_KEY`。
-並且確保在 `base_configs/memory.yaml` 中正確設定向量資料庫的 URL 和其他參數。
-本地安裝方式或是雲端設定方法可以參考[Qdrant 官方文件](https://qdrant.tech/documentation/).
+
+- 不用長期記憶：在 `configs/memory.yaml` 設定 `enabled: false`，不需要 Qdrant 或記憶用的 embedding。
+- 使用預設的 Qdrant 記憶：確認 `configs/memory.yaml` 裡的 `qdrant_url` 可連線，並依 embedding provider 設定模型與金鑰。使用預設 Google embedding 時填 `GOOGLE_API_KEY`；Qdrant 若要求驗證，再填 `VECTOR_STORE_API_KEY`。安裝方式可參考 [Qdrant 官方文件](https://qdrant.tech/documentation/)。
+- 要調整程序內記憶快取，可在同一份 `memory.yaml` 設定 `procedural_cache_ttl`（秒）。這個設定不是對話資料的保存期限。
 
 ### 步驟 4：啟動機器人
 
@@ -237,7 +236,7 @@ python main.py
 
 ### 🧠 模型設定
 
-在 [`llm.yaml`](./base_configs/llm.yaml) 設定供應商與模型優先順序，詳見[模型管理文件](./docs/llm/model_manager.md)。
+在實際使用的設定目錄中編輯 `llm.yaml`（預設範本見 [`base_configs/llm.yaml`](./base_configs/llm.yaml)），設定供應商與模型優先順序，詳見[模型管理文件](./docs/llm/model_manager.md)。
 
 ---
 
