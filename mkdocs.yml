@@ -57,9 +57,7 @@ extra:
     - icon: fontawesome/brands/github
       link: https://github.com/zi-yue-1129
     - icon: fontawesome/brands/discord
-      link: https://discord.gg/your-invite-link # Replace with real invite if available
-    - icon: fontawesome/solid/paper-plane
-      link: mailto:your-email@example.com
+      link: https://discord.gg/BvP64mqKzR
 
 markdown_extensions:
   - admonition
