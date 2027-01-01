@@ -20,6 +20,7 @@ The module uses `python-dotenv` to ensure that local development is seamless.
 | `CLIENT_ID` | Discord Application ID. | **Required** |
 | `BUG_REPORT_CHANNEL_ID` | Discord ID for centralized error logs. | **Required** |
 | `GOOGLE_API_KEY` | Key for Gemini and Google Search. | Optional |
+| `GOOGLE_IMAGE_API_KEY` | Billed Gemini key for pictures only. If blank or missing, pictures use `GOOGLE_API_KEY` with a warning. | Optional |
 | `OPENAI_API_KEY` | Key for GPT-4 or OpenAI Embeddings. | Optional |
 | `ANTHROPIC_API_KEY` | Key for Claude models. | Optional |
 | `TENOR_API_KEY` | Key for searching GIFs. | Optional |

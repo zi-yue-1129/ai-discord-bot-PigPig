@@ -23,6 +23,7 @@ class TOKENS:
         self.openai_api_key = os.getenv("OPENAI_API_KEY", None)
         os.environ["OPENAI_API_KEY"] = os.getenv("OPENAI_API_KEY", "")
         self.google_api_key = os.getenv("GOOGLE_API_KEY", None)
+        self.google_image_api_key: str | None = os.getenv("GOOGLE_IMAGE_API_KEY", "").strip() or None
         os.environ["GOOGLE_API_KEY"] = os.getenv("GOOGLE_API_KEY", "")
         self.tenor_api_key = os.getenv("TENOR_API_KEY", None)
         self.vllm_api_key = os.getenv("VLLM_API_KEY", "EMPTY")
