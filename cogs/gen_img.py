@@ -45,6 +45,14 @@ GEMINI_TIMEOUT_SECONDS = 90
 log = get_logger(server_id="Bot", source=__name__)
 
 
+def _image_api_key() -> str | None:
+    """Return the dedicated image key or warn before using the shared key."""
+    if tokens.google_image_api_key:
+        return tokens.google_image_api_key
+    log.warning("GOOGLE_IMAGE_API_KEY is not set, so pictures use GOOGLE_API_KEY.")
+    return tokens.google_api_key
+
+
 def _is_quota_error(error: Exception) -> bool:
     """True when Gemini refused the request for lack of quota (HTTP 429)."""
     return getattr(error, "code", None) == 429
@@ -56,7 +64,7 @@ class ImageGenerationCog(commands.Cog, name="ImageGenerationCog"):
         self.lang_manager: Optional[LanguageManager] = None
         self.session = aiohttp.ClientSession()
         self.tokens = tokens
-        self.client = genai.Client(api_key=self.tokens.google_api_key)
+        self.client = genai.Client(api_key=_image_api_key())
         self.conversation_history: Dict[int, List[Dict]] = {}
         self.logger = get_logger(server_id="Bot", source="gen_img")
 
